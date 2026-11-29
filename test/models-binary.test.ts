@@ -304,3 +304,24 @@ test("thinkingLevelMap unlocks xhigh for neon/hydrogen and preserves live discov
     fs.rmSync(agentDir, { recursive: true, force: true });
   }
 });
+
+test("parseAgyModelsOutput handles customModels URL/namespaced IDs and max effort", () => {
+  const stdout = [
+    "gemini-api://gemini-2.5-pro-high  Gemini 2.5 Pro (High)",
+    "gemini-api://gemini-2.5-pro-max   Gemini 2.5 Pro (Max)",
+    "openrouter/my-model:free          My Model",
+  ].join("\n");
+
+  const parsed = parseAgyModelsOutput(stdout);
+  assert.equal(parsed.length, 2);
+  const byId = new Map(parsed.map((m) => [m.id, m]));
+
+  const customUrl = byId.get("gemini-api://gemini-2.5-pro");
+  assert.ok(customUrl);
+  assert.equal(customUrl.name, "Gemini 2.5 Pro");
+  assert.deepEqual(getSupportedThinkingLevels(customUrl), ["high", "max"]);
+
+  const solitary = byId.get("openrouter/my-model:free");
+  assert.ok(solitary);
+  assert.equal(solitary.name, "My Model");
+});

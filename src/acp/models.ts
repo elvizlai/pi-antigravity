@@ -257,7 +257,7 @@ export function parseAgyModelsOutput(stdout: string): Model<string>[] {
   for (const rawLine of cleaned.split("\n")) {
     const line = rawLine.trim();
     if (!line || line.includes("Fetching available models")) continue;
-    const match = /^([a-zA-Z0-9._-]+)\s+(.+)$/.exec(line);
+    const match = /^([a-zA-Z0-9._:/-]+)\s+(.+)$/.exec(line);
     if (!match) continue;
     rawEntries.push({ id: match[1], label: match[2].trim() });
   }
