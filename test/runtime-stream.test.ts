@@ -10,7 +10,7 @@ import {
   type Model,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import antigravityExtension from "../index.ts";
+import antigravityExtension, { createAntigravityExtension } from "../index.ts";
 import { type AcpHttpMcpServer, AcpRequestStallError } from "../src/acp/client.ts";
 import {
   HINDSIGHT_DISABLE_HOOKS_ENV,
@@ -5616,5 +5616,337 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
     await runtime.dispose();
     await bridge.close();
     fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+const STALE_EXTENSION_CTX_ERROR =
+  "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
+
+function createStaleAwareExtensionHarness() {
+  const flagValues = new Map<string, unknown>([["agy-tools", "agy"]]);
+  const handlers = new Map<
+    string,
+    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
+  >();
+  let activeTools: string[] = ["read", "bash"];
+  let invalidated = false;
+
+  const assertNotStale = () => {
+    if (invalidated) throw new Error(STALE_EXTENSION_CTX_ERROR);
+  };
+
+  const mockPi = {
+    registerFlag() {},
+    getFlag(name: string) {
+      return flagValues.get(name);
+    },
+    getAllTools() {
+      assertNotStale();
+      return [
+        { name: "read", description: "Read", parameters: {} },
+        { name: "bash", description: "Bash", parameters: {} },
+        { name: "antigravity", description: "", parameters: {}, exposure: "model-only" },
+      ];
+    },
+    getActiveTools() {
+      assertNotStale();
+      return [...activeTools];
+    },
+    setActiveTools(next: string[]) {
+      assertNotStale();
+      activeTools = [...next];
+    },
+    getCommands: () => [],
+    registerProvider() {},
+    registerTool() {},
+    registerEntryRenderer() {},
+    registerCommand() {},
+    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    appendEntry() {
+      assertNotStale();
+    },
+  };
+
+  const setStatusCalls: Array<string | undefined> = [];
+  const workingMessageCalls: Array<string | undefined> = [];
+  const notifyCalls: Array<{ message: string; level?: string }> = [];
+
+  const mockCtx = {
+    get hasUI() {
+      assertNotStale();
+      return true;
+    },
+    get cwd() {
+      assertNotStale();
+      return "/work";
+    },
+    get model() {
+      assertNotStale();
+      return { provider: "antigravity", id: "gemini-4-hydrogen" };
+    },
+    get sessionManager() {
+      assertNotStale();
+      return { getSessionId: () => "pi-stale-test", getBranch: () => [], getEntries: () => [] };
+    },
+    get ui() {
+      assertNotStale();
+      return {
+        theme: { fg: (_level: string, text: string) => text },
+        setStatus: (_id: string, text: string | undefined) => {
+          assertNotStale();
+          setStatusCalls.push(text);
+        },
+        setWorkingMessage: (message: string | undefined) => {
+          assertNotStale();
+          workingMessageCalls.push(message);
+        },
+        notify: (message: string, level?: string) => {
+          assertNotStale();
+          notifyCalls.push({ message, level });
+        },
+      };
+    },
+  };
+
+  const emit = async (event: string, payload: unknown, ctx: unknown = mockCtx) => {
+    for (const handler of handlers.get(event) ?? []) {
+      await handler(payload, ctx);
+    }
+  };
+
+  return {
+    mockPi,
+    mockCtx,
+    emit,
+    setInvalidated: (next: boolean) => {
+      invalidated = next;
+    },
+    setStatusCalls,
+    workingMessageCalls,
+    notifyCalls,
+  };
+}
+
+test("in-flight refreshUsageSummary aborts cleanly across session_shutdown and stale ctx without unhandled rejections", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    for (const outcome of ["resolve", "reject"] as const) {
+      const harness = createStaleAwareExtensionHarness();
+      let capturedSignal: AbortSignal | undefined;
+      let resolveFetch!: (report: { groups: never[] }) => void;
+      let rejectFetch!: (error: Error) => void;
+      const warmupCalls: Array<AbortSignal | undefined> = [];
+
+      const ext = createAntigravityExtension({
+        fetchUsage: (opts) => {
+          capturedSignal = opts?.signal;
+          return new Promise((resolve, reject) => {
+            resolveFetch = resolve;
+            rejectFetch = reject;
+          });
+        },
+        createRuntime: (deps) =>
+          ({
+            warmupClient: async (params?: { signal?: AbortSignal }) => {
+              warmupCalls.push(params?.signal);
+            },
+            dispose: async () => {
+              deps.onWorkingStatus?.(undefined);
+            },
+            invalidateConversation: async () => {},
+            settleAfterAgentEnd: async () => {},
+          }) as unknown as AgyRuntime,
+      });
+
+      ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+      await harness.emit("session_start", {});
+      assert.ok(capturedSignal);
+      assert.equal(capturedSignal.aborted, false);
+      const statusCallsBeforeShutdown = harness.setStatusCalls.length;
+
+      await harness.emit("session_shutdown", {});
+      harness.setInvalidated(true);
+      assert.equal(capturedSignal.aborted, true);
+
+      if (outcome === "resolve") {
+        resolveFetch({ groups: [] });
+      } else {
+        rejectFetch(new Error("usage check aborted"));
+      }
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(harness.setStatusCalls.length, statusCallsBeforeShutdown);
+      assert.equal(unhandled.length, 0);
+      for (const sig of warmupCalls) {
+        assert.equal(sig?.aborted, true);
+      }
+    }
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("agent_settled refreshUsageSummary tolerates stale ctx even without session_shutdown", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    const harness = createStaleAwareExtensionHarness();
+    let resolveFetch!: (report: { groups: never[] }) => void;
+    let fetchCount = 0;
+
+    const ext = createAntigravityExtension({
+      fetchUsage: () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return Promise.resolve({ groups: [] });
+        }
+        return new Promise((resolve) => {
+          resolveFetch = resolve;
+        });
+      },
+      createRuntime: () =>
+        ({
+          warmupClient: async () => {},
+          dispose: async () => {},
+          invalidateConversation: async () => {},
+          settleAfterAgentEnd: async () => {},
+        }) as unknown as AgyRuntime,
+    });
+
+    ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+    await harness.emit("session_start", {});
+    await new Promise((r) => setTimeout(r, 10));
+
+    await harness.emit("agent_settled", {});
+    assert.equal(fetchCount, 1);
+    harness.setInvalidated(true);
+    await harness.emit("agent_settled", {});
+
+    // Also verify in-flight fetch resolves after ctx is invalidated without session_shutdown.
+    const harness2 = createStaleAwareExtensionHarness();
+    let fetchCalls2 = 0;
+    const ext2 = createAntigravityExtension({
+      fetchUsage: () => {
+        fetchCalls2 += 1;
+        return new Promise((resolve) => {
+          resolveFetch = resolve;
+        });
+      },
+      createRuntime: () =>
+        ({
+          warmupClient: async () => {},
+          dispose: async () => {},
+          invalidateConversation: async () => {},
+          settleAfterAgentEnd: async () => {},
+        }) as unknown as AgyRuntime,
+    });
+    ext2(harness2.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+    await harness2.emit("agent_settled", {}); // activeCtx is undefined -> no-op
+    await harness2.emit("session_start", {});
+    assert.equal(fetchCalls2, 1);
+    const beforeCount = harness2.setStatusCalls.length;
+    harness2.setInvalidated(true);
+    resolveFetch({ groups: [] });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(harness2.setStatusCalls.length, beforeCount);
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("background warmup cancels on shutdown and session_shutdown awaits in-flight model_select dispose", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    const harness = createStaleAwareExtensionHarness();
+    let warmupCount = 0;
+    let resolveDispose!: () => void;
+    let disposeFinished = false;
+    let blockDispose = false;
+    let runtimeCreated = false;
+
+    const ext = createAntigravityExtension({
+      fetchUsage: async () => ({ groups: [] }),
+      createRuntime: (deps) => {
+        runtimeCreated = true;
+        return {
+          warmupClient: async () => {
+            warmupCount += 1;
+          },
+          dispose: async () => {
+            if (blockDispose) {
+              await new Promise<void>((resolve) => {
+                resolveDispose = resolve;
+              });
+            }
+            deps.onWorkingStatus?.(undefined);
+            disposeFinished = true;
+          },
+          invalidateConversation: async () => {},
+          settleAfterAgentEnd: async () => {},
+        } as unknown as AgyRuntime;
+      },
+    });
+
+    ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+    // (a) session_shutdown before microtask prevents warmupClient from running.
+    const startTask = harness.emit("session_start", {});
+    const shutdownTask = harness.emit("session_shutdown", {});
+    await Promise.all([startTask, shutdownTask]);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(warmupCount, 0);
+    assert.equal(runtimeCreated, false);
+
+    // (b) Re-start session, allow warmup to create runtime, switch model out (triggering async prev.dispose()),
+    // then run session_shutdown and invalidate ctx while dispose() is in flight.
+    harness.setInvalidated(false);
+    await harness.emit("session_start", {});
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(warmupCount, 1);
+    assert.equal(runtimeCreated, true);
+
+    blockDispose = true;
+    await harness.emit(
+      "model_select",
+      {},
+      {
+        ...harness.mockCtx,
+        hasUI: true,
+        model: { provider: "other", id: "other-model" },
+      },
+    );
+
+    let shutdownResolved = false;
+    const shutdownPromise = harness.emit("session_shutdown", {}).then(() => {
+      shutdownResolved = true;
+    });
+    harness.setInvalidated(true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(shutdownResolved, false);
+    assert.equal(disposeFinished, false);
+
+    resolveDispose();
+    await shutdownPromise;
+    assert.equal(shutdownResolved, true);
+    assert.equal(disposeFinished, true);
+    assert.equal(harness.workingMessageCalls.length, 0);
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
   }
 });

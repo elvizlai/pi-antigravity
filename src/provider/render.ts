@@ -201,6 +201,13 @@ export class AgyWorkingStatusTracker {
 
 const USAGE_REFRESH_ACTION = "Refresh";
 const USAGE_CLOSE_ACTION = "Close";
+const STALE_EXTENSION_CONTEXT_MESSAGE =
+  "This extension ctx is stale after session replacement or reload";
+
+/** Match Pi's stale ExtensionContext / ExtensionAPI error thrown after session replacement or reload. */
+export function isStaleExtensionContextError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(STALE_EXTENSION_CONTEXT_MESSAGE);
+}
 
 type UsageLoaderResult = { ok: true; value: AgyUsageReport } | { ok: false; error: unknown } | null;
 
@@ -210,26 +217,35 @@ async function loadQuotaWithOverlay(
   parentSignal: AbortSignal,
   fetchReport: (signal?: AbortSignal) => Promise<AgyUsageReport>,
 ): Promise<AgyUsageReport | undefined> {
+  if (parentSignal.aborted) return undefined;
   if (ctx.mode !== "tui") return fetchReport(parentSignal);
   const result = await ctx.ui.custom<UsageLoaderResult>((tui, theme, _keybindings, done) => {
     const loader = new BorderedLoader(tui, theme, label, { cancellable: true });
     let finished = false;
+    const onParentAbort = () => finish(null);
     const finish = (value: UsageLoaderResult) => {
       if (finished) return;
       finished = true;
+      parentSignal.removeEventListener("abort", onParentAbort);
+      loader.dispose();
       done(value);
     };
     loader.onAbort = () => finish(null);
+    if (parentSignal.aborted) {
+      finish(null);
+      return loader;
+    }
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
     const signal = AbortSignal.any([parentSignal, loader.signal]);
     void fetchReport(signal)
       .then((value) => finish({ ok: true, value }))
       .catch((error) => {
-        if (isAbortError(error)) finish(null);
+        if (isAbortError(error) || parentSignal.aborted) finish(null);
         else finish({ ok: false, error });
       });
     return loader;
   });
-  if (!result) return undefined;
+  if (!result || parentSignal.aborted) return undefined;
   if (!result.ok) throw result.error;
   return result.value;
 }
@@ -238,47 +254,68 @@ async function loadQuotaWithOverlay(
 export async function openAgyUsagePicker(
   ctx: ExtensionCommandContext,
   fetchReport: (signal?: AbortSignal) => Promise<AgyUsageReport>,
+  parentSignal?: AbortSignal,
 ): Promise<void> {
-  if (!ctx.hasUI) {
+  if (parentSignal?.aborted) return;
+
+  const safeNotify = (message: string, level: "info" | "error") => {
+    if (parentSignal?.aborted) return;
     try {
-      ctx.ui.notify(formatAgyUsageReport(await fetchReport()), "info");
+      ctx.ui.notify(message, level);
     } catch (error) {
-      ctx.ui.notify(
-        `agy-usage: ${error instanceof Error ? error.message : String(error)}`,
-        "error",
-      );
+      if (!isStaleExtensionContextError(error)) throw error;
+    }
+  };
+
+  let hasUI = false;
+  try {
+    hasUI = ctx.hasUI;
+  } catch (error) {
+    if (isStaleExtensionContextError(error)) return;
+    throw error;
+  }
+
+  if (!hasUI) {
+    try {
+      const report = await fetchReport(parentSignal);
+      if (parentSignal?.aborted) return;
+      safeNotify(formatAgyUsageReport(report), "info");
+    } catch (error) {
+      if (isAbortError(error) || isStaleExtensionContextError(error) || parentSignal?.aborted) {
+        return;
+      }
+      safeNotify(`agy-usage: ${error instanceof Error ? error.message : String(error)}`, "error");
     }
     return;
   }
 
   const controller = new AbortController();
+  const signal = parentSignal
+    ? AbortSignal.any([parentSignal, controller.signal])
+    : controller.signal;
   try {
-    let report = await loadQuotaWithOverlay(
-      ctx,
-      "Checking agy quota…",
-      controller.signal,
-      fetchReport,
-    );
-    if (!report) return;
-    while (!controller.signal.aborted) {
+    let report = await loadQuotaWithOverlay(ctx, "Checking agy quota…", signal, fetchReport);
+    if (!report || signal.aborted) return;
+    while (!signal.aborted) {
       const action = await ctx.ui.select(
         formatAgyUsageReport(report),
         [USAGE_REFRESH_ACTION, USAGE_CLOSE_ACTION],
-        { signal: controller.signal },
+        { signal },
       );
-      if (!action || action === USAGE_CLOSE_ACTION) return;
+      if (signal.aborted || !action || action === USAGE_CLOSE_ACTION) return;
       if (action === USAGE_REFRESH_ACTION) {
         try {
           const refreshed = await loadQuotaWithOverlay(
             ctx,
             "Refreshing usage…",
-            controller.signal,
+            signal,
             fetchReport,
           );
+          if (signal.aborted) return;
           if (refreshed) report = refreshed;
         } catch (error) {
-          if (isAbortError(error)) return;
-          ctx.ui.notify(
+          if (isAbortError(error) || isStaleExtensionContextError(error) || signal.aborted) return;
+          safeNotify(
             `agy-usage: ${error instanceof Error ? error.message : String(error)}`,
             "error",
           );
@@ -286,8 +323,8 @@ export async function openAgyUsagePicker(
       }
     }
   } catch (error) {
-    if (isAbortError(error)) return;
-    ctx.ui.notify(`agy-usage: ${error instanceof Error ? error.message : String(error)}`, "error");
+    if (isAbortError(error) || isStaleExtensionContextError(error) || signal.aborted) return;
+    safeNotify(`agy-usage: ${error instanceof Error ? error.message : String(error)}`, "error");
   } finally {
     controller.abort();
   }

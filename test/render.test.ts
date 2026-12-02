@@ -2,10 +2,16 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import {
+  type ExtensionCommandContext,
+  initTheme,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
 import {
   AgyWorkingStatusTracker,
   formatAgyCall,
+  isStaleExtensionContextError,
+  openAgyUsagePicker,
   summarizeAgyResult,
 } from "../src/provider/render.ts";
 
@@ -118,4 +124,135 @@ test("AgyWorkingStatusTracker tracks in-flight standard ACP titles until complet
     }),
     undefined,
   );
+});
+
+const STALE_CTX_ERROR_MSG =
+  "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
+
+test("isStaleExtensionContextError identifies Pi stale context errors", () => {
+  assert.equal(isStaleExtensionContextError(new Error(STALE_CTX_ERROR_MSG)), true);
+  assert.equal(isStaleExtensionContextError(new Error("something else")), false);
+  assert.equal(isStaleExtensionContextError(STALE_CTX_ERROR_MSG), false);
+});
+
+test("openAgyUsagePicker exits cleanly on stale ctx or aborted parentSignal", async () => {
+  const notifications: Array<{ msg: string; level?: string }> = [];
+  const sampleReport = {
+    groups: [
+      {
+        name: "Gemini",
+        buckets: [{ id: "5h", name: "5h", window: "5h", remainingFraction: 0.9 }],
+      },
+    ],
+  };
+
+  // 1. Pre-aborted parentSignal returns without touching ctx getters.
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await openAgyUsagePicker(
+    {
+      get hasUI(): boolean {
+        throw new Error(STALE_CTX_ERROR_MSG);
+      },
+    } as unknown as ExtensionCommandContext,
+    async () => sampleReport,
+    preAborted.signal,
+  );
+
+  // 2. hasUI: false path aborts cleanly when parentSignal aborts mid-fetch or ctx goes stale.
+  const noUiAbort = new AbortController();
+  let stale = false;
+  await openAgyUsagePicker(
+    {
+      hasUI: false,
+      ui: {
+        notify: (msg: string, level?: string) => {
+          if (stale) throw new Error(STALE_CTX_ERROR_MSG);
+          notifications.push({ msg, level });
+        },
+      },
+    } as unknown as ExtensionCommandContext,
+    async (signal) => {
+      assert.equal(signal?.aborted, false);
+      stale = true;
+      noUiAbort.abort();
+      return sampleReport;
+    },
+    noUiAbort.signal,
+  );
+  assert.equal(notifications.length, 0);
+
+  // Stale ctx error during !hasUI notify without parentSignal abort is also swallowed.
+  await openAgyUsagePicker(
+    {
+      hasUI: false,
+      ui: {
+        notify: () => {
+          throw new Error(STALE_CTX_ERROR_MSG);
+        },
+      },
+    } as unknown as ExtensionCommandContext,
+    async () => sampleReport,
+  );
+
+  // 3. hasUI: true path closes overlay cleanly on parentSignal abort without calling select/notify.
+  initTheme(undefined, false);
+  const uiAbort = new AbortController();
+  let selectCalled = false;
+  await openAgyUsagePicker(
+    {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        custom: async (factory: any) => {
+          const fakeTui = { requestRender: () => {} };
+          let resolved: unknown;
+          const resultPromise = new Promise<unknown>((resolve) => {
+            resolved = resolve;
+          });
+          let component: { dispose?: () => void } | undefined;
+          try {
+            component = factory(fakeTui, mockTheme, {}, (val: unknown) => {
+              component?.dispose?.();
+              (resolved as (v: unknown) => void)(val);
+            });
+            assert.ok(component);
+            uiAbort.abort();
+            return await resultPromise;
+          } finally {
+            component?.dispose?.();
+          }
+        },
+        select: async () => {
+          selectCalled = true;
+          return "Close";
+        },
+        notify: (msg: string, level?: string) => {
+          notifications.push({ msg, level });
+        },
+      },
+    } as unknown as ExtensionCommandContext,
+    () => new Promise(() => {}),
+    uiAbort.signal,
+  );
+  assert.equal(selectCalled, false);
+  assert.equal(notifications.length, 0);
+
+  // 4. hasUI: true path catches stale ctx thrown from select without notifying.
+  await openAgyUsagePicker(
+    {
+      hasUI: true,
+      mode: "print",
+      ui: {
+        select: async () => {
+          throw new Error(STALE_CTX_ERROR_MSG);
+        },
+        notify: (msg: string, level?: string) => {
+          notifications.push({ msg, level });
+        },
+      },
+    } as unknown as ExtensionCommandContext,
+    async () => sampleReport,
+  );
+  assert.equal(notifications.length, 0);
 });
