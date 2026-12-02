@@ -22,7 +22,7 @@ const QUOTA_CORE_REGEX =
   /(?:Individual quota reached|quota(?:\s+limit)?\s+reached|You have exhausted your (?:capacity|quota)|prepaid balance is insufficient)/i;
 const RESETS_IN_REGEX = /Resets in\s+([^\n.]+)/i;
 const API_ERROR_BANNER_REGEX =
-  /^(?:[A-Z][A-Z0-9_]{2,}(?:\s*\(code\s*\d+\))?:\s+\S+|(?:API|RPC|Authentication|Network|Internal)\s+error\b.*|Error(?:\s*\(code\s*\d+\))?:\s+\S+)/;
+  /^(?:[A-Z][A-Z0-9_]{2,}(?:\s*\(code\s*\d+\))?:\s+\S+|(?:API|RPC|Authentication|Network|Internal)\s+error\b.*|Error(?:\s*\(code\s*\d+\))?:\s+\S+|(?:agent executor error|failed to construct executor):\s+\S+)/;
 
 /** Detect a standalone agy quota-exhaustion notice block. */
 export function parseAgyQuotaNotice(text: string): AgyQuotaNotice | undefined {
@@ -76,6 +76,18 @@ const TRANSIENT_NOT_FOUND_BANNER_REGEX =
  */
 export function isTransientAgyNotFoundError(message: string): boolean {
   return TRANSIENT_NOT_FOUND_BANNER_REGEX.test(message.trim());
+}
+
+const STALE_MODEL_CATALOG_ERROR_REGEX = /\bunknown model key\s+MODEL_PLACEHOLDER_[A-Z0-9_]+\b/i;
+
+/**
+ * Match `agy` worker failures caused by an internal `MODEL_PLACEHOLDER_*` enum
+ * disappearing from the worker's in-memory model catalog after a bad background
+ * `fetchAvailableModels` refresh. Disposing the worker and retrying on a fresh
+ * process recovers the catalog cleanly.
+ */
+export function isStaleAgyModelCatalogError(message: string): boolean {
+  return STALE_MODEL_CATALOG_ERROR_REGEX.test(message);
 }
 
 /**

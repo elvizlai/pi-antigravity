@@ -30,6 +30,7 @@ import {
   type AgyQuotaNotice,
   AgyQuotaTurnTracker,
   isAgyQuotaError,
+  isStaleAgyModelCatalogError,
   isTransientAgyNotFoundError,
 } from "../acp/quota.ts";
 import { isAbortError, makeAbortError } from "../acp/shared.ts";
@@ -1900,6 +1901,14 @@ export class AgyRuntime {
         recordTurnState(true);
       },
       formatApiError: (message, afterToolActivity) => {
+        if (isStaleAgyModelCatalogError(message)) {
+          if (this.#turns === 0) this.#conversationId = undefined;
+          if (this.#activeTurn === activeTurn) this.#activeTurn = undefined;
+          if (this.#client === client) {
+            void this.#disposeClient(50);
+          }
+          return new Error(`Upstream provider returned an error: ${message}`);
+        }
         if ((this.#turns > 0 || afterToolActivity) && isTransientAgyNotFoundError(message)) {
           return new Error(`Upstream provider returned an error: ${message}`);
         }

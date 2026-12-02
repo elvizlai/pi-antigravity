@@ -5346,3 +5346,275 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
     }
   }
 });
+
+test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker, marks retryable, and recovers via fresh worker", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-stale-catalog-"));
+  const bridge = new AgyPiBridge("pi-stale-catalog");
+  bridge.setToolSource(() => [{ name: "bash", description: "run bash", parameters: {} }]);
+  bridge.refreshTools();
+  await bridge.start();
+
+  const workerEvents: Array<{ workerId: number; event: string }> = [];
+  const seenPrompts: Array<{ workerId: number; sessionId: string; blocks: unknown[] }> = [];
+  let workerSeq = 0;
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    bridge,
+    bridgeToken: "tok-stale",
+    getToolMode: () => "pi",
+    ensureBridge: async () => true,
+    checkBinary: async () => ({ binary: "agy", version: "1.5.21" }),
+    createClient: () => {
+      const workerId = ++workerSeq;
+      let alive = true;
+      workerEvents.push({ workerId, event: "spawn" });
+      return {
+        get isAlive() {
+          return alive;
+        },
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          workerEvents.push({ workerId, event: "newSession" });
+          return { sessionId: `stale-sess-${workerId}` };
+        },
+        async resumeSession(opts) {
+          workerEvents.push({ workerId, event: `resumeSession:${opts.sessionId}` });
+          return { sessionId: opts.sessionId };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(sid, blocks, opts) {
+          seenPrompts.push({ workerId, sessionId: sid, blocks: [...blocks] });
+
+          // Worker 1 (cold Turn 1): poisoned catalog fails before tool activity.
+          if (workerId === 1) {
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found\n",
+              },
+            });
+            return { stopReason: "end_turn" };
+          }
+
+          // Worker 2: Turn 1 runs bridged bash, then poisoned mid-turn refresh drops MODEL_PLACEHOLDER_M533.
+          if (workerId === 2) {
+            if (seenPrompts.filter((p) => p.workerId === 2).length === 1) {
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call",
+                toolCallId: "tc-stale-bash",
+                name: "pi__bash",
+                title: "pi__bash",
+                status: "in_progress",
+              });
+              const res = await fetch(bridge.url!, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "x-pi-bridge-token": "tok-stale",
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: { name: "pi__bash", arguments: { command: "pwd" } },
+                }),
+              });
+              await res.json();
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc-stale-bash",
+                status: "completed",
+              });
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_message_chunk",
+                content: {
+                  type: "text",
+                  text: "\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found\n",
+                },
+              });
+              return { stopReason: "end_turn" };
+            }
+          }
+
+          // Worker 3: resumes Turn 1 continuation cleanly, then fails on Turn 2, then refuses non-placeholder error?
+          // Keep Worker 3 failing on Turn 2 with MODEL_PLACEHOLDER_M533 so Worker 4 recovers Turn 2 and verifies non-placeholder error.
+          if (workerId === 3) {
+            const w3Prompts = seenPrompts.filter((p) => p.workerId === 3).length;
+            if (w3Prompts === 1) {
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Turn 1 recovered after tool." },
+              });
+              return { stopReason: "end_turn" };
+            }
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found\n",
+              },
+            });
+            return { stopReason: "end_turn" };
+          }
+
+          // Worker 4: recovers Turn 2, and on Turn 3 emits a non-placeholder executor error (fail-fast, no dispose).
+          if (workerId === 4) {
+            const w4Prompts = seenPrompts.filter((p) => p.workerId === 4).length;
+            if (w4Prompts === 1) {
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Turn 2 recovered." },
+              });
+              return { stopReason: "end_turn" };
+            }
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "\n⚠ failed to construct executor: permission denied\n",
+              },
+            });
+            return { stopReason: "end_turn" };
+          }
+
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {
+          alive = false;
+          workerEvents.push({ workerId, event: "dispose" });
+        },
+      };
+    },
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-stale-catalog",
+    getBranchEntries: () => [],
+    replayStore: new AgyReplayStore(),
+  });
+
+  try {
+    // 1. Cold Turn 1 fails with MODEL_PLACEHOLDER_M533 -> retryable + disposes worker 1.
+    let messages: unknown[] = [{ role: "user", content: "hello", timestamp: 1 }];
+    const coldFail = await streamSimple(testModel(), makeTranscript(messages), {
+      sessionId: "pi-stale-catalog",
+    }).result();
+    assert.equal(coldFail.stopReason, "error");
+    assert.equal(isRetryableAssistantError(coldFail), true);
+    assert.match(
+      coldFail.errorMessage ?? "",
+      /Upstream provider returned an error: failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533/,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(workerEvents.some((e) => e.workerId === 1 && e.event === "dispose"));
+
+    // 2. Retry spawns worker 2 with fresh newSession (not resumeSession), runs tool, then fails mid-turn.
+    const wave1 = await streamSimple(testModel(), makeTranscript(messages), {
+      sessionId: "pi-stale-catalog",
+    }).result();
+    assert.equal(wave1.stopReason, "toolUse");
+    assert.ok(workerEvents.some((e) => e.workerId === 2 && e.event === "newSession"));
+    assert.equal(
+      workerEvents.some((e) => e.workerId === 2 && e.event.startsWith("resumeSession:")),
+      false,
+    );
+    const bashCall = wave1.content.find((b) => b.type === "toolCall");
+    assert.ok(bashCall && bashCall.type === "toolCall");
+
+    messages = [
+      ...messages,
+      wave1,
+      {
+        role: "toolResult",
+        toolCallId: bashCall.id,
+        toolName: "bash",
+        content: [{ type: "text", text: "/work" }],
+        isError: false,
+        timestamp: 2,
+      },
+    ];
+
+    const midTurnFail = await streamSimple(testModel(), makeTranscript(messages), {
+      sessionId: "pi-stale-catalog",
+    }).result();
+    assert.equal(midTurnFail.stopReason, "error");
+    assert.equal(isRetryableAssistantError(midTurnFail), true);
+    assert.match(
+      midTurnFail.errorMessage ?? "",
+      /Upstream provider returned an error: agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533/,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(workerEvents.some((e) => e.workerId === 2 && e.event === "dispose"));
+
+    // 3. Retry after tool spawns worker 3, resumes stale-sess-2, and sends RETRY_AFTER_TOOL_CONTINUATION_PROMPT.
+    const wave2Retry = await streamSimple(testModel(), makeTranscript(messages), {
+      sessionId: "pi-stale-catalog",
+    }).result();
+    assert.equal(wave2Retry.stopReason, "stop");
+    assert.deepEqual(wave2Retry.content, [{ type: "text", text: "Turn 1 recovered after tool." }]);
+    assert.ok(
+      workerEvents.some((e) => e.workerId === 3 && e.event === "resumeSession:stale-sess-2"),
+    );
+    const w3Prompt1 = seenPrompts.find((p) => p.workerId === 3);
+    assert.deepEqual(w3Prompt1?.blocks, [
+      { type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT },
+    ]);
+
+    // 4. Turn 2 fails on worker 3 with failed to construct executor -> disposes worker 3; worker 4 resumes and succeeds.
+    const turn2Messages = [
+      ...messages,
+      wave2Retry,
+      { role: "user", content: "continue step 2", timestamp: 3 },
+    ];
+    const turn2Fail = await streamSimple(testModel(), makeTranscript(turn2Messages), {
+      sessionId: "pi-stale-catalog",
+    }).result();
+    assert.equal(turn2Fail.stopReason, "error");
+    assert.equal(isRetryableAssistantError(turn2Fail), true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(workerEvents.some((e) => e.workerId === 3 && e.event === "dispose"));
+
+    const turn2Retry = await streamSimple(testModel(), makeTranscript(turn2Messages), {
+      sessionId: "pi-stale-catalog",
+    }).result();
+    assert.equal(turn2Retry.stopReason, "stop");
+    assert.deepEqual(turn2Retry.content, [{ type: "text", text: "Turn 2 recovered." }]);
+    assert.ok(
+      workerEvents.some((e) => e.workerId === 4 && e.event === "resumeSession:stale-sess-2"),
+    );
+
+    // 5. Non-placeholder executor error fails cleanly without retryable wrapper or worker disposal.
+    const turn3Messages = [
+      ...turn2Messages,
+      turn2Retry,
+      { role: "user", content: "step 3", timestamp: 4 },
+    ];
+    const nonPlaceholderFail = await streamSimple(testModel(), makeTranscript(turn3Messages), {
+      sessionId: "pi-stale-catalog",
+    }).result();
+    assert.equal(nonPlaceholderFail.stopReason, "error");
+    assert.equal(isRetryableAssistantError(nonPlaceholderFail), false);
+    assert.equal(
+      nonPlaceholderFail.errorMessage,
+      "failed to construct executor: permission denied",
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      workerEvents.some((e) => e.workerId === 4 && e.event === "dispose"),
+      false,
+    );
+  } finally {
+    await runtime.dispose();
+    await bridge.close();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});

@@ -10,6 +10,7 @@ import {
 import {
   AgyQuotaTurnTracker,
   isAgyQuotaError,
+  isStaleAgyModelCatalogError,
   isTransientAgyNotFoundError,
   parseAgyErrorBanner,
   parseAgyQuotaNotice,
@@ -234,4 +235,81 @@ test("quota detection catches fake end_turn quota banners while avoiding prose f
   assert.equal(progressTracker.hasToolActivity, false);
   progressTracker.noteToolActivity();
   assert.equal(progressTracker.hasToolActivity, true);
+
+  // Stale worker model catalog executor error banners and prose false-positive guards.
+  const midTurnExecutorBanner =
+    "\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found\n";
+  const constructExecutorBanner =
+    "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found\n";
+  assert.deepEqual(parseAgyErrorBanner(midTurnExecutorBanner), {
+    kind: "api_error",
+    message:
+      "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+  });
+  assert.deepEqual(parseAgyErrorBanner(constructExecutorBanner), {
+    kind: "api_error",
+    message:
+      "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+  });
+  assert.equal(parseAgyErrorBanner("⚠ note: ordinary lowercase note"), undefined);
+
+  const staleAfterTools = new AgyQuotaTurnTracker();
+  staleAfterTools.noteToolActivity();
+  staleAfterTools.noteText(midTurnExecutorBanner);
+  assert.deepEqual(
+    staleAfterTools.detectTurnErrorBanner({ totalTokens: 165_000, outputTokens: 200 }),
+    {
+      kind: "api_error",
+      message:
+        "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+    },
+  );
+
+  const staleCold = new AgyQuotaTurnTracker();
+  staleCold.noteText(constructExecutorBanner);
+  assert.deepEqual(staleCold.detectTurnErrorBanner({ totalTokens: 0, outputTokens: 0 }), {
+    kind: "api_error",
+    message:
+      "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+  });
+
+  const thoughtNotBanner = new AgyQuotaTurnTracker();
+  thoughtNotBanner.noteThought();
+  thoughtNotBanner.noteText(constructExecutorBanner);
+  assert.equal(
+    thoughtNotBanner.detectTurnErrorBanner({ totalTokens: 0, outputTokens: 0 }),
+    undefined,
+  );
+
+  const usageNotBanner = new AgyQuotaTurnTracker();
+  usageNotBanner.noteToolActivity();
+  usageNotBanner.noteUsageUpdate();
+  usageNotBanner.noteText(midTurnExecutorBanner);
+  assert.equal(
+    usageNotBanner.detectTurnErrorBanner({ totalTokens: 165_000, outputTokens: 200 }),
+    undefined,
+  );
+
+  assert.equal(
+    isStaleAgyModelCatalogError(
+      "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+    ),
+    true,
+  );
+  assert.equal(
+    isStaleAgyModelCatalogError(
+      "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M533: model not found",
+    ),
+    true,
+  );
+  assert.equal(
+    isStaleAgyModelCatalogError(
+      "failed to construct executor: unknown model key custom-typo: model not found",
+    ),
+    false,
+  );
+  assert.equal(
+    isStaleAgyModelCatalogError("failed to construct executor: permission denied"),
+    false,
+  );
 });
