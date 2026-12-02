@@ -2788,6 +2788,520 @@ test("parallel bridged calls (pi__read image + pi__bash text) wait for sibling c
   }
 });
 
+test("serial parallel bridged pi__read image calls preserve strict image order in single continuation prompt", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-img-serial-"));
+  const bridge = new AgyPiBridge("pi-img-serial");
+  bridge.setToolSource(() => [{ name: "read", description: "read file", parameters: {} }]);
+  bridge.refreshTools();
+  await bridge.start();
+
+  const seenPrompts: Array<{
+    blocks: ReadonlyArray<{ type: string; text?: string; data?: string; mimeType?: string }>;
+  }> = [];
+  const mcpResponses: Array<Array<{ type: string; text?: string }>> = [];
+  let prompt1Aborts = 0;
+  let releasePrompt1: (() => void) | undefined;
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    bridge,
+    bridgeToken: "tok-ser",
+    bridgedToolAckTimeoutMs: 500,
+    siblingToolSettleMs: 50,
+    getToolMode: () => "pi",
+    ensureBridge: async () => true,
+    checkBinary: async () => ({ binary: "agy", version: "1.5.21" }),
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        return { sessionId: "ser-sess-1" };
+      },
+      async resumeSession() {
+        return { sessionId: "ser-sess-1" };
+      },
+      async setConfigOption() {
+        return {};
+      },
+      cancelSession() {},
+      async prompt(_sid, blocks, opts) {
+        seenPrompts.push({ blocks });
+        if (seenPrompts.length === 1) {
+          let aborted = false;
+          opts?.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              prompt1Aborts += 1;
+              releasePrompt1?.();
+            },
+            { once: true },
+          );
+
+          const slots = ["slot_1.png", "slot_2.png", "slot_3.png"];
+          for (let i = 0; i < slots.length; i += 1) {
+            if (aborted) break;
+            const tcId = `tc-ser-${i + 1}`;
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call",
+              toolCallId: tcId,
+              name: "pi__read",
+              title: "pi__read",
+              status: "in_progress",
+            });
+            if (i > 0) {
+              // Real agy 1.5.21 spends ~1s preparing between in_progress and HTTP POST.
+              await new Promise((r) => setTimeout(r, 40));
+              if (aborted) break;
+            }
+            const res = await fetch(bridge.url!, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-pi-bridge-token": "tok-ser",
+              },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: i + 1,
+                method: "tools/call",
+                params: { name: "pi__read", arguments: { path: slots[i] } },
+              }),
+            });
+            const json = (await res.json()) as {
+              result: { content: Array<{ type: string; text?: string }> };
+            };
+            mcpResponses.push(json.result.content);
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call_update",
+              toolCallId: tcId,
+              status: "completed",
+            });
+            if (i + 1 < slots.length) {
+              // Real agy 1.5.21 emits the next tool_call ~0.8ms after previous completed.
+              await new Promise((r) => setTimeout(r, 5));
+            }
+          }
+
+          if (!aborted) {
+            await new Promise<void>((resolve) => {
+              releasePrompt1 = resolve;
+            });
+          }
+          return { stopReason: "cancelled" };
+        }
+
+        opts?.onUpdate?.({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "serial-3-images-done" },
+        });
+        return { stopReason: "end_turn" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-ser-1",
+    getBranchEntries: () => [],
+    replayStore: new AgyReplayStore(),
+  });
+
+  const payloads = ["aW1nMQ==", "aW1nMg==", "aW1nMw=="];
+  try {
+    let messages: unknown[] = [
+      { role: "user", content: "read 3 images in parallel", timestamp: 1 },
+    ];
+    for (let i = 0; i < payloads.length; i += 1) {
+      const wave = streamSimple(testModel(), makeTranscript(messages));
+      const msg = await wave.result();
+      assert.equal(msg.stopReason, "toolUse");
+      const call = msg.content.find((b) => b.type === "toolCall" && b.name === "read");
+      assert.ok(call && call.type === "toolCall");
+      messages = [
+        ...messages,
+        msg,
+        {
+          role: "toolResult",
+          toolCallId: call.id,
+          toolName: "read",
+          content: [
+            { type: "text", text: "Read image file [image/png]" },
+            { type: "image", data: payloads[i], mimeType: "image/png" },
+          ],
+          isError: false,
+          timestamp: i + 2,
+        },
+      ];
+    }
+
+    const finalWave = streamSimple(testModel(), makeTranscript(messages));
+    const finalMsg = await finalWave.result();
+    assert.equal(finalMsg.stopReason, "stop");
+    assert.deepEqual(finalMsg.content, [{ type: "text", text: "serial-3-images-done" }]);
+
+    assert.equal(prompt1Aborts, 1);
+    assert.equal(seenPrompts.length, 2);
+    assert.equal(mcpResponses.length, 3);
+    for (const content of mcpResponses) {
+      assert.equal(
+        content.some((b) => b.type === "image"),
+        false,
+      );
+    }
+
+    const manifest = seenPrompts[1]?.blocks[0]?.text ?? "";
+    assert.match(
+      manifest,
+      /1\. read \("slot_1\.png"\) — image\/png\n2\. read \("slot_2\.png"\) — image\/png\n3\. read \("slot_3\.png"\) — image\/png/,
+    );
+    assert.deepEqual(seenPrompts[1]?.blocks.slice(1), [
+      { type: "image", data: "aW1nMQ==", mimeType: "image/png" },
+      { type: "image", data: "aW1nMg==", mimeType: "image/png" },
+      { type: "image", data: "aW1nMw==", mimeType: "image/png" },
+    ]);
+  } finally {
+    await runtime.dispose();
+    await bridge.close();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("mixed serial parallel bridged calls (pi__read image -> pi__bash -> pi__read image) wait without premature cancel", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-img-mixed-ser-"));
+  const bridge = new AgyPiBridge("pi-img-mixed-ser");
+  bridge.setToolSource(() => [
+    { name: "read", description: "read file", parameters: {} },
+    { name: "bash", description: "run bash", parameters: {} },
+  ]);
+  bridge.refreshTools();
+  await bridge.start();
+
+  const seenPrompts: Array<{
+    blocks: ReadonlyArray<{ type: string; text?: string; data?: string; mimeType?: string }>;
+  }> = [];
+  let prompt1Aborts = 0;
+  let releasePrompt1: (() => void) | undefined;
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    bridge,
+    bridgeToken: "tok-mix",
+    bridgedToolAckTimeoutMs: 500,
+    siblingToolSettleMs: 50,
+    getToolMode: () => "pi",
+    ensureBridge: async () => true,
+    checkBinary: async () => ({ binary: "agy", version: "1.5.21" }),
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        return { sessionId: "mix-sess-1" };
+      },
+      async resumeSession() {
+        return { sessionId: "mix-sess-1" };
+      },
+      async setConfigOption() {
+        return {};
+      },
+      cancelSession() {},
+      async prompt(_sid, blocks, opts) {
+        seenPrompts.push({ blocks });
+        if (seenPrompts.length === 1) {
+          let aborted = false;
+          opts?.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              prompt1Aborts += 1;
+              releasePrompt1?.();
+            },
+            { once: true },
+          );
+
+          const steps = [
+            { id: "tc-mix-1", name: "pi__read", args: { path: "first.png" } },
+            { id: "tc-mix-2", name: "pi__bash", args: { command: "echo hi" } },
+            { id: "tc-mix-3", name: "pi__read", args: { path: "second.png" } },
+          ];
+          for (let i = 0; i < steps.length; i += 1) {
+            if (aborted) break;
+            const step = steps[i]!;
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call",
+              toolCallId: step.id,
+              name: step.name,
+              title: step.name,
+              status: "in_progress",
+            });
+            if (i > 0) {
+              await new Promise((r) => setTimeout(r, 40));
+              if (aborted) break;
+            }
+            const res = await fetch(bridge.url!, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-pi-bridge-token": "tok-mix",
+              },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: i + 1,
+                method: "tools/call",
+                params: { name: step.name, arguments: step.args },
+              }),
+            });
+            await res.json();
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call_update",
+              toolCallId: step.id,
+              status: "completed",
+            });
+            if (i + 1 < steps.length) {
+              await new Promise((r) => setTimeout(r, 5));
+            }
+          }
+
+          if (!aborted) {
+            await new Promise<void>((resolve) => {
+              releasePrompt1 = resolve;
+            });
+          }
+          return { stopReason: "cancelled" };
+        }
+
+        opts?.onUpdate?.({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "mixed-serial-done" },
+        });
+        return { stopReason: "end_turn" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-mix-1",
+    getBranchEntries: () => [],
+    replayStore: new AgyReplayStore(),
+  });
+
+  try {
+    let messages: unknown[] = [{ role: "user", content: "read, bash, read", timestamp: 1 }];
+
+    const msg1 = await streamSimple(testModel(), makeTranscript(messages)).result();
+    const read1Call = msg1.content.find((b) => b.type === "toolCall" && b.name === "read");
+    assert.ok(read1Call && read1Call.type === "toolCall");
+    messages = [
+      ...messages,
+      msg1,
+      {
+        role: "toolResult",
+        toolCallId: read1Call.id,
+        toolName: "read",
+        content: [
+          { type: "text", text: "Read image file [image/png]" },
+          { type: "image", data: "Zmlyc3Q=", mimeType: "image/png" },
+        ],
+        isError: false,
+        timestamp: 2,
+      },
+    ];
+
+    const msg2 = await streamSimple(testModel(), makeTranscript(messages)).result();
+    const bashCall = msg2.content.find((b) => b.type === "toolCall" && b.name === "bash");
+    assert.ok(bashCall && bashCall.type === "toolCall");
+    messages = [
+      ...messages,
+      msg2,
+      {
+        role: "toolResult",
+        toolCallId: bashCall.id,
+        toolName: "bash",
+        content: [{ type: "text", text: "hi" }],
+        isError: false,
+        timestamp: 3,
+      },
+    ];
+
+    const msg3 = await streamSimple(testModel(), makeTranscript(messages)).result();
+    const read2Call = msg3.content.find((b) => b.type === "toolCall" && b.name === "read");
+    assert.ok(read2Call && read2Call.type === "toolCall");
+    messages = [
+      ...messages,
+      msg3,
+      {
+        role: "toolResult",
+        toolCallId: read2Call.id,
+        toolName: "read",
+        content: [
+          { type: "text", text: "Read image file [image/png]" },
+          { type: "image", data: "c2Vjb25k", mimeType: "image/png" },
+        ],
+        isError: false,
+        timestamp: 4,
+      },
+    ];
+
+    const msg4 = await streamSimple(testModel(), makeTranscript(messages)).result();
+    assert.equal(msg4.stopReason, "stop");
+    assert.deepEqual(msg4.content, [{ type: "text", text: "mixed-serial-done" }]);
+    assert.equal(prompt1Aborts, 1);
+    assert.equal(seenPrompts.length, 2);
+
+    const manifest = seenPrompts[1]?.blocks[0]?.text ?? "";
+    assert.match(
+      manifest,
+      /1\. read \("first\.png"\) — image\/png\n2\. read \("second\.png"\) — image\/png/,
+    );
+    assert.deepEqual(seenPrompts[1]?.blocks.slice(1), [
+      { type: "image", data: "Zmlyc3Q=", mimeType: "image/png" },
+      { type: "image", data: "c2Vjb25k", mimeType: "image/png" },
+    ]);
+  } finally {
+    await runtime.dispose();
+    await bridge.close();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("stuck bridged tool ack timeout falls through to image continuation without looping", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-img-acktimeout-"));
+  const bridge = new AgyPiBridge("pi-img-acktimeout");
+  bridge.setToolSource(() => [{ name: "read", description: "read file", parameters: {} }]);
+  bridge.refreshTools();
+  await bridge.start();
+
+  const seenPrompts: Array<{
+    blocks: ReadonlyArray<{ type: string; text?: string; data?: string; mimeType?: string }>;
+  }> = [];
+  let releasePrompt1: (() => void) | undefined;
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    bridge,
+    bridgeToken: "tok-ack-timeout",
+    bridgedToolAckTimeoutMs: 40,
+    siblingToolSettleMs: 20,
+    getToolMode: () => "pi",
+    ensureBridge: async () => true,
+    checkBinary: async () => ({ binary: "agy", version: "1.5.21" }),
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        return { sessionId: "ack-timeout-sess-1" };
+      },
+      async resumeSession() {
+        return { sessionId: "ack-timeout-sess-1" };
+      },
+      async setConfigOption() {
+        return {};
+      },
+      cancelSession() {},
+      async prompt(_sid, blocks, opts) {
+        seenPrompts.push({ blocks });
+        if (seenPrompts.length === 1) {
+          opts?.signal?.addEventListener(
+            "abort",
+            () => {
+              releasePrompt1?.();
+            },
+            { once: true },
+          );
+          opts?.onUpdate?.({
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-stuck-1",
+            name: "pi__read",
+            title: "pi__read",
+            status: "in_progress",
+          });
+          const res = await fetch(bridge.url!, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-pi-bridge-token": "tok-ack-timeout",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "pi__read", arguments: { path: "stuck.png" } },
+            }),
+          });
+          await res.json();
+          // Intentionally omit `tool_call_update(status: "completed")` to simulate a stuck ack.
+          await new Promise<void>((resolve) => {
+            releasePrompt1 = resolve;
+          });
+          return { stopReason: "cancelled" };
+        }
+
+        opts?.onUpdate?.({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "ack-timeout-recovered" },
+        });
+        return { stopReason: "end_turn" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-ack-timeout-1",
+    getBranchEntries: () => [],
+    replayStore: new AgyReplayStore(),
+  });
+
+  try {
+    let messages: unknown[] = [{ role: "user", content: "inspect stuck.png", timestamp: 1 }];
+    const msg1 = await streamSimple(testModel(), makeTranscript(messages)).result();
+    const readCall = msg1.content.find((b) => b.type === "toolCall");
+    assert.ok(readCall && readCall.type === "toolCall");
+
+    messages = [
+      ...messages,
+      msg1,
+      {
+        role: "toolResult",
+        toolCallId: readCall.id,
+        toolName: "read",
+        content: [
+          { type: "text", text: "Read image file [image/png]" },
+          { type: "image", data: "c3R1Y2s=", mimeType: "image/png" },
+        ],
+        isError: false,
+        timestamp: 2,
+      },
+    ];
+
+    const msg2 = await streamSimple(testModel(), makeTranscript(messages)).result();
+    assert.equal(msg2.stopReason, "stop");
+    assert.deepEqual(msg2.content, [{ type: "text", text: "ack-timeout-recovered" }]);
+    assert.equal(seenPrompts.length, 2);
+    assert.deepEqual(seenPrompts[1]?.blocks[1], {
+      type: "image",
+      data: "c3R1Y2s=",
+      mimeType: "image/png",
+    });
+  } finally {
+    await runtime.dispose();
+    await bridge.close();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
 test("text-only model omits bridged tool images over MCP without cancelling the active ACP turn", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-img-textonly-"));
   const bridge = new AgyPiBridge("pi-img-textonly");

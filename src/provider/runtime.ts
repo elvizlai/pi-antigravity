@@ -65,6 +65,7 @@ import { type AgyReplayStore, AgyTurnController } from "./turn.ts";
 export const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 120_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
 const DEFAULT_BRIDGED_TOOL_ACK_TIMEOUT_MS = 500;
+const DEFAULT_SIBLING_TOOL_SETTLE_MS = 50;
 
 /**
  * Quota exhaustion error (`"quota exceeded"` matches `@earendil-works/pi-ai`
@@ -153,6 +154,7 @@ export interface AgyRuntimeDeps {
   firstResponseTimeoutMs?: number;
   cancelGraceMs?: number;
   bridgedToolAckTimeoutMs?: number;
+  siblingToolSettleMs?: number;
   ensureBridge?: () => Promise<boolean>;
   checkBinary?: (
     binaryPath?: string,
@@ -236,7 +238,10 @@ interface ActiveTurn {
   noteBridgeCall: () => void;
   requestAbort: () => void;
   done: Promise<void>;
-  waitForBridgedToolsAck: (timeoutMs: number, signal?: AbortSignal) => Promise<void>;
+  getActiveAcpToolIds: () => Set<string>;
+  hasActiveAcpTools: () => boolean;
+  waitForBridgedToolsAck: (timeoutMs: number, signal?: AbortSignal) => Promise<boolean>;
+  waitForSiblingToolSettle: (settleMs: number, signal?: AbortSignal) => Promise<void>;
 }
 
 /**
@@ -1500,6 +1505,7 @@ export class AgyRuntime {
         !active.controller.isConsumed &&
         isContinuationAfterToolUse(params.messages);
       if (canContinue) {
+        const activeToolsBeforeAck = active.getActiveAcpToolIds();
         this.resolveBridgeResultsFromMessages(params.messages, {
           allowImages,
           labels: active.bridgeCallLabels,
@@ -1525,13 +1531,31 @@ export class AgyRuntime {
         }
 
         await bridge?.flushResponses();
+        let acked = true;
         if (!active.controller.isSettled) {
           const ackTimeoutMs =
             this.#deps.bridgedToolAckTimeoutMs ?? DEFAULT_BRIDGED_TOOL_ACK_TIMEOUT_MS;
-          await active.waitForBridgedToolsAck(ackTimeoutMs, params.signal);
+          acked = await active.waitForBridgedToolsAck(ackTimeoutMs, params.signal);
         }
 
-        if ((bridge?.pendingCount ?? 0) > 0 && !active.controller.isSettled) {
+        if (
+          !active.controller.isSettled &&
+          (bridge?.pendingCount ?? 0) === 0 &&
+          !active.hasActiveAcpTools()
+        ) {
+          const settleMs = this.#deps.siblingToolSettleMs ?? DEFAULT_SIBLING_TOOL_SETTLE_MS;
+          await active.waitForSiblingToolSettle(settleMs, params.signal);
+        }
+
+        const activeToolsAfterSettle = active.getActiveAcpToolIds();
+        const hasNewSiblingTool = [...activeToolsAfterSettle].some(
+          (id) => !activeToolsBeforeAck.has(id),
+        );
+        const hasRemainingSiblingTool = acked && activeToolsAfterSettle.size > 0;
+        if (
+          !active.controller.isSettled &&
+          ((bridge?.pendingCount ?? 0) > 0 || hasNewSiblingTool || hasRemainingSiblingTool)
+        ) {
           return {
             controller: active.controller,
             attachExisting: true,
@@ -1600,47 +1624,105 @@ export class AgyRuntime {
     };
 
     const ackWaiters = new Set<() => void>();
+    const siblingWaiters = new Set<() => void>();
     const notifyAckWaiters = () => {
       for (const wake of ackWaiters) {
         wake();
       }
     };
-    const hasInProgressBridgedTools = () => {
+    const notifySiblingWaiters = () => {
+      for (const wake of siblingWaiters) {
+        wake();
+      }
+    };
+    const isActiveTool = (tool: AgyToolView) =>
+      (tool.status === "in_progress" || tool.status === "pending") && !tool.finishedEmitted;
+    const isInProgressBridgedTool = (tool: AgyToolView) =>
+      tool.status === "in_progress" &&
+      !tool.finishedEmitted &&
+      isBridgedMcpTool(tool, bridgeServerName);
+    const getActiveAcpToolIds = (): Set<string> => {
+      const ids = new Set<string>();
+      for (const [id, tool] of acpTools.entries()) {
+        if (isActiveTool(tool)) {
+          ids.add(id);
+        }
+      }
+      return ids;
+    };
+    const hasActiveAcpTools = (): boolean => {
       for (const tool of acpTools.values()) {
-        if (
-          tool.status === "in_progress" &&
-          !tool.finishedEmitted &&
-          isBridgedMcpTool(tool, bridgeServerName)
-        ) {
+        if (isActiveTool(tool)) {
           return true;
         }
       }
       return false;
     };
-    const waitForBridgedToolsAck = (timeoutMs: number, signal?: AbortSignal): Promise<void> => {
+    const hasInProgressBridgedTools = (): boolean => {
+      for (const tool of acpTools.values()) {
+        if (isInProgressBridgedTool(tool)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const waitForBridgedToolsAck = (timeoutMs: number, signal?: AbortSignal): Promise<boolean> => {
+      if (controller.isSettled) {
+        return Promise.resolve(false);
+      }
+      if (!hasInProgressBridgedTools()) {
+        return Promise.resolve(true);
+      }
+      if (signal?.aborted || timeoutMs <= 0) {
+        return Promise.resolve(false);
+      }
+      return new Promise<boolean>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (acked: boolean) => {
+          ackWaiters.delete(onUpdate);
+          if (timer) clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          resolve(acked);
+        };
+        const onAbort = () => finish(false);
+        const onUpdate = () => {
+          if (controller.isSettled || signal?.aborted) {
+            finish(false);
+            return;
+          }
+          if (!hasInProgressBridgedTools()) {
+            finish(true);
+          }
+        };
+        ackWaiters.add(onUpdate);
+        timer = setTimeout(() => finish(false), timeoutMs);
+        timer.unref?.();
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+    const waitForSiblingToolSettle = (settleMs: number, signal?: AbortSignal): Promise<void> => {
       if (
         controller.isSettled ||
-        !hasInProgressBridgedTools() ||
+        hasActiveAcpTools() ||
+        (this.#deps.bridge?.pendingCount ?? 0) > 0 ||
         signal?.aborted ||
-        timeoutMs <= 0
+        settleMs <= 0
       ) {
         return Promise.resolve();
       }
       return new Promise<void>((resolve) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const finish = () => {
-          ackWaiters.delete(onUpdate);
+          siblingWaiters.delete(onSignal);
           if (timer) clearTimeout(timer);
           signal?.removeEventListener("abort", finish);
           resolve();
         };
-        const onUpdate = () => {
-          if (controller.isSettled || !hasInProgressBridgedTools()) {
-            finish();
-          }
+        const onSignal = () => {
+          finish();
         };
-        ackWaiters.add(onUpdate);
-        timer = setTimeout(finish, timeoutMs);
+        siblingWaiters.add(onSignal);
+        timer = setTimeout(finish, settleMs);
         timer.unref?.();
         signal?.addEventListener("abort", finish, { once: true });
       });
@@ -1658,10 +1740,16 @@ export class AgyRuntime {
       pendingToolImageBatches: [],
       noteFirstResponse,
       isFirstResponseSeen,
-      noteBridgeCall: () => quotaTracker.noteToolActivity(),
+      noteBridgeCall: () => {
+        quotaTracker.noteToolActivity();
+        notifySiblingWaiters();
+      },
       requestAbort: guard.requestAbort,
       done: Promise.resolve(),
+      getActiveAcpToolIds,
+      hasActiveAcpTools,
       waitForBridgedToolsAck,
+      waitForSiblingToolSettle,
     };
     this.#activeTurn = activeTurn;
     if (this.#inTurnContinuation?.piSessionId === params.sessionId) {
@@ -1784,9 +1872,15 @@ export class AgyRuntime {
       sessionId,
       outboundPrompt,
       guard,
-      onThinkingDelta: (activity) => setWorkingStatus(workingTracker.onActivity(activity)),
+      onThinkingDelta: (activity) => {
+        setWorkingStatus(workingTracker.onActivity(activity));
+        notifySiblingWaiters();
+      },
       onBeforeTextDelta: flushBackgroundNativeTools,
-      onTextDelta: (activity) => setWorkingStatus(workingTracker.onActivity(activity)),
+      onTextDelta: (activity) => {
+        setWorkingStatus(workingTracker.onActivity(activity));
+        notifySiblingWaiters();
+      },
       onToolActivity: (activity) => {
         quotaTracker.noteToolActivity();
         if (!isBridgedMcpTool(activity, bridgeServerName)) {
@@ -1794,6 +1888,9 @@ export class AgyRuntime {
           controller.pushActivity(activity);
         }
         notifyAckWaiters();
+        if (hasActiveAcpTools()) {
+          notifySiblingWaiters();
+        }
       },
       onBeforeExit: () => {
         clearOwnedInTurnContinuation();
@@ -1827,7 +1924,10 @@ export class AgyRuntime {
         }
       },
       onSettled: dropIfConsumed,
-      onFinally: notifyAckWaiters,
+      onFinally: () => {
+        notifyAckWaiters();
+        notifySiblingWaiters();
+      },
     });
 
     return {
