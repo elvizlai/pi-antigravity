@@ -26,7 +26,12 @@ import {
   resolveAcpModelCandidate,
   resolveAcpThoughtLevel,
 } from "../acp/models.ts";
-import { type AgyQuotaNotice, AgyQuotaTurnTracker, isAgyQuotaError } from "../acp/quota.ts";
+import {
+  type AgyQuotaNotice,
+  AgyQuotaTurnTracker,
+  isAgyQuotaError,
+  isTransientAgyNotFoundError,
+} from "../acp/quota.ts";
 import { isAbortError, makeAbortError } from "../acp/shared.ts";
 import {
   createAuxiliaryToolsAgent,
@@ -44,6 +49,7 @@ import {
   collectTurnToolResults,
   isContinuationAfterToolUse,
   prependSystemContext,
+  RETRY_AFTER_TOOL_CONTINUATION_PROMPT,
   splitToolResultImages,
 } from "./prompt.ts";
 import { AgyWorkingStatusTracker } from "./render.ts";
@@ -1233,6 +1239,8 @@ export class AgyRuntime {
     onTextDelta?: (activity: Extract<AgyActivity, { type: "text_delta" }>) => void;
     onToolActivity?: (activity: AgyToolActivity) => void;
     onBeforeExit?: () => void;
+    onPartialProgress?: () => void;
+    formatApiError?: (message: string, afterToolActivity: boolean) => Error;
     onQuotaError?: (message: string) => void;
     onCancelled?: () => void;
     onCompleted?: () => void;
@@ -1293,13 +1301,23 @@ export class AgyRuntime {
         outputTokens: normalizedUsage?.outputTokens,
       });
       if (errorBanner?.kind === "quota") {
+        if (quotaTracker.hasToolActivity) {
+          opts.onPartialProgress?.();
+        }
         opts.onQuotaError?.(errorBanner.message);
         controller.fail(new AgyQuotaError(errorBanner.message, { resetsIn: errorBanner.resetsIn }));
         opts.onSettled?.();
         return;
       }
       if (errorBanner?.kind === "api_error") {
-        controller.fail(new Error(errorBanner.message));
+        const afterToolActivity = quotaTracker.hasToolActivity;
+        if (afterToolActivity) {
+          opts.onPartialProgress?.();
+        }
+        const error =
+          opts.formatApiError?.(errorBanner.message, afterToolActivity) ??
+          new Error(errorBanner.message);
+        controller.fail(error);
         opts.onSettled?.();
         return;
       }
@@ -1337,6 +1355,9 @@ export class AgyRuntime {
         return;
       }
 
+      if (quotaTracker.hasToolActivity) {
+        opts.onPartialProgress?.();
+      }
       const error = err instanceof Error ? err : new Error(String(err));
       if (isAgyQuotaError(error.message)) {
         opts.onQuotaError?.(error.message);
@@ -1731,17 +1752,26 @@ export class AgyRuntime {
     this.#skipHistorySeed = false;
 
     const customSys = this.#turns === 0 ? params.systemPromptAppend?.trim() : undefined;
-    const livePrompt =
+    const hasToolContinuationFallback =
+      continuationImageBatches.length === 0 &&
+      params.prompt.length === 0 &&
+      !params.promptReplaced &&
+      isContinuationAfterToolUse(params.messages);
+    const livePrompt: AcpContentBlock[] =
       continuationImageBatches.length > 0
         ? buildToolImageContinuationPrompt(continuationImageBatches, params.prompt)
-        : params.prompt;
+        : hasToolContinuationFallback
+          ? [{ type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT }]
+          : params.prompt;
 
+    const hasSynthesizedTrailingPrompt =
+      continuationImageBatches.length > 0 || hasToolContinuationFallback;
     let outboundPrompt: AcpContentBlock[];
     if (shouldSeedHistory) {
       const seeded = buildSeededSessionPrompt(params.messages, {
         allowImages,
         customSystemContext: customSys,
-        ...(continuationImageBatches.length > 0 ? { trailingPrompt: livePrompt } : {}),
+        ...(hasSynthesizedTrailingPrompt ? { trailingPrompt: livePrompt } : {}),
       });
       outboundPrompt = seeded.length > 0 ? seeded : prependSystemContext(livePrompt, customSys);
     } else {
@@ -1765,19 +1795,29 @@ export class AgyRuntime {
         }
         notifyAckWaiters();
       },
-      onBeforeExit: () => cleanupActive(false),
+      onBeforeExit: () => {
+        clearOwnedInTurnContinuation();
+        cleanupActive(false);
+      },
+      onPartialProgress: () => {
+        recordTurnState(true);
+      },
+      formatApiError: (message, afterToolActivity) => {
+        if ((this.#turns > 0 || afterToolActivity) && isTransientAgyNotFoundError(message)) {
+          return new Error(`Upstream provider returned an error: ${message}`);
+        }
+        return new Error(message);
+      },
       onQuotaError: (message) => {
         this.#lastQuotaError = message;
       },
       onCancelled: () => {
-        clearOwnedInTurnContinuation();
         recordTurnState(true);
       },
       onCompleted: () => {
         // Materialize background native tool steps before settling so Pi renders their non-error state.
         flushBackgroundNativeTools();
         this.#lastQuotaError = undefined;
-        clearOwnedInTurnContinuation();
         recordTurnState(false);
       },
       onUnhandledError: () => {

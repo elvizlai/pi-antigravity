@@ -10,6 +10,7 @@ import {
 import {
   AgyQuotaTurnTracker,
   isAgyQuotaError,
+  isTransientAgyNotFoundError,
   parseAgyErrorBanner,
   parseAgyQuotaNotice,
 } from "../src/acp/quota.ts";
@@ -213,4 +214,24 @@ test("quota detection catches fake end_turn quota banners while avoiding prose f
     validWithQuote.detectTurnErrorBanner({ totalTokens: 50_000, outputTokens: 500 }),
     undefined,
   );
+
+  // Transient NOT_FOUND (code 404) classification and tool activity tracking.
+  assert.equal(
+    isTransientAgyNotFoundError("NOT_FOUND (code 404): Requested entity was not found."),
+    true,
+  );
+  assert.equal(
+    isTransientAgyNotFoundError("NOT_FOUND (code 404): Requested entity was not found"),
+    true,
+  );
+  assert.equal(isTransientAgyNotFoundError("NOT_FOUND (code 404): Model foo not found."), false);
+  assert.equal(
+    isTransientAgyNotFoundError("FAILED_PRECONDITION (code 400): User location is not supported."),
+    false,
+  );
+
+  const progressTracker = new AgyQuotaTurnTracker();
+  assert.equal(progressTracker.hasToolActivity, false);
+  progressTracker.noteToolActivity();
+  assert.equal(progressTracker.hasToolActivity, true);
 });

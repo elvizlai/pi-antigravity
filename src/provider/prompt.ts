@@ -23,6 +23,10 @@ export const BRIDGE_PENDING_TOOL_MESSAGE =
 /** Status recorded when a native ACP tool continues running in the background after the turn ends. */
 export const BACKGROUND_ACP_TOOL_MESSAGE = "Started and continuing in the background.";
 
+/** Minimal prompt sent when Pi auto-retries after a mid-turn failure following completed tool calls. */
+export const RETRY_AFTER_TOOL_CONTINUATION_PROMPT =
+  "The previous model response failed after tool execution. Continue from the completed tool results above.";
+
 /** Maximum UTF-8 byte budget allocated to text blocks in a single `session/prompt`. */
 export const MAX_AGY_PROMPT_BYTES = 185_000;
 const SEEDED_TOOL_RESULT_MAX_CHARS = 2_000;
@@ -203,10 +207,7 @@ function serializePriorMessage(msg: TranscriptContext["messages"][number]): stri
   }
 
   if (msg.role === "assistant") {
-    const hasTextOrTool = msg.content.some(
-      (b) => (b.type === "text" && b.text.trim().length > 0) || b.type === "toolCall",
-    );
-    if (msg.stopReason === "aborted" || (msg.stopReason === "error" && !hasTextOrTool)) {
+    if (msg.stopReason === "aborted" || msg.stopReason === "error") {
       return [];
     }
     const items: string[] = [];

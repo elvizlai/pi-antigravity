@@ -847,3 +847,42 @@ test("leading slash commands keep block 0 untouched and move custom context/hist
   );
   assert.deepEqual(normal, [{ type: "text", text: "SYS_PREFIX\n\nnormal question" }]);
 });
+
+test("buildSeededSessionPrompt omits errored assistant messages even when they contain text blocks", () => {
+  const seeded = buildSeededSessionPrompt(
+    asTranscript([
+      { role: "user", content: "first question", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "valid earlier answer" }],
+        api: "a",
+        provider: "antigravity",
+        model: "m",
+        usage: {} as never,
+        stopReason: "stop",
+        timestamp: 2,
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n" },
+        ],
+        api: "a",
+        provider: "antigravity",
+        model: "m",
+        usage: {} as never,
+        stopReason: "error",
+        errorMessage: "NOT_FOUND (code 404): Requested entity was not found.",
+        timestamp: 3,
+      },
+      { role: "user", content: "continue", timestamp: 4 },
+    ]),
+  );
+
+  assert.equal(seeded.length, 1);
+  const text = seeded[0]?.type === "text" ? seeded[0].text : "";
+  assert.match(text, /valid earlier answer/);
+  assert.match(text, /continue$/);
+  assert.equal(text.includes("NOT_FOUND"), false);
+  assert.equal(text.includes("Requested entity was not found"), false);
+});

@@ -67,6 +67,17 @@ export function isAgyQuotaError(message: string): boolean {
   return QUOTA_CORE_REGEX.test(message) || /\bquota\s+exhausted\b/i.test(message);
 }
 
+const TRANSIENT_NOT_FOUND_BANNER_REGEX =
+  /^NOT_FOUND\s*\(code\s*404\):\s*Requested entity was not found\.?$/i;
+
+/**
+ * Match the transient Google Cloud Code Assist `NOT_FOUND (code 404)` backend
+ * routing error so established conversations can route it to Pi's auto-retry.
+ */
+export function isTransientAgyNotFoundError(message: string): boolean {
+  return TRANSIENT_NOT_FOUND_BANNER_REGEX.test(message.trim());
+}
+
 /**
  * Per-turn signal tracker that guards against false positives if the model
  * quotes a short warning banner alongside real reasoning or usage updates.
@@ -76,6 +87,10 @@ export class AgyQuotaTurnTracker {
   #sawUsageUpdateAfterLastTool = false;
   #toolStepCount = 0;
   #accumulatedText = "";
+
+  get hasToolActivity(): boolean {
+    return this.#toolStepCount > 0;
+  }
 
   noteText(text: string): void {
     this.#accumulatedText += text;

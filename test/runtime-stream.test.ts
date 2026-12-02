@@ -18,7 +18,11 @@ import {
   resolveAgyChildEnv,
 } from "../src/bridge/agent-files.ts";
 import { AgyPiBridge } from "../src/bridge/server.ts";
-import { BACKGROUND_ACP_TOOL_MESSAGE, MAX_AGY_PROMPT_BYTES } from "../src/provider/prompt.ts";
+import {
+  BACKGROUND_ACP_TOOL_MESSAGE,
+  MAX_AGY_PROMPT_BYTES,
+  RETRY_AFTER_TOOL_CONTINUATION_PROMPT,
+} from "../src/provider/prompt.ts";
 import {
   type AgyAcpClientLike,
   AgyFirstResponseTimeoutError,
@@ -4494,5 +4498,337 @@ test("streamSimple syncs prepareLoadout/codemode tools into main bridge and emit
     await runtime.dispose();
     await bridge.close();
     fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryable after progress, and non-empty tool-retry continuation", async () => {
+  // 1. Cold Turn 1 immediate 404 (no prior turns, no tool activity) -> non-retryable, no persisted state.
+  {
+    const persisted: AgyConversationState[] = [];
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      getToolMode: () => "native",
+      checkBinary: async () => ({ binary: "agy", version: "1.5.21" }),
+      onPersistedState: (s) => persisted.push(s),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          return { sessionId: "cold-404-sess" };
+        },
+        async resumeSession() {
+          return { sessionId: "cold-404-sess" };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(_sid, _blocks, opts) {
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+            },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-cold-404",
+      getBranchEntries: () => [],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      const msg = await streamSimple(
+        testModel(),
+        makeTranscript([{ role: "user", content: "hi", timestamp: 1 }]),
+        { sessionId: "pi-cold-404" },
+      ).result();
+      assert.equal(msg.stopReason, "error");
+      assert.equal(isRetryableAssistantError(msg), false);
+      assert.match(msg.errorMessage ?? "", /NOT_FOUND \(code 404\)/);
+      assert.equal(persisted.length, 0);
+    } finally {
+      await runtime.dispose();
+    }
+  }
+
+  // 2. Turn 1 mid-turn 404 after tool wave -> persists turns=1, marks error retryable,
+  //    and subsequent Pi auto-retry (ending in toolResult) reuses the same ACP session
+  //    with RETRY_AFTER_TOOL_CONTINUATION_PROMPT (neither [] nor <conversation_history>).
+  // 3. Established Turn 2+ immediate 404 (turns >= 1, no tool wave in Turn 2) -> retryable.
+  {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-404-retry-"));
+    const bridge = new AgyPiBridge("pi-404-retry");
+    bridge.setToolSource(() => [{ name: "read", description: "read", parameters: {} }]);
+    bridge.refreshTools();
+    await bridge.start();
+
+    const persisted: AgyConversationState[] = [];
+    const seenPrompts: unknown[] = [];
+    let newSessionCount = 0;
+    let promptCall = 0;
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      bridge,
+      getToolMode: () => "pi",
+      ensureBridge: async () => true,
+      checkBinary: async () => ({ binary: "agy", version: "1.5.21" }),
+      onPersistedState: (s) => persisted.push(s),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          newSessionCount += 1;
+          return { sessionId: `retry-sess-${newSessionCount}` };
+        },
+        async resumeSession(opts) {
+          return { sessionId: opts.sessionId };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(_sid, blocks, opts) {
+          promptCall += 1;
+          seenPrompts.push(blocks);
+          if (promptCall === 1) {
+            opts?.onUpdate?.({ sessionUpdate: "usage_update", used: 25_000, size: 1_048_576 });
+            await fetch(bridge.url!, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: "pi__read", arguments: { path: "note.txt" } },
+              }),
+            });
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+              },
+            });
+            return { stopReason: "end_turn" };
+          }
+          if (promptCall === 2) {
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Recovered answer." },
+            });
+            return {
+              stopReason: "end_turn",
+              usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+            };
+          }
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+            },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-404-retry",
+      getBranchEntries: () => [],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      let messages: unknown[] = [{ role: "user", content: "inspect note.txt", timestamp: 1 }];
+      const wave1 = streamSimple(testModel(), makeTranscript(messages), {
+        sessionId: "pi-404-retry",
+      });
+      const msg1 = await wave1.result();
+      assert.equal(msg1.stopReason, "toolUse");
+      const toolCall = msg1.content.find((b) => b.type === "toolCall");
+      assert.ok(toolCall && toolCall.type === "toolCall");
+
+      messages = [
+        ...messages,
+        msg1,
+        {
+          role: "toolResult",
+          toolCallId: toolCall.id,
+          toolName: "read",
+          content: [{ type: "text", text: "file body" }],
+          isError: false,
+          timestamp: 2,
+        },
+      ];
+
+      const wave2 = streamSimple(testModel(), makeTranscript(messages), {
+        sessionId: "pi-404-retry",
+      });
+      const msg2 = await wave2.result();
+      assert.equal(msg2.stopReason, "error");
+      assert.equal(isRetryableAssistantError(msg2), true);
+      assert.match(
+        msg2.errorMessage ?? "",
+        /Upstream provider returned an error: NOT_FOUND \(code 404\)/,
+      );
+      assert.equal(persisted.length, 1);
+      assert.equal(persisted[0]?.turns, 1);
+      assert.equal(persisted[0]?.conversationId, "retry-sess-1");
+
+      // Simulate Pi autoRetry after `_omitRecoveryAttempt(msg2)`: trailing messages end at `toolResult`.
+      const retryWave = streamSimple(testModel(), makeTranscript(messages), {
+        sessionId: "pi-404-retry",
+      });
+      const retryMsg = await retryWave.result();
+      assert.equal(retryMsg.stopReason, "stop");
+      assert.equal(newSessionCount, 1);
+      assert.deepEqual(seenPrompts[1], [
+        { type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT },
+      ]);
+
+      // Turn 2 immediate 404 (without new tool calls) is still retryable because turns >= 1.
+      const turn2Messages = [
+        ...messages,
+        retryMsg,
+        { role: "user", content: "next turn", timestamp: 3 },
+      ];
+      const turn2 = await streamSimple(testModel(), makeTranscript(turn2Messages), {
+        sessionId: "pi-404-retry",
+      }).result();
+      assert.equal(turn2.stopReason, "error");
+      assert.equal(isRetryableAssistantError(turn2), true);
+    } finally {
+      await runtime.dispose();
+      await bridge.close();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. Mid-turn retry when `resumeSession` fails and falls back to a fresh session (shouldSeedHistory = true):
+  //    sends seeded <conversation_history> (omitting errored assistant banner) + RETRY_AFTER_TOOL_CONTINUATION_PROMPT.
+  {
+    const seenPrompts: unknown[] = [];
+    let newSessionCount = 0;
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      getToolMode: () => "native",
+      checkBinary: async () => ({ binary: "agy", version: "1.5.21" }),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          newSessionCount += 1;
+          return { sessionId: `fallback-sess-${newSessionCount}` };
+        },
+        async resumeSession() {
+          throw new Error("session expired on worker");
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(_sid, blocks, opts) {
+          seenPrompts.push(blocks);
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Reseeded answer." },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const marker = {
+      type: "custom",
+      customType: AGY_STATE_ENTRY_TYPE,
+      data: {
+        version: 1,
+        kind: "conversation",
+        sessionId: "pi-reseed-404",
+        conversationId: "dead-acp-sess",
+        cwd: "/work",
+        turns: 1,
+      },
+    };
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-reseed-404",
+      getBranchEntries: () => [marker],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      const projectedForRetry = [
+        { role: "user", content: "initial request", timestamp: 1 },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n" },
+          ],
+          api: "antigravity-acp",
+          provider: "antigravity",
+          model: "gemini-4-hydrogen",
+          usage: {} as never,
+          stopReason: "error",
+          errorMessage: "NOT_FOUND (code 404): Requested entity was not found.",
+          timestamp: 2,
+        },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "a.ts" } }],
+          api: "antigravity-acp",
+          provider: "antigravity",
+          model: "gemini-4-hydrogen",
+          usage: {} as never,
+          stopReason: "toolUse",
+          timestamp: 3,
+        },
+        {
+          role: "toolResult",
+          toolCallId: "c1",
+          toolName: "read",
+          content: [{ type: "text", text: "const x = 1;" }],
+          isError: false,
+          timestamp: 4,
+        },
+      ];
+      const msg = await streamSimple(testModel(), makeTranscript(projectedForRetry), {
+        sessionId: "pi-reseed-404",
+      }).result();
+      assert.equal(msg.stopReason, "stop");
+      assert.equal(newSessionCount, 1);
+      assert.equal(seenPrompts.length, 1);
+      const blocks = seenPrompts[0] as Array<{ type: string; text?: string }>;
+      assert.equal(blocks.length, 1);
+      const promptText = blocks[0]?.text ?? "";
+      assert.match(promptText, /<conversation_history>/);
+      assert.match(promptText, /initial request/);
+      assert.match(promptText, /const x = 1;/);
+      assert.ok(promptText.endsWith(RETRY_AFTER_TOOL_CONTINUATION_PROMPT));
+      assert.equal(promptText.includes("NOT_FOUND"), false);
+    } finally {
+      await runtime.dispose();
+    }
   }
 });
