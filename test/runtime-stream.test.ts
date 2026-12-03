@@ -5956,64 +5956,77 @@ test("background warmup cancels on shutdown and session_shutdown awaits in-fligh
 });
 
 test("refreshModels uses 5s silent fallback for background refresh and full timeout + errors when forced", async () => {
-  const harness = createStaleAwareExtensionHarness();
-  let registeredConfig:
-    | {
-        refreshModels?: (context: {
-          allowNetwork: boolean;
-          force: boolean;
-          signal: AbortSignal;
-        }) => Promise<Array<{ id: string }>>;
-      }
-    | undefined;
-  const mockPi = {
-    ...harness.mockPi,
-    registerProvider(_id: string, config: typeof registeredConfig) {
-      registeredConfig = config;
-    },
-  };
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-refresh-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
 
-  const probeCalls: Array<{ timeoutMs?: number }> = [];
-  let mode: "throw" | "empty" = "throw";
+  try {
+    const harness = createStaleAwareExtensionHarness();
+    let registeredConfig:
+      | {
+          refreshModels?: (context: {
+            allowNetwork: boolean;
+            force: boolean;
+            signal: AbortSignal;
+          }) => Promise<Array<{ id: string }>>;
+        }
+      | undefined;
+    const mockPi = {
+      ...harness.mockPi,
+      registerProvider(_id: string, config: typeof registeredConfig) {
+        registeredConfig = config;
+      },
+    };
 
-  const ext = createAntigravityExtension({
-    probeModels: async (opts) => {
-      probeCalls.push({ timeoutMs: opts?.timeoutMs });
-      if (mode === "throw") throw new Error("agy models failed");
-      return [];
-    },
-  });
-  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+    const probeCalls: Array<{ timeoutMs?: number }> = [];
+    let mode: "throw" | "empty" = "throw";
 
-  const refreshModels = registeredConfig?.refreshModels;
-  assert.ok(refreshModels);
-  const controller = new AbortController();
+    const ext = createAntigravityExtension({
+      probeModels: async (opts) => {
+        probeCalls.push({ timeoutMs: opts?.timeoutMs });
+        if (mode === "throw") throw new Error("agy models failed");
+        return [];
+      },
+    });
+    ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
-  // Background refresh uses 5s timeout and swallows probe errors, returning cached models.
-  const bgResult = await refreshModels({
-    allowNetwork: true,
-    force: false,
-    signal: controller.signal,
-  });
-  assert.ok(bgResult.length > 0);
-  assert.deepEqual(probeCalls, [{ timeoutMs: 5_000 }]);
+    const refreshModels = registeredConfig?.refreshModels;
+    assert.ok(refreshModels);
+    const controller = new AbortController();
 
-  // Forced refresh (/agy-models) uses probeAgyModels default timeout and surfaces errors.
-  probeCalls.length = 0;
-  await assert.rejects(
-    () => refreshModels({ allowNetwork: true, force: true, signal: controller.signal }),
-    /agy models failed/,
-  );
-  assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
+    // Background refresh uses 5s timeout and swallows probe errors, returning cached models.
+    const bgResult = await refreshModels({
+      allowNetwork: true,
+      force: false,
+      signal: controller.signal,
+    });
+    assert.ok(bgResult.length > 0);
+    assert.deepEqual(probeCalls, [{ timeoutMs: 5_000 }]);
 
-  // Forced refresh returning [] also surfaces an explicit error instead of silently keeping stale models.
-  mode = "empty";
-  probeCalls.length = 0;
-  await assert.rejects(
-    () => refreshModels({ allowNetwork: true, force: true, signal: controller.signal }),
-    /returned no models/,
-  );
-  assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
+    // Forced refresh (/agy-models) uses probeAgyModels default timeout and surfaces errors.
+    probeCalls.length = 0;
+    await assert.rejects(
+      () => refreshModels({ allowNetwork: true, force: true, signal: controller.signal }),
+      /agy models failed/,
+    );
+    assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
+
+    // Forced refresh returning [] also surfaces an explicit error instead of silently keeping stale models.
+    mode = "empty";
+    probeCalls.length = 0;
+    await assert.rejects(
+      () => refreshModels({ allowNetwork: true, force: true, signal: controller.signal }),
+      /returned no models/,
+    );
+    assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
+  } finally {
+    if (prevAgentDir === undefined) {
+      delete process.env.PI_CODING_AGENT_DIR;
+    } else {
+      process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    }
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
 });
 
 test("runtime recovers -32002 on setConfigOption and fails fast on -32602", async () => {

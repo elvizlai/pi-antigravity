@@ -108,7 +108,9 @@ export function registerProcessGroupDeathHooks(): void {
   if (process.platform !== "win32") {
     process.on("SIGHUP", () => {
       sweepTrackedProcessGroups();
-      process.exit(129);
+      if (process.listenerCount("SIGHUP") <= 1) {
+        process.exit(129);
+      }
     });
   }
 }

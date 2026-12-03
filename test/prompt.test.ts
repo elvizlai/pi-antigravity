@@ -440,6 +440,7 @@ test("resolveAgyBranchState distinguishes none, active, reset, compaction, and t
   assert.deepEqual(
     resolveAgyBranchState("pi-1", "/work", [
       markerT1,
+      { type: "usage" },
       { type: "custom_message" },
       { type: "message", message: { role: "bashExecution" } },
       { type: "message", message: { role: "user" } },
@@ -515,10 +516,11 @@ test("resolveInTurnBranchState allows trailing live-turn messages while enforcin
     "ok",
   );
 
-  // Turn N mid-turn steering / subagent-notify after antigravity-state(turns=4).
+  // Turn N mid-turn steering / subagent-notify / usage entries after antigravity-state(turns=4).
   assert.equal(
     resolveInTurnBranchState("pi-1", "/work", [
       markerT4,
+      { type: "usage" },
       { type: "custom_message" },
       { type: "message", message: { role: "assistant" } },
       { type: "message", message: { role: "toolResult" } },
@@ -913,6 +915,7 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
       data: parentState,
     },
     { type: "label", id: "lbl1", parentId: "m1" },
+    { type: "usage", id: "u-usage", parentId: "lbl1" },
   ];
 
   const candidate = findAgyForkCandidate("pi-child", "/work", cleanBranch);

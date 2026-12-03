@@ -57,6 +57,7 @@ const NON_CONTEXT_ENTRY_TYPES = new Set([
   "session_info",
   "thinking_level_change",
   "model_change",
+  "usage",
 ]);
 
 function isBoundedString(value: unknown, maxLen: number): value is string {

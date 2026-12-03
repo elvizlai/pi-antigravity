@@ -350,6 +350,9 @@ export class AgyPiBridge {
     res.once("close", () => {
       if (!res.writableEnded) disconnect.abort();
     });
+    res.on("error", () => {
+      disconnect.abort();
+    });
     req.on("error", () => {
       aborted = true;
       disconnect.abort();
