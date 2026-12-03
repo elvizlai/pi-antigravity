@@ -78,8 +78,21 @@ test("formatAgyCall renders standard ACP kind, title, locations, and opaque rawI
   assert.doesNotMatch(other, /ERR:/);
   assert.equal(other, 'Parallel Review role "Auditor", count 2, nested {…} …');
 
-  // Search results summarize line count without inspecting internal tool names.
+  // Search and edit results summarize counts without inspecting internal tool names.
   assert.deepEqual(summarizeAgyResult("search", "a.ts:1:foo\nb.ts:2:bar"), { counts: "2 lines" });
+  assert.deepEqual(summarizeAgyResult("edit", "diff: a.ts -1 lines +2 lines"), {
+    counts: "-1/+2 lines",
+  });
+  assert.deepEqual(summarizeAgyResult("edit", "diff: a.ts +1 lines"), { counts: "+1 line" });
+  assert.deepEqual(
+    summarizeAgyResult(
+      "edit",
+      "diff: a.ts -1 lines +2 lines\ndiff: a.ts -2 lines +1 lines\ndiff: a.ts +3 lines",
+    ),
+    { counts: "3 edits (-3/+6 lines)" },
+  );
+  assert.deepEqual(summarizeAgyResult("edit", "diff: a.ts\ndiff: b.ts"), { counts: "2 edits" });
+  assert.deepEqual(summarizeAgyResult("edit", "Edited file successfully"), {});
   assert.deepEqual(summarizeAgyResult("read", "a.ts\nb.ts"), {});
 });
 

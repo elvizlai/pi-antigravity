@@ -95,6 +95,7 @@ function parseExtraDirs(raw: unknown): string[] {
 
 export interface AntigravityExtensionDeps {
   fetchUsage?: typeof fetchAgyUsage;
+  probeModels?: typeof probeAgyModels;
   createRuntime?: (deps: AgyRuntimeDeps) => AgyRuntime;
 }
 
@@ -102,6 +103,7 @@ export function createAntigravityExtension(
   deps: AntigravityExtensionDeps = {},
 ): (pi: ExtensionAPI) => void {
   const fetchUsage = deps.fetchUsage ?? fetchAgyUsage;
+  const probeModels = deps.probeModels ?? probeAgyModels;
   const buildRuntime = deps.createRuntime ?? ((runtimeDeps) => new AgyRuntime(runtimeDeps));
 
   return function antigravityExtension(pi: ExtensionAPI): void {
@@ -378,9 +380,9 @@ export function createAntigravityExtension(
         if (!context.force && modelCacheIsFresh({ fetchedAt: modelsFetchedAt })) {
           return toProviderModelConfigs(currentModels);
         }
-        const probed = await probeAgyModels({ signal: context.signal, timeoutMs: 5_000 }).catch(
-          () => [],
-        );
+        const probed = context.force
+          ? await probeModels({ signal: context.signal })
+          : await probeModels({ signal: context.signal, timeoutMs: 5_000 }).catch(() => []);
         if (probed.length > 0) {
           currentModels = mergeModelLists(probed, getFallbackModels());
           modelsFetchedAt = Date.now();
@@ -392,6 +394,8 @@ export function createAntigravityExtension(
             })),
             modelsFetchedAt,
           });
+        } else if (context.force) {
+          throw new Error("`agy models` returned no models.");
         }
         return toProviderModelConfigs(currentModels);
       },

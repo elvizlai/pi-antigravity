@@ -95,6 +95,29 @@ test("acpUpdateToActivity normalizes thought, text, context usage, locations, an
     ]),
     "standard content",
   );
+  assert.equal(
+    extractAcpToolOutput(undefined, [
+      { type: "diff", path: "a.ts", oldText: "old1", newText: "new1\nnew2" },
+      { type: "diff", path: "a.ts", oldText: "old3\nold4", newText: "new3" },
+    ]),
+    "diff: a.ts -1 lines +2 lines\ndiff: a.ts -2 lines +1 lines",
+  );
+  assert.equal(
+    extractAcpToolOutput(undefined, [
+      { type: "diff", path: "new.ts", oldText: "", newText: "a\nb" },
+    ]),
+    "diff: new.ts +2 lines",
+  );
+  assert.equal(
+    extractAcpToolOutput(undefined, [
+      { type: "diff", path: "del.ts", oldText: "a\nb", newText: "" },
+    ]),
+    "diff: del.ts -2 lines",
+  );
+  assert.equal(
+    extractAcpToolOutput(undefined, [{ type: "diff", path: "noop.ts", oldText: "", newText: "" }]),
+    "diff: noop.ts",
+  );
   assert.equal(extractAcpToolOutput({ output: "fallback raw" }, undefined), "fallback raw");
 });
 

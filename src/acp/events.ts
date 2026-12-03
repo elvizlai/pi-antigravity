@@ -109,8 +109,12 @@ function extractTextFromContentBlock(block: unknown): string | undefined {
     const newText = typeof rec.newText === "string" ? rec.newText : undefined;
     const parts = [
       filePath ? `diff: ${filePath}` : "diff",
-      oldText !== undefined ? `-${oldText.split("\n").length} lines` : undefined,
-      newText !== undefined ? `+${newText.split("\n").length} lines` : undefined,
+      oldText !== undefined && oldText.length > 0
+        ? `-${oldText.split("\n").length} lines`
+        : undefined,
+      newText !== undefined && newText.length > 0
+        ? `+${newText.split("\n").length} lines`
+        : undefined,
     ].filter(Boolean);
     return parts.join(" ");
   }

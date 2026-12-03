@@ -10,6 +10,7 @@ import {
   formatReset,
   parseAgyUsageJson,
   remainingPercent,
+  supportsAgyUsageSubcommand,
   usageBar,
   usageWindowLabel,
 } from "../src/acp/usage.ts";
@@ -71,17 +72,29 @@ const USAGE_JSON = `{
   }
 }`;
 
-test("buildAgyUsageArgs expands /usage in print mode without disabling slash commands", () => {
-  const args = buildAgyUsageArgs(30_000);
-  assert.deepEqual(args, [
-    "--print",
-    "/usage",
+test("buildAgyUsageArgs selects agy usage subcommand on >= 1.5.22 and print fallback on older releases", () => {
+  assert.equal(supportsAgyUsageSubcommand(undefined), false);
+  assert.equal(supportsAgyUsageSubcommand("not-semver"), false);
+  assert.equal(supportsAgyUsageSubcommand("1.5.16"), false);
+  assert.equal(supportsAgyUsageSubcommand("1.5.21"), false);
+  assert.equal(supportsAgyUsageSubcommand("1.5.22"), true);
+  assert.equal(supportsAgyUsageSubcommand("1.6.0"), true);
+
+  const legacyDefault = buildAgyUsageArgs(30_000);
+  const legacy1521 = buildAgyUsageArgs(30_000, { agyVersion: "1.5.21" });
+  const expectedLegacy = ["--print", "/usage", "--output-format", "json", "--print-timeout", "30s"];
+  assert.deepEqual(legacyDefault, expectedLegacy);
+  assert.deepEqual(legacy1521, expectedLegacy);
+  assert.ok(!legacyDefault.includes("--disable-slash-commands"));
+
+  assert.deepEqual(buildAgyUsageArgs(30_000, { agyVersion: "1.5.22" }), [
+    "usage",
     "--output-format",
     "json",
-    "--print-timeout",
-    "30s",
   ]);
-  assert.ok(!args.includes("--disable-slash-commands"));
+  const v16Args = buildAgyUsageArgs(30_000, { agyVersion: "1.6.0" });
+  assert.deepEqual(v16Args, ["usage", "--output-format", "json"]);
+  assert.ok(!v16Args.includes("--print-timeout"));
 });
 
 test("parseAgyUsageJson parses groups and unwraps stream-json envelopes", () => {
@@ -200,12 +213,15 @@ test("formatAgyUsageShort selects model group and paints warning/error pace", ()
   assert.equal(paced, "<error>5m:5%</error> · <warning>5d:38%</warning>");
 });
 
-test("fetchAgyUsage invokes public print /usage flags, surfaces errors, and honors AbortSignal", async () => {
-  let capturedArgs: readonly string[] | undefined;
-  const report = await fetchAgyUsage({
-    binary: "agy-test",
-    spawnOverride: ((_file: string, args: readonly string[]) => {
-      capturedArgs = args;
+test("fetchAgyUsage routes by agy version, surfaces errors, and honors AbortSignal", async () => {
+  const makeSpawn = (
+    onSpawn: (file: string, args: readonly string[]) => void,
+    exitCode: number,
+    stdout = "",
+    stderr = "",
+  ) =>
+    ((file: string, args: readonly string[]) => {
+      onSpawn(file, args);
       const child = new EventEmitter() as EventEmitter & {
         stdout: PassThrough;
         stderr: PassThrough;
@@ -213,12 +229,27 @@ test("fetchAgyUsage invokes public print /usage flags, surfaces errors, and hono
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
       queueMicrotask(() => {
-        child.stdout.write(USAGE_JSON);
-        child.emit("close", 0);
+        if (stdout) child.stdout.write(stdout);
+        if (stderr) child.stderr.write(stderr);
+        child.emit("close", exitCode);
       });
       return child;
-    }) as never,
+    }) as never;
+
+  let capturedFile: string | undefined;
+  let capturedArgs: readonly string[] | undefined;
+  const legacyReport = await fetchAgyUsage({
+    binary: "agy-test",
+    spawnOverride: makeSpawn(
+      (file, args) => {
+        capturedFile = file;
+        capturedArgs = args;
+      },
+      0,
+      USAGE_JSON,
+    ),
   });
+  assert.equal(capturedFile, "agy-test");
   assert.deepEqual(capturedArgs, [
     "--print",
     "/usage",
@@ -227,31 +258,116 @@ test("fetchAgyUsage invokes public print /usage flags, surfaces errors, and hono
     "--print-timeout",
     "30s",
   ]);
-  assert.equal(report.groups.length, 2);
+  assert.equal(legacyReport.groups.length, 2);
+
+  const subcommandReport = await fetchAgyUsage({
+    binary: "agy-test",
+    agyVersion: "1.5.22",
+    spawnOverride: makeSpawn(
+      (file, args) => {
+        capturedFile = file;
+        capturedArgs = args;
+      },
+      0,
+      USAGE_JSON,
+    ),
+  });
+  assert.equal(capturedFile, "agy-test");
+  assert.deepEqual(capturedArgs, ["usage", "--output-format", "json"]);
+  assert.equal(subcommandReport.groups.length, 2);
+
+  await fetchAgyUsage({
+    checkBinary: async () => ({ binary: "agy-1522", version: "1.5.22" }),
+    spawnOverride: makeSpawn(
+      (file, args) => {
+        capturedFile = file;
+        capturedArgs = args;
+      },
+      0,
+      USAGE_JSON,
+    ),
+  });
+  assert.equal(capturedFile, "agy-1522");
+  assert.deepEqual(capturedArgs, ["usage", "--output-format", "json"]);
+
+  await fetchAgyUsage({
+    checkBinary: async () => ({ binary: "agy-1521", version: "1.5.21" }),
+    spawnOverride: makeSpawn(
+      (file, args) => {
+        capturedFile = file;
+        capturedArgs = args;
+      },
+      0,
+      USAGE_JSON,
+    ),
+  });
+  assert.equal(capturedFile, "agy-1521");
+  assert.deepEqual(capturedArgs, [
+    "--print",
+    "/usage",
+    "--output-format",
+    "json",
+    "--print-timeout",
+    "30s",
+  ]);
 
   await assert.rejects(
     () =>
       fetchAgyUsage({
         binary: "agy-test",
-        spawnOverride: (() => {
-          const child = new EventEmitter() as EventEmitter & {
-            stdout: PassThrough;
-            stderr: PassThrough;
-          };
-          child.stdout = new PassThrough();
-          child.stderr = new PassThrough();
-          queueMicrotask(() => {
-            child.stderr.write("not logged in\n");
-            child.emit("close", 1);
-          });
-          return child;
-        }) as never,
+        agyVersion: "1.5.22",
+        spawnOverride: makeSpawn(
+          () => {},
+          1,
+          "",
+          "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n",
+        ),
       }),
-    /not logged in/,
+    /Please sign in to view account usage/,
   );
 
   await assert.rejects(
-    () => fetchAgyUsage({ binary: "agy-test", signal: AbortSignal.abort() }),
+    () =>
+      fetchAgyUsage({
+        binary: "agy-test",
+        agyVersion: "1.5.21",
+        spawnOverride: makeSpawn(
+          () => {},
+          1,
+          JSON.stringify({ status: "ERROR", error: "authentication failed or timed out" }),
+          "Authentication required. Please visit https://example.com\nWaiting...\n",
+        ),
+      }),
+    (err: unknown) => err instanceof Error && err.message === "authentication failed or timed out",
+  );
+
+  await assert.rejects(
+    () =>
+      fetchAgyUsage({
+        binary: "agy-test",
+        agyVersion: "1.5.21",
+        spawnOverride: makeSpawn(
+          () => {},
+          1,
+          `${JSON.stringify({ event: "init" })}\n${JSON.stringify({ event: "result", result: { status: "ERROR", error: "usage unavailable" } })}\n`,
+          "",
+        ),
+      }),
+    (err: unknown) => err instanceof Error && err.message === "usage unavailable",
+  );
+
+  let checkCalled = false;
+  await assert.rejects(
+    () =>
+      fetchAgyUsage({
+        binary: "agy-test",
+        signal: AbortSignal.abort(),
+        checkBinary: async () => {
+          checkCalled = true;
+          return { binary: "agy-test", version: "1.5.22" };
+        },
+      }),
     (err: unknown) => err instanceof Error && err.name === "AbortError",
   );
+  assert.equal(checkCalled, false);
 });

@@ -168,7 +168,7 @@ async function readSkillBundle(skill: SkillLite): Promise<{
     // Resource listing is best-effort; the SKILL.md body is the payload.
   }
 
-  const parts = [body.trim()];
+  const parts = [`Skill file: ${skill.filePath}`, body.trim()];
   if (resources.length > 0) {
     parts.push(
       "---",

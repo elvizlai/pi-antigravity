@@ -123,15 +123,45 @@ export interface AgyResultSummary {
   counts?: string;
 }
 
-/** Derive a generic line-count summary for standard ACP `search` tool results. */
+const DIFF_LINE_RE = /^diff(?::\s+\S.*|\s|$)/;
+const DIFF_REMOVED_RE = /-(\d+)\s+lines?\b/;
+const DIFF_ADDED_RE = /\+(\d+)\s+lines?\b/;
+
+/** Derive a generic count summary for standard ACP `search` and `edit` tool results. */
 export function summarizeAgyResult(
   kind: string | undefined,
   output: string | undefined,
 ): AgyResultSummary {
+  const normalizedKind = kind?.trim().toLowerCase();
   const lines = (output ?? "").split("\n").filter((line) => line.trim());
-  if (kind?.trim().toLowerCase() === "search" && lines.length > 0) {
+  if (normalizedKind === "search" && lines.length > 0) {
     const count = lines.length;
     return { counts: `${count} line${count === 1 ? "" : "s"}` };
+  }
+  if (
+    normalizedKind === "edit" &&
+    lines.length > 0 &&
+    lines.every((line) => DIFF_LINE_RE.test(line))
+  ) {
+    let removed = 0;
+    let added = 0;
+    for (const line of lines) {
+      const rem = DIFF_REMOVED_RE.exec(line);
+      if (rem) removed += Number(rem[1]);
+      const add = DIFF_ADDED_RE.exec(line);
+      if (add) added += Number(add[1]);
+    }
+    const delta = [removed > 0 ? `-${removed}` : undefined, added > 0 ? `+${added}` : undefined]
+      .filter(Boolean)
+      .join("/");
+    if (lines.length > 1) {
+      return {
+        counts: delta ? `${lines.length} edits (${delta} lines)` : `${lines.length} edits`,
+      };
+    }
+    if (delta) {
+      return { counts: `${delta} line${removed + added === 1 ? "" : "s"}` };
+    }
   }
   return {};
 }

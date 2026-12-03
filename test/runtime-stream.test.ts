@@ -5950,3 +5950,64 @@ test("background warmup cancels on shutdown and session_shutdown awaits in-fligh
     process.off("unhandledRejection", onUnhandled);
   }
 });
+
+test("refreshModels uses 5s silent fallback for background refresh and full timeout + errors when forced", async () => {
+  const harness = createStaleAwareExtensionHarness();
+  let registeredConfig:
+    | {
+        refreshModels?: (context: {
+          allowNetwork: boolean;
+          force: boolean;
+          signal: AbortSignal;
+        }) => Promise<Array<{ id: string }>>;
+      }
+    | undefined;
+  const mockPi = {
+    ...harness.mockPi,
+    registerProvider(_id: string, config: typeof registeredConfig) {
+      registeredConfig = config;
+    },
+  };
+
+  const probeCalls: Array<{ timeoutMs?: number }> = [];
+  let mode: "throw" | "empty" = "throw";
+
+  const ext = createAntigravityExtension({
+    probeModels: async (opts) => {
+      probeCalls.push({ timeoutMs: opts?.timeoutMs });
+      if (mode === "throw") throw new Error("agy models failed");
+      return [];
+    },
+  });
+  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+  const refreshModels = registeredConfig?.refreshModels;
+  assert.ok(refreshModels);
+  const controller = new AbortController();
+
+  // Background refresh uses 5s timeout and swallows probe errors, returning cached models.
+  const bgResult = await refreshModels({
+    allowNetwork: true,
+    force: false,
+    signal: controller.signal,
+  });
+  assert.ok(bgResult.length > 0);
+  assert.deepEqual(probeCalls, [{ timeoutMs: 5_000 }]);
+
+  // Forced refresh (/agy-models) uses probeAgyModels default timeout and surfaces errors.
+  probeCalls.length = 0;
+  await assert.rejects(
+    () => refreshModels({ allowNetwork: true, force: true, signal: controller.signal }),
+    /agy models failed/,
+  );
+  assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
+
+  // Forced refresh returning [] also surfaces an explicit error instead of silently keeping stale models.
+  mode = "empty";
+  probeCalls.length = 0;
+  await assert.rejects(
+    () => refreshModels({ allowNetwork: true, force: true, signal: controller.signal }),
+    /returned no models/,
+  );
+  assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
+});

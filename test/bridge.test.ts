@@ -143,7 +143,12 @@ test("AgyPiBridge enforces token header, exposes tools/list + activate_skill, an
     const skillJson = (await skillRes.json()) as {
       result: { content: Array<{ text: string }> };
     };
-    assert.match(skillJson.result.content[0]?.text ?? "", /# Demo Skill/);
+    const skillText = skillJson.result.content[0]?.text ?? "";
+    assert.match(
+      skillText,
+      new RegExp(`^Skill file: ${skillFile.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+    );
+    assert.match(skillText, /# Demo Skill/);
 
     const callPromise = fetch(url, {
       method: "POST",
