@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
@@ -15,9 +18,12 @@ import {
 import {
   AGY_STATE_ENTRY_TYPE,
   findActiveAgyConversation,
+  findAgyForkCandidate,
   parseAgyStateEntry,
   resolveAgyBranchState,
+  resolveForkableParentAgyConversation,
   resolveInTurnBranchState,
+  verifyParentSessionForkable,
 } from "../src/provider/state.ts";
 
 function asTranscript(messages: TranscriptContext["messages"]): TranscriptContext["messages"] {
@@ -885,4 +891,188 @@ test("buildSeededSessionPrompt omits errored assistant messages even when they c
   assert.match(text, /continue$/);
   assert.equal(text.includes("NOT_FOUND"), false);
   assert.equal(text.includes("Requested entity was not found"), false);
+});
+
+test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkableParentAgyConversation enforce exact parent-tip soundness", async () => {
+  const parentState = {
+    version: 1,
+    kind: "conversation",
+    sessionId: "pi-parent",
+    conversationId: "agy-parent-1",
+    cwd: "/work",
+    turns: 2,
+  };
+  const cleanBranch = [
+    { type: "message", id: "u1", parentId: null, message: { role: "user" } },
+    { type: "message", id: "a1", parentId: "u1", message: { role: "assistant" } },
+    {
+      type: "custom",
+      id: "m1",
+      parentId: "a1",
+      customType: AGY_STATE_ENTRY_TYPE,
+      data: parentState,
+    },
+    { type: "label", id: "lbl1", parentId: "m1" },
+  ];
+
+  const candidate = findAgyForkCandidate("pi-child", "/work", cleanBranch);
+  assert.deepEqual(candidate, {
+    parentSessionId: "pi-parent",
+    markerEntryId: "m1",
+    conversationId: "agy-parent-1",
+    cwd: "/work",
+    turns: 2,
+  });
+
+  // Trailing message or same sessionId or turns === 0 or missing id are rejected.
+  assert.equal(
+    findAgyForkCandidate("pi-child", "/work", [
+      ...cleanBranch,
+      { type: "message", id: "u2", message: { role: "user" } },
+    ]),
+    undefined,
+  );
+  assert.equal(findAgyForkCandidate("pi-parent", "/work", cleanBranch), undefined);
+  assert.equal(
+    findAgyForkCandidate("pi-child", "/work", [
+      {
+        type: "custom",
+        id: "m0",
+        customType: AGY_STATE_ENTRY_TYPE,
+        data: { ...parentState, turns: 0 },
+      },
+    ]),
+    undefined,
+  );
+  assert.equal(
+    findAgyForkCandidate("pi-child", "/work", [
+      { type: "custom", customType: AGY_STATE_ENTRY_TYPE, data: parentState },
+    ]),
+    undefined,
+  );
+
+  // Pure verification checks.
+  assert.equal(verifyParentSessionForkable("pi-parent", cleanBranch, candidate), true);
+  assert.equal(verifyParentSessionForkable("other-parent", cleanBranch, candidate), false);
+  assert.equal(
+    verifyParentSessionForkable(
+      "pi-parent",
+      [...cleanBranch, { type: "message", id: "u2", parentId: "m1", message: { role: "user" } }],
+      candidate,
+    ),
+    false,
+  );
+  assert.equal(
+    verifyParentSessionForkable(
+      "pi-parent",
+      [
+        ...cleanBranch,
+        {
+          type: "custom",
+          id: "m-reset",
+          parentId: "lbl1",
+          customType: AGY_STATE_ENTRY_TYPE,
+          data: { version: 1, kind: "reset", sessionId: "pi-parent", cwd: "/work" },
+        },
+      ],
+      candidate,
+    ),
+    false,
+  );
+  // /tree rewind before a sibling branch with turns=3 anywhere in parentEntries fails.
+  assert.equal(
+    verifyParentSessionForkable(
+      "pi-parent",
+      [
+        ...cleanBranch,
+        {
+          type: "custom",
+          id: "m-other-branch",
+          parentId: "u1",
+          customType: AGY_STATE_ENTRY_TYPE,
+          data: { ...parentState, turns: 3 },
+        },
+      ],
+      candidate,
+    ),
+    false,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-fork-state-"));
+  try {
+    const parentFile = path.join(tmpDir, "parent.jsonl");
+    const header = { type: "session", version: 3, id: "pi-parent", cwd: "/work" };
+    fs.writeFileSync(
+      parentFile,
+      [header, ...cleanBranch].map((entry) => JSON.stringify(entry)).join("\n"),
+    );
+
+    const resolved = await resolveForkableParentAgyConversation({
+      sessionId: "pi-child",
+      cwd: "/work",
+      branchEntries: cleanBranch,
+      previousSessionFile: parentFile,
+    });
+    assert.deepEqual(resolved, { conversationId: "agy-parent-1", turns: 2 });
+
+    // Parent /fork rewind: parent file has a child user message after m1.
+    const rewoundParentFile = path.join(tmpDir, "rewound-parent.jsonl");
+    fs.writeFileSync(
+      rewoundParentFile,
+      [
+        header,
+        ...cleanBranch,
+        { type: "message", id: "u-after", parentId: "m1", message: { role: "user" } },
+      ]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n"),
+    );
+    assert.equal(
+      await resolveForkableParentAgyConversation({
+        sessionId: "pi-child",
+        cwd: "/work",
+        branchEntries: cleanBranch,
+        previousSessionFile: rewoundParentFile,
+      }),
+      undefined,
+    );
+
+    // Corrupt JSONL or missing file returns undefined cleanly.
+    const corruptFile = path.join(tmpDir, "corrupt.jsonl");
+    fs.writeFileSync(corruptFile, "{bad json\n");
+    assert.equal(
+      await resolveForkableParentAgyConversation({
+        sessionId: "pi-child",
+        cwd: "/work",
+        branchEntries: cleanBranch,
+        previousSessionFile: corruptFile,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await resolveForkableParentAgyConversation({
+        sessionId: "pi-child",
+        cwd: "/work",
+        branchEntries: cleanBranch,
+        previousSessionFile: path.join(tmpDir, "missing.jsonl"),
+      }),
+      undefined,
+    );
+
+    // Aborted signal returns undefined cleanly.
+    const ac = new AbortController();
+    ac.abort();
+    assert.equal(
+      await resolveForkableParentAgyConversation({
+        sessionId: "pi-child",
+        cwd: "/work",
+        branchEntries: cleanBranch,
+        previousSessionFile: parentFile,
+        signal: ac.signal,
+      }),
+      undefined,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

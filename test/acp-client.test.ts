@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import test from "node:test";
+import { gte, valid } from "semver";
 import { getAgyBinary } from "../src/acp/binary.ts";
-import { AcpRequestStallError, AgyAcpClient } from "../src/acp/client.ts";
+import {
+  ACP_SESSION_NOT_FOUND_CODE,
+  AcpRequestStallError,
+  AgyAcpClient,
+  isAcpSessionNotFoundError,
+  supportsAcpSessionFork,
+} from "../src/acp/client.ts";
 
 type SpawnProcessFn = NonNullable<ConstructorParameters<typeof AgyAcpClient>[0]["spawnProcess"]>;
 
@@ -203,6 +210,10 @@ test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.
     const init = await client.initialize();
     assert.equal(init.protocolVersion, 1);
     assert.ok(init.agentInfo?.name, "expected ACP agentInfo.name from live agy acp");
+    const ver = init.agentInfo?.version ? valid(init.agentInfo.version) : null;
+    if (ver && gte(ver, "1.5.23")) {
+      assert.equal(client.supportsSessionFork, true);
+    }
   } finally {
     await client.dispose(300);
   }
@@ -314,4 +325,125 @@ test("AgyAcpClient.dispose sends SIGTERM after stdin EOF grace and escalates to 
   await new Promise((r) => setTimeout(r, 30));
   await client2.dispose(30);
   assert.equal(client2.isAlive, false);
+});
+
+test("supportsAcpSessionFork, isAcpSessionNotFoundError, and AgyAcpClient.forkSession handle capabilities and errors", async () => {
+  assert.equal(supportsAcpSessionFork(undefined), false);
+  assert.equal(supportsAcpSessionFork({ agentCapabilities: {} }), false);
+  assert.equal(
+    supportsAcpSessionFork({ agentCapabilities: { sessionCapabilities: { fork: false } } }),
+    false,
+  );
+  assert.equal(
+    supportsAcpSessionFork({ agentCapabilities: { sessionCapabilities: { fork: {} } } }),
+    true,
+  );
+  assert.equal(
+    supportsAcpSessionFork({ agentCapabilities: { session_capabilities: { fork: {} } } }),
+    true,
+  );
+
+  const errNotFound = Object.assign(new Error("Session not found: abc (code -32002)"), {
+    code: ACP_SESSION_NOT_FOUND_CODE,
+  });
+  const errInvalidParams = Object.assign(new Error("Invalid params (code -32602)"), {
+    code: -32602,
+  });
+  assert.equal(isAcpSessionNotFoundError(errNotFound), true);
+  assert.equal(isAcpSessionNotFoundError(errInvalidParams), false);
+  assert.equal(isAcpSessionNotFoundError({ code: -32002 }), false);
+
+  const forkServerScript = `
+    const readline = require("node:readline");
+    const rl = readline.createInterface({ input: process.stdin });
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: { sessionCapabilities: { fork: {} } },
+            agentInfo: { name: "mock-agy", version: "1.5.23" }
+          }
+        }) + "\\n");
+        return;
+      }
+      if (msg.method === "session/fork") {
+        const sid = msg.params?.sessionId;
+        if (sid === "src-ok") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              sessionId: "forked-1",
+              configOptions: [{ id: "mode", category: "mode", type: "select", currentValue: "default" }]
+            }
+          }) + "\\n");
+          return;
+        }
+        if (sid === "src-same") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "src-same" }
+          }) + "\\n");
+          return;
+        }
+        if (sid === "src-empty") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { sessionId: "" }
+          }) + "\\n");
+          return;
+        }
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32002, message: "Session not found: " + sid }
+        }) + "\\n");
+        return;
+      }
+      if (msg.method === "session/close") {
+        process.stderr.write("UNEXPECTED_CLOSE:" + msg.params?.sessionId + "\\n");
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+      }
+    });
+  `;
+
+  const client = new AgyAcpClient({
+    binary: process.execPath,
+    cwd: process.cwd(),
+    spawnProcess: ((binary: string, args: string[], options: Parameters<typeof spawn>[2]) =>
+      spawnMockAcpProcess(forkServerScript, binary, args, options)) as unknown as SpawnProcessFn,
+  });
+
+  try {
+    assert.equal(client.supportsSessionFork, false);
+    await client.initialize();
+    assert.equal(client.supportsSessionFork, true);
+
+    const forked = await client.forkSession({ sessionId: "src-ok", cwd: process.cwd() });
+    assert.equal(forked.sessionId, "forked-1");
+    assert.equal(forked.configOptions?.[0]?.id, "mode");
+
+    await assert.rejects(
+      () => client.forkSession({ sessionId: "src-same", cwd: process.cwd() }),
+      /returned source sessionId/,
+    );
+    await assert.rejects(
+      () => client.forkSession({ sessionId: "src-empty", cwd: process.cwd() }),
+      /empty sessionId/,
+    );
+    await assert.rejects(
+      () => client.forkSession({ sessionId: "src-missing", cwd: process.cwd() }),
+      (err: unknown) => isAcpSessionNotFoundError(err),
+    );
+    assert.equal(client.stderrTail.includes("UNEXPECTED_CLOSE"), false);
+  } finally {
+    await client.dispose(100);
+  }
 });

@@ -11,7 +11,11 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import antigravityExtension, { createAntigravityExtension } from "../index.ts";
-import { type AcpHttpMcpServer, AcpRequestStallError } from "../src/acp/client.ts";
+import {
+  ACP_SESSION_NOT_FOUND_CODE,
+  type AcpHttpMcpServer,
+  AcpRequestStallError,
+} from "../src/acp/client.ts";
 import {
   HINDSIGHT_DISABLE_HOOKS_ENV,
   hasHostHindsightTools,
@@ -6010,4 +6014,704 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
     /returned no models/,
   );
   assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
+});
+
+test("runtime recovers -32002 on setConfigOption and fails fast on -32602", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-32002-cfg-"));
+  let spawnCount = 0;
+  let newCount = 0;
+  let resumeBehavior: "ok" | "fail" = "ok";
+  let setConfigCount = 0;
+  let failConfigCode: number | undefined;
+  const prompts: Array<{ sessionId: string; text: string }> = [];
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    getToolMode: () => "native",
+    checkBinary: async () => ({ binary: "agy", version: "1.5.23" }),
+    createClient: () => {
+      spawnCount += 1;
+      const client: AgyAcpClientLike = {
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          newCount += 1;
+          return {
+            sessionId: `sess-new-${newCount}`,
+            configOptions: [
+              { id: "mode", category: "mode", type: "select", currentValue: "default" },
+              { id: "model", category: "model", type: "select", currentValue: "gemini-4-hydrogen" },
+              {
+                id: "thought_level",
+                category: "thought_level",
+                type: "select",
+                currentValue: "high",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "high", name: "High" },
+                ],
+              },
+            ],
+          };
+        },
+        async resumeSession(opts) {
+          if (resumeBehavior === "fail") {
+            throw Object.assign(new Error(`Session not found: ${opts.sessionId} (code -32002)`), {
+              code: ACP_SESSION_NOT_FOUND_CODE,
+            });
+          }
+          return {
+            sessionId: opts.sessionId,
+            configOptions: [
+              { id: "mode", category: "mode", type: "select", currentValue: "default" },
+              { id: "model", category: "model", type: "select", currentValue: "gemini-4-hydrogen" },
+              {
+                id: "thought_level",
+                category: "thought_level",
+                type: "select",
+                currentValue: "high",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "high", name: "High" },
+                ],
+              },
+            ],
+          };
+        },
+        async setConfigOption(_sid, configId, value) {
+          setConfigCount += 1;
+          if (failConfigCode !== undefined) {
+            const code = failConfigCode;
+            failConfigCode = undefined;
+            throw Object.assign(new Error(`RPC error (code ${code})`), { code });
+          }
+          return {
+            configOptions: [
+              { id: "mode", category: "mode", type: "select", currentValue: "default" },
+              { id: "model", category: "model", type: "select", currentValue: "gemini-4-hydrogen" },
+              {
+                id: "thought_level",
+                category: "thought_level",
+                type: "select",
+                currentValue: configId === "thought_level" ? value : "high",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "high", name: "High" },
+                ],
+              },
+            ],
+          };
+        },
+        cancelSession() {},
+        async prompt(sid, blocks, opts) {
+          const text = blocks.map((b) => (b.type === "text" ? b.text : "[image]")).join("\n");
+          prompts.push({ sessionId: sid, text });
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "ok" },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      };
+      return client;
+    },
+  });
+
+  try {
+    const branchEntries: Array<{ type: string; customType?: string; data?: unknown }> = [];
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-32002-cfg",
+      getBranchEntries: () => branchEntries,
+      replayStore: new AgyReplayStore(),
+    });
+
+    // Turn 1 creates sess-new-1.
+    const t1 = await streamSimple(
+      testModel(),
+      makeTranscript([{ role: "user", content: "first", timestamp: 1 }]),
+    ).result();
+    assert.equal(t1.stopReason, "stop");
+    branchEntries.push({
+      type: "custom",
+      customType: AGY_STATE_ENTRY_TYPE,
+      data: {
+        version: 1,
+        kind: "conversation",
+        sessionId: "pi-32002-cfg",
+        conversationId: "sess-new-1",
+        cwd: "/work",
+        turns: 1,
+      },
+    });
+
+    // Turn 2 reuses cached sess-new-1, hits -32002 on setConfigOption -> recovers via resumeSession on same client.
+    failConfigCode = ACP_SESSION_NOT_FOUND_CODE;
+    resumeBehavior = "ok";
+    const t2 = await streamSimple(
+      testModel(),
+      makeTranscript([
+        { role: "user", content: "first", timestamp: 1 },
+        t1,
+        { role: "user", content: "second", timestamp: 2 },
+      ]),
+      { reasoning: "low" },
+    ).result();
+    assert.equal(t2.stopReason, "stop");
+    assert.equal(spawnCount, 1);
+    assert.equal(newCount, 1);
+    assert.equal(prompts[1]?.sessionId, "sess-new-1");
+
+    // Turn 3 hits -32002 on setConfigOption and resumeSession fails -> falls back to newSession + seeded prompt.
+    failConfigCode = ACP_SESSION_NOT_FOUND_CODE;
+    resumeBehavior = "fail";
+    const t3 = await streamSimple(
+      testModel(),
+      makeTranscript([
+        { role: "user", content: "first", timestamp: 1 },
+        t1,
+        { role: "user", content: "second", timestamp: 2 },
+        t2,
+        { role: "user", content: "third", timestamp: 3 },
+      ]),
+      { reasoning: "high" },
+    ).result();
+    assert.equal(t3.stopReason, "stop");
+    assert.equal(spawnCount, 1);
+    assert.equal(newCount, 2);
+    assert.equal(prompts[2]?.sessionId, "sess-new-2");
+    assert.match(prompts[2]?.text ?? "", /<conversation_history>/);
+
+    // Turn 4 hits -32602 (invalid params) -> does NOT reopen or retry config.
+    failConfigCode = -32602;
+    const setBefore = setConfigCount;
+    const t4 = await streamSimple(
+      testModel(),
+      makeTranscript([
+        { role: "user", content: "first", timestamp: 1 },
+        t3,
+        { role: "user", content: "fourth", timestamp: 4 },
+      ]),
+      { reasoning: "low" },
+    ).result();
+    assert.equal(t4.stopReason, "error");
+    assert.equal(setConfigCount, setBefore + 1);
+    assert.equal(newCount, 2);
+  } finally {
+    await runtime.dispose();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("runtime recovers -32002 on session/prompt before first response without killing healthy router", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-32002-prompt-"));
+  let spawnCount = 0;
+  let disposeCount = 0;
+  let resumeCount = 0;
+  let failNextPrompt = false;
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    getToolMode: () => "native",
+    checkBinary: async () => ({ binary: "agy", version: "1.5.23" }),
+    createClient: () => {
+      spawnCount += 1;
+      const client: AgyAcpClientLike = {
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          return { sessionId: "sess-prompt-1" };
+        },
+        async resumeSession(opts) {
+          resumeCount += 1;
+          return { sessionId: opts.sessionId };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(_sid, _blocks, opts) {
+          if (failNextPrompt) {
+            failNextPrompt = false;
+            throw Object.assign(new Error("Session not found: sess-prompt-1 (code -32002)"), {
+              code: ACP_SESSION_NOT_FOUND_CODE,
+            });
+          }
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "recovered" },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {
+          disposeCount += 1;
+        },
+      };
+      return client;
+    },
+  });
+
+  try {
+    const branchEntries: Array<{ type: string; customType?: string; data?: unknown }> = [];
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-32002-prompt",
+      getBranchEntries: () => branchEntries,
+      replayStore: new AgyReplayStore(),
+    });
+
+    const t1 = await streamSimple(
+      testModel(),
+      makeTranscript([{ role: "user", content: "turn 1", timestamp: 1 }]),
+    ).result();
+    assert.equal(t1.stopReason, "stop");
+    branchEntries.push({
+      type: "custom",
+      customType: AGY_STATE_ENTRY_TYPE,
+      data: {
+        version: 1,
+        kind: "conversation",
+        sessionId: "pi-32002-prompt",
+        conversationId: "sess-prompt-1",
+        cwd: "/work",
+        turns: 1,
+      },
+    });
+
+    // Simulate dead per-session worker while router remains alive.
+    failNextPrompt = true;
+    const failedTurn = await streamSimple(
+      testModel(),
+      makeTranscript([
+        { role: "user", content: "turn 1", timestamp: 1 },
+        t1,
+        { role: "user", content: "turn 2", timestamp: 2 },
+      ]),
+    ).result();
+    assert.equal(failedTurn.stopReason, "error");
+    assert.equal(isRetryableAssistantError(failedTurn), true);
+    assert.match(failedTurn.errorMessage ?? "", /Upstream provider returned an error:.*-32002/);
+    assert.equal(disposeCount, 0);
+    assert.equal(runtime.isConnected, true);
+
+    // Retry resumes on the same warm router and succeeds.
+    const retriedTurn = await streamSimple(
+      testModel(),
+      makeTranscript([
+        { role: "user", content: "turn 1", timestamp: 1 },
+        t1,
+        { role: "user", content: "turn 2", timestamp: 2 },
+      ]),
+    ).result();
+    assert.equal(retriedTurn.stopReason, "stop");
+    assert.equal(spawnCount, 1);
+    assert.equal(resumeCount, 1);
+    assert.equal(disposeCount, 0);
+  } finally {
+    await runtime.dispose();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("session_start(reason: fork) uses ACP session/fork for /clone and falls back safely otherwise", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-fork-ext-"));
+  const tmpSessionsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-fork-jsonl-"));
+
+  function createForkExtensionHarness(initialBranch: unknown[], sessionId = "pi-clone-1") {
+    const handlers = new Map<
+      string,
+      Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
+    >();
+    const branchEntries = [...initialBranch];
+    let activeTools = ["read", "bash"];
+    let registeredProvider:
+      | {
+          streamSimple: ReturnType<typeof createAntigravityStreamSimple>;
+        }
+      | undefined;
+
+    const mockPi = {
+      registerFlag() {},
+      getFlag(name: string) {
+        return name === "agy-tools" ? "agy" : undefined;
+      },
+      getAllTools: () => [
+        { name: "read", description: "Read", parameters: {} },
+        { name: "bash", description: "Bash", parameters: {} },
+        { name: "antigravity", description: "", parameters: {}, exposure: "model-only" },
+      ],
+      getActiveTools: () => [...activeTools],
+      setActiveTools: (next: string[]) => {
+        activeTools = [...next];
+      },
+      getCommands: () => [],
+      registerProvider(
+        _id: string,
+        config: { streamSimple: typeof createAntigravityStreamSimple },
+      ) {
+        registeredProvider = config as unknown as typeof registeredProvider;
+      },
+      registerTool() {},
+      registerEntryRenderer() {},
+      registerCommand() {},
+      on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      appendEntry(customType: string, data: unknown) {
+        branchEntries.push({
+          type: "custom",
+          id: `entry-${branchEntries.length + 1}`,
+          parentId: null,
+          customType,
+          data,
+        });
+      },
+    };
+
+    const mockCtx = {
+      hasUI: true,
+      cwd: "/work",
+      model: { provider: "antigravity", id: "gemini-4-hydrogen" },
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getBranch: () => branchEntries,
+        getEntries: () => branchEntries,
+      },
+      ui: {
+        theme: { fg: (_level: string, text: string) => text },
+        setStatus() {},
+        setWorkingMessage() {},
+        notify() {},
+      },
+    };
+
+    return {
+      mockPi,
+      mockCtx,
+      branchEntries,
+      getStreamSimple: () => registeredProvider?.streamSimple,
+      emit: async (event: string, payload: unknown) => {
+        for (const handler of handlers.get(event) ?? []) {
+          await handler(payload, mockCtx);
+        }
+      },
+    };
+  }
+
+  const parentState: AgyConversationState = {
+    version: 1,
+    kind: "conversation",
+    sessionId: "pi-parent",
+    conversationId: "agy-parent-1",
+    cwd: "/work",
+    turns: 2,
+  };
+  const parentEntries = [
+    { type: "message", id: "u1", parentId: null, message: { role: "user" } },
+    { type: "message", id: "a1", parentId: "u1", message: { role: "assistant" } },
+    {
+      type: "custom",
+      id: "m1",
+      parentId: "a1",
+      customType: AGY_STATE_ENTRY_TYPE,
+      data: parentState,
+    },
+  ];
+  const cleanParentFile = path.join(tmpSessionsDir, "clean-parent.jsonl");
+  fs.writeFileSync(
+    cleanParentFile,
+    [{ type: "session", version: 3, id: "pi-parent", cwd: "/work" }, ...parentEntries]
+      .map((entry) => JSON.stringify(entry))
+      .join("\n"),
+  );
+  const rewoundParentFile = path.join(tmpSessionsDir, "rewound-parent.jsonl");
+  fs.writeFileSync(
+    rewoundParentFile,
+    [
+      { type: "session", version: 3, id: "pi-parent", cwd: "/work" },
+      ...parentEntries,
+      { type: "message", id: "u2", parentId: "m1", message: { role: "user" } },
+    ]
+      .map((entry) => JSON.stringify(entry))
+      .join("\n"),
+  );
+
+  try {
+    // 1. Eager warmup forks during session_start(reason: "fork") and Turn 1 reuses forked session without seeding.
+    {
+      const calls: string[] = [];
+      const prompts: Array<{ sessionId: string; text: string }> = [];
+      const harness = createForkExtensionHarness(parentEntries, "pi-clone-eager");
+      const ext = createAntigravityExtension({
+        fetchUsage: async () => ({ groups: [] }),
+        createRuntime: (deps) =>
+          new AgyRuntime({
+            ...deps,
+            agentsDir,
+            checkBinary: async () => ({ binary: "agy", version: "1.5.23" }),
+            createClient: () => ({
+              isAlive: true,
+              supportsSessionFork: true,
+              async initialize() {
+                calls.push("init");
+                return {
+                  protocolVersion: 1,
+                  agentCapabilities: { sessionCapabilities: { fork: {} } },
+                };
+              },
+              async newSession() {
+                calls.push("new");
+                return { sessionId: "agy-new-unexpected" };
+              },
+              async resumeSession(opts) {
+                calls.push(`resume:${opts.sessionId}`);
+                return { sessionId: opts.sessionId };
+              },
+              async forkSession(opts) {
+                calls.push(`fork:${opts.sessionId}`);
+                return { sessionId: "agy-forked-1" };
+              },
+              async setConfigOption() {
+                return {};
+              },
+              cancelSession() {},
+              async prompt(sid, blocks, opts) {
+                const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+                prompts.push({ sessionId: sid, text });
+                opts?.onUpdate?.({
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "fork-ok" },
+                });
+                return { stopReason: "end_turn" };
+              },
+              async dispose() {},
+            }),
+          }),
+      });
+      ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+      await harness.emit("session_start", {
+        type: "session_start",
+        reason: "fork",
+        previousSessionFile: cleanParentFile,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.deepEqual(calls, ["init", "fork:agy-parent-1"]);
+      const forkedMarker = harness.branchEntries.at(-1) as { data?: AgyConversationState };
+      assert.equal(forkedMarker?.data?.conversationId, "agy-forked-1");
+      assert.equal(forkedMarker?.data?.turns, 2);
+
+      const streamSimple = harness.getStreamSimple();
+      assert.ok(streamSimple);
+      const res = await streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "old", timestamp: 1 },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "old reply" }],
+            api: "antigravity-acp",
+            provider: "antigravity",
+            model: "gemini-4-hydrogen",
+            usage: {} as never,
+            stopReason: "stop",
+            timestamp: 2,
+          },
+          { role: "user", content: "follow-up on clone", timestamp: 3 },
+        ]),
+        { sessionId: "pi-clone-eager" },
+      ).result();
+      assert.equal(res.stopReason, "stop");
+      await harness.emit("agent_end", {});
+      assert.deepEqual(prompts, [{ sessionId: "agy-forked-1", text: "follow-up on clone" }]);
+      const postTurnMarker = harness.branchEntries.at(-1) as { data?: AgyConversationState };
+      assert.equal(postTurnMarker?.data?.turns, 3);
+      await harness.emit("session_shutdown", {});
+    }
+
+    // 2. Turn 1 racing an in-flight background fork awaits warmup and reuses forked session without seeding.
+    {
+      let resolveFork!: (val: { sessionId: string }) => void;
+      const prompts: Array<{ sessionId: string; text: string }> = [];
+      let newCount = 0;
+      const harness = createForkExtensionHarness(parentEntries, "pi-clone-inflight");
+      const ext = createAntigravityExtension({
+        fetchUsage: async () => ({ groups: [] }),
+        createRuntime: (deps) =>
+          new AgyRuntime({
+            ...deps,
+            agentsDir,
+            checkBinary: async () => ({ binary: "agy", version: "1.5.23" }),
+            createClient: () => ({
+              isAlive: true,
+              supportsSessionFork: true,
+              async initialize() {
+                return {
+                  protocolVersion: 1,
+                  agentCapabilities: { sessionCapabilities: { fork: {} } },
+                };
+              },
+              async newSession() {
+                newCount += 1;
+                return { sessionId: "agy-new-unexpected" };
+              },
+              async resumeSession(opts) {
+                return { sessionId: opts.sessionId };
+              },
+              async forkSession() {
+                return await new Promise<{ sessionId: string }>((resolve) => {
+                  resolveFork = resolve;
+                });
+              },
+              async setConfigOption() {
+                return {};
+              },
+              cancelSession() {},
+              async prompt(sid, blocks, opts) {
+                const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+                prompts.push({ sessionId: sid, text });
+                opts?.onUpdate?.({
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "inflight-ok" },
+                });
+                return { stopReason: "end_turn" };
+              },
+              async dispose() {},
+            }),
+          }),
+      });
+      ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+      await harness.emit("session_start", {
+        type: "session_start",
+        reason: "fork",
+        previousSessionFile: cleanParentFile,
+      });
+      // Let microtask start warmupClient and enter forkSession before sending Turn 1.
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const streamSimple = harness.getStreamSimple();
+      assert.ok(streamSimple);
+      const turnPromise = streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "old", timestamp: 1 },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "old reply" }],
+            api: "antigravity-acp",
+            provider: "antigravity",
+            model: "gemini-4-hydrogen",
+            usage: {} as never,
+            stopReason: "stop",
+            timestamp: 2,
+          },
+          { role: "user", content: "fast prompt", timestamp: 3 },
+        ]),
+        { sessionId: "pi-clone-inflight" },
+      ).result();
+
+      await new Promise((r) => setTimeout(r, 10));
+      resolveFork({ sessionId: "agy-forked-inflight" });
+      const res = await turnPromise;
+      assert.equal(res.stopReason, "stop");
+      assert.equal(newCount, 0);
+      assert.deepEqual(prompts, [{ sessionId: "agy-forked-inflight", text: "fast prompt" }]);
+      await harness.emit("session_shutdown", {});
+    }
+
+    // 3. Unsupported server (agy <= 1.5.22) and rewound /fork parent both fall back to seeded newSession.
+    for (const variant of ["unsupported-cap", "rewound-parent"] as const) {
+      let forkCount = 0;
+      const prompts: Array<{ sessionId: string; text: string }> = [];
+      const harness = createForkExtensionHarness(parentEntries, `pi-${variant}`);
+      const ext = createAntigravityExtension({
+        fetchUsage: async () => ({ groups: [] }),
+        createRuntime: (deps) =>
+          new AgyRuntime({
+            ...deps,
+            agentsDir,
+            checkBinary: async () => ({ binary: "agy", version: "1.5.22" }),
+            createClient: () => ({
+              isAlive: true,
+              supportsSessionFork: variant !== "unsupported-cap",
+              async initialize() {
+                return { protocolVersion: 1 };
+              },
+              async newSession() {
+                return { sessionId: `agy-seeded-${variant}` };
+              },
+              async resumeSession(opts) {
+                return { sessionId: opts.sessionId };
+              },
+              async forkSession() {
+                forkCount += 1;
+                return { sessionId: "agy-should-not-fork" };
+              },
+              async setConfigOption() {
+                return {};
+              },
+              cancelSession() {},
+              async prompt(sid, blocks, opts) {
+                const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+                prompts.push({ sessionId: sid, text });
+                opts?.onUpdate?.({
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "fallback-ok" },
+                });
+                return { stopReason: "end_turn" };
+              },
+              async dispose() {},
+            }),
+          }),
+      });
+      ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+      await harness.emit("session_start", {
+        type: "session_start",
+        reason: "fork",
+        previousSessionFile: variant === "rewound-parent" ? rewoundParentFile : cleanParentFile,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const streamSimple = harness.getStreamSimple();
+      assert.ok(streamSimple);
+      const res = await streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "old", timestamp: 1 },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "old reply" }],
+            api: "antigravity-acp",
+            provider: "antigravity",
+            model: "gemini-4-hydrogen",
+            usage: {} as never,
+            stopReason: "stop",
+            timestamp: 2,
+          },
+          { role: "user", content: "seeded fallback prompt", timestamp: 3 },
+        ]),
+        { sessionId: `pi-${variant}` },
+      ).result();
+      assert.equal(res.stopReason, "stop");
+      assert.equal(forkCount, 0);
+      assert.equal(prompts[0]?.sessionId, `agy-seeded-${variant}`);
+      assert.match(prompts[0]?.text ?? "", /<conversation_history>/);
+      assert.match(prompts[0]?.text ?? "", /seeded fallback prompt$/);
+      await harness.emit("session_shutdown", {});
+    }
+  } finally {
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+    fs.rmSync(tmpSessionsDir, { recursive: true, force: true });
+  }
 });

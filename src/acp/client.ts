@@ -111,6 +111,25 @@ interface PendingRpc {
 const MAX_STDERR_BYTES = 8_192;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
 
+export const ACP_SESSION_NOT_FOUND_CODE = -32002;
+
+/** True when `err` is an ACP JSON-RPC `-32002` (resource/session not found) error. */
+export function isAcpSessionNotFoundError(err: unknown): boolean {
+  return (
+    err instanceof Error && (err as Error & { code?: unknown }).code === ACP_SESSION_NOT_FOUND_CODE
+  );
+}
+
+/** True when `initialize` advertises ACP `session/fork` support. */
+export function supportsAcpSessionFork(init: AcpInitializeResult | undefined): boolean {
+  const caps = asRecord(init?.agentCapabilities);
+  if (!caps) return false;
+  const sessionCaps = asRecord(caps.sessionCapabilities) ?? asRecord(caps.session_capabilities);
+  if (!sessionCaps) return false;
+  const forkCap = sessionCaps.fork;
+  return forkCap !== undefined && forkCap !== null && forkCap !== false;
+}
+
 function selectPermissionOptionId(
   options: readonly AcpPermissionOption[] | undefined,
 ): string | undefined {
@@ -147,6 +166,7 @@ export class AgyAcpClient {
   #stderrTail = "";
   #closed = false;
   #exited = false;
+  #supportsSessionFork = false;
   #exitError?: Error;
   #exitPromise: Promise<void>;
   #forceTerminate?: (err: Error) => void;
@@ -230,6 +250,10 @@ export class AgyAcpClient {
 
   get stderrTail(): string {
     return this.#stderrTail.trim();
+  }
+
+  get supportsSessionFork(): boolean {
+    return this.#supportsSessionFork;
   }
 
   #formatStderrSuffix(): string {
@@ -418,7 +442,7 @@ export class AgyAcpClient {
   }
 
   async initialize(options?: AcpRpcCallOptions): Promise<AcpInitializeResult> {
-    return this.#request<AcpInitializeResult>(
+    const result = await this.#request<AcpInitializeResult>(
       "initialize",
       {
         protocolVersion: 1,
@@ -433,6 +457,8 @@ export class AgyAcpClient {
       },
       options,
     );
+    this.#supportsSessionFork = supportsAcpSessionFork(result);
+    return result;
   }
 
   async newSession(options: {
@@ -475,6 +501,33 @@ export class AgyAcpClient {
         result.sessionId
           ? `agy session/resume returned different sessionId "${result.sessionId}" for requested "${options.sessionId}".`
           : `agy session/resume returned empty sessionId for requested "${options.sessionId}".`,
+      );
+    }
+    return result;
+  }
+
+  async forkSession(options: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: readonly AcpHttpMcpServer[];
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<AcpSessionResult> {
+    const result = await this.#request<AcpSessionResult>(
+      "session/fork",
+      {
+        sessionId: options.sessionId,
+        cwd: options.cwd,
+        mcpServers: options.mcpServers ?? [],
+      },
+      { signal: options.signal, timeoutMs: options.timeoutMs },
+    );
+    if (!result.sessionId) {
+      throw new Error(`agy session/fork returned empty sessionId for "${options.sessionId}".`);
+    }
+    if (result.sessionId === options.sessionId) {
+      throw new Error(
+        `agy session/fork returned source sessionId "${options.sessionId}" instead of a new session.`,
       );
     }
     return result;

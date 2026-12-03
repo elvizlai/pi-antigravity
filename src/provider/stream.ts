@@ -311,6 +311,8 @@ export function createAntigravityStreamSimple(
                 sessionId: mainSessionId,
                 branchEntries: deps.getBranchEntries(),
                 allEntries: deps.getAllEntries?.(),
+                getBranchEntries: deps.getBranchEntries,
+                getAllEntries: deps.getAllEntries,
                 env: options?.env,
                 timeoutMs: options?.timeoutMs,
                 signal: options?.signal,

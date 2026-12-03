@@ -62,8 +62,10 @@ import {
 import {
   AGY_STATE_ENTRY_TYPE,
   type AgyConversationState,
+  type AgyForkSource,
   type AgyPersistedState,
   parseAgyStateEntry,
+  resolveForkableParentAgyConversation,
 } from "./src/provider/state.ts";
 import { createAntigravityStreamSimple } from "./src/provider/stream.ts";
 import { AgyReplayStore } from "./src/provider/turn.ts";
@@ -668,11 +670,14 @@ export function createAntigravityExtension(
       },
     });
 
-    const triggerBackgroundWarmup = (ctx: ExtensionContext) => {
+    const triggerBackgroundWarmup = (
+      ctx: ExtensionContext,
+      fork?: { piSessionId: string; source: AgyForkSource },
+    ) => {
       const signal = lifecycleAbort.signal;
       if (signal.aborted) return;
       try {
-        if (!ctx.hasUI || ctx.model?.provider !== PROVIDER_ID) return;
+        if ((!ctx.hasUI && !fork) || ctx.model?.provider !== PROVIDER_ID) return;
       } catch (error) {
         if (isStaleExtensionContextError(error)) return;
         throw error;
@@ -687,11 +692,35 @@ export function createAntigravityExtension(
           if (!ready || signal.aborted) return;
         }
         if (signal.aborted) return;
-        await getRuntime().warmupClient({ signal });
+        await getRuntime().warmupClient({
+          signal,
+          ...(fork
+            ? {
+                fork: {
+                  piSessionId: fork.piSessionId,
+                  source: fork.source,
+                  onForked: (state) => {
+                    if (signal.aborted || !activeCtx) return;
+                    try {
+                      if (
+                        activeCtx.model?.provider !== PROVIDER_ID ||
+                        activeCtx.sessionManager.getSessionId() !== state.sessionId
+                      ) {
+                        return;
+                      }
+                      pi.appendEntry(AGY_STATE_ENTRY_TYPE, state);
+                    } catch (error) {
+                      if (!isStaleExtensionContextError(error)) throw error;
+                    }
+                  },
+                },
+              }
+            : {}),
+        });
       })().catch(() => {});
     };
 
-    pi.on("session_start", async (_event, ctx) => {
+    pi.on("session_start", async (event, ctx) => {
       applyCliFlagsOnce();
       if (lifecycleAbort.signal.aborted) {
         lifecycleAbort = new AbortController();
@@ -712,7 +741,22 @@ export function createAntigravityExtension(
       updateStatus(ctx);
       if (ctx.model?.provider === PROVIDER_ID) {
         void refreshUsageSummary(ctx).catch(() => {});
-        triggerBackgroundWarmup(ctx);
+        let forkInfo: { piSessionId: string; source: AgyForkSource } | undefined;
+        if (event.reason === "fork" && event.previousSessionFile) {
+          const piSessionId = ctx.sessionManager.getSessionId();
+          const source = await resolveForkableParentAgyConversation({
+            sessionId: piSessionId,
+            cwd: ctx.cwd,
+            branchEntries: ctx.sessionManager.getBranch(),
+            previousSessionFile: event.previousSessionFile,
+            signal,
+          });
+          if (signal.aborted) return;
+          if (source) {
+            forkInfo = { piSessionId, source };
+          }
+        }
+        triggerBackgroundWarmup(ctx, forkInfo);
       }
     });
 

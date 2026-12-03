@@ -10,6 +10,7 @@ import {
   type AcpSessionResult,
   AgyAcpClient,
   type AgyAcpClientOptions,
+  isAcpSessionNotFoundError,
 } from "../acp/client.ts";
 import {
   type AgyActivity,
@@ -57,6 +58,7 @@ import { AgyWorkingStatusTracker } from "./render.ts";
 import type { AgyToolMode } from "./settings.ts";
 import {
   type AgyConversationState,
+  type AgyForkSource,
   resolveAgyBranchState,
   resolveInTurnBranchState,
   type SessionEntryLike,
@@ -107,6 +109,7 @@ export class AgyFirstResponseTimeoutError extends Error {
 
 export interface AgyAcpClientLike {
   readonly isAlive: boolean;
+  readonly supportsSessionFork?: boolean;
   initialize(options?: AcpRpcCallOptions): Promise<AcpInitializeResult>;
   newSession(options: {
     cwd: string;
@@ -115,6 +118,13 @@ export interface AgyAcpClientLike {
     timeoutMs?: number;
   }): Promise<AcpSessionResult>;
   resumeSession(options: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: readonly AcpHttpMcpServer[];
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<AcpSessionResult>;
+  forkSession?(options: {
     sessionId: string;
     cwd: string;
     mcpServers?: readonly AcpHttpMcpServer[];
@@ -180,10 +190,18 @@ export interface StartTurnParams {
   sessionId: string;
   branchEntries: readonly SessionEntryLike[];
   allEntries?: readonly SessionEntryLike[];
+  getBranchEntries?: () => readonly SessionEntryLike[];
+  getAllEntries?: () => readonly SessionEntryLike[];
   env?: Record<string, string>;
   timeoutMs?: number;
   signal?: AbortSignal;
   replayStore: AgyReplayStore;
+}
+
+export interface AgyWarmupForkOptions {
+  piSessionId: string;
+  source: AgyForkSource;
+  onForked?: (state: AgyConversationState) => void;
 }
 
 export interface StartEphemeralTurnParams {
@@ -500,6 +518,7 @@ export class AgyRuntime {
   async warmupClient(params?: {
     env?: Record<string, string>;
     signal?: AbortSignal;
+    fork?: AgyWarmupForkOptions;
   }): Promise<void> {
     this.clearSettledTurn();
     if (this.#activeTurn) return;
@@ -512,13 +531,59 @@ export class AgyRuntime {
       const toolMode = this.#deps.getToolMode?.() ?? "pi";
       const { agentName, mcpServers } = await this.#ensurePiToolsAgent(toolMode);
       if (signal.aborted || this.#activeTurn) return;
-      await this.#ensureClient({
+      const timeoutMs = this.#deps.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
+      const client = await this.#ensureClient({
         agentName,
         mcpServers,
         env: params?.env,
         signal,
-        timeoutMs: this.#deps.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS,
+        timeoutMs,
       });
+      if (
+        !params?.fork ||
+        signal.aborted ||
+        this.#activeTurn ||
+        this.#conversationId ||
+        !client.supportsSessionFork ||
+        !client.forkSession
+      ) {
+        return;
+      }
+      const { piSessionId, source, onForked } = params.fork;
+      const catalogRevision = mcpServers.length > 0 ? (this.#deps.bridge?.catalogRevision ?? 0) : 0;
+      try {
+        const forked = await client.forkSession({
+          sessionId: source.conversationId,
+          cwd: this.#deps.cwd,
+          mcpServers,
+          signal,
+          timeoutMs,
+        });
+        if (signal.aborted || this.#activeTurn) {
+          await client.closeSession?.(forked.sessionId).catch(() => {});
+          return;
+        }
+        this.#conversationId = forked.sessionId;
+        this.#piSessionId = piSessionId;
+        this.#openedOnClient = forked.sessionId;
+        this.#openedCatalogRevision = catalogRevision;
+        this.#configOptions = forked.configOptions;
+        this.#turns = source.turns;
+        this.#skipHistorySeed = false;
+        this.#failedResumeIds.clear();
+        onForked?.({
+          version: 1,
+          kind: "conversation",
+          sessionId: piSessionId,
+          conversationId: forked.sessionId,
+          cwd: this.#deps.cwd,
+          turns: source.turns,
+        });
+      } catch (err) {
+        if (isFatalSessionSetupError(err, signal, client)) {
+          await this.#disposeClient(50);
+        }
+      }
     });
   }
 
@@ -684,6 +749,17 @@ export class AgyRuntime {
     }
   }
 
+  #clearStaleOpenedSession(staleSessionId: string): void {
+    if (this.#openedOnClient === staleSessionId) {
+      this.#openedOnClient = undefined;
+      this.#openedCatalogRevision = undefined;
+      this.#configOptions = undefined;
+    }
+    if (this.#turns === 0 && this.#conversationId === staleSessionId) {
+      this.#conversationId = undefined;
+    }
+  }
+
   async #openOrResumeSession(
     client: AgyAcpClientLike,
     params: {
@@ -695,7 +771,7 @@ export class AgyRuntime {
       signal?: AbortSignal;
       timeoutMs?: number;
     },
-  ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[] }> {
+  ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[]; reusedExisting: boolean }> {
     const closeOpenedOnClient = async () => {
       const opened = this.#openedOnClient;
       this.#openedOnClient = undefined;
@@ -766,14 +842,14 @@ export class AgyRuntime {
           this.#openedCatalogRevision === params.catalogRevision
         ) {
           this.#turns = Math.max(1, this.#turns);
-          return { sessionId: convId, configOptions: this.#configOptions };
+          return { sessionId: convId, configOptions: this.#configOptions, reusedExisting: true };
         }
         if (!this.#failedResumeIds.has(convId)) {
           if (this.#openedOnClient) {
             await closeOpenedOnClient();
           }
           const resumed = await tryResume(convId, Math.max(1, this.#turns));
-          if (resumed) return resumed;
+          if (resumed) return { ...resumed, reusedExisting: false };
           this.#failedResumeIds.add(convId);
         }
         this.#inTurnContinuation = undefined;
@@ -792,7 +868,11 @@ export class AgyRuntime {
         this.#openedCatalogRevision = params.catalogRevision;
         this.#configOptions = created.configOptions;
         this.#turns = 0;
-        return { sessionId: created.sessionId, configOptions: created.configOptions };
+        return {
+          sessionId: created.sessionId,
+          configOptions: created.configOptions,
+          reusedExisting: false,
+        };
       }
       this.#inTurnContinuation = undefined;
     }
@@ -814,14 +894,18 @@ export class AgyRuntime {
             this.#client === client &&
             this.#openedCatalogRevision === params.catalogRevision
           ) {
-            return { sessionId: this.#openedOnClient, configOptions: this.#configOptions };
+            return {
+              sessionId: this.#openedOnClient,
+              configOptions: this.#configOptions,
+              reusedExisting: true,
+            };
           }
           if (this.#openedOnClient) {
             await closeOpenedOnClient();
           }
           if (this.#conversationId && this.#conversationId !== markerId) {
             const resumed = await tryResume(this.#conversationId);
-            if (resumed) return resumed;
+            if (resumed) return { ...resumed, reusedExisting: false };
             this.#conversationId = undefined;
             this.#turns = 0;
           }
@@ -834,13 +918,13 @@ export class AgyRuntime {
           this.#openedCatalogRevision === params.catalogRevision
         ) {
           this.#turns = Math.max(this.#turns, branchState.state.turns);
-          return { sessionId: markerId, configOptions: this.#configOptions };
+          return { sessionId: markerId, configOptions: this.#configOptions, reusedExisting: true };
         }
         if (this.#openedOnClient) {
           await closeOpenedOnClient();
         }
         const resumed = await tryResume(markerId, branchState.state.turns);
-        if (resumed) return resumed;
+        if (resumed) return { ...resumed, reusedExisting: false };
         this.#failedResumeIds.add(markerId);
         this.#conversationId = undefined;
         this.#turns = 0;
@@ -857,7 +941,11 @@ export class AgyRuntime {
           this.#turns === 0 &&
           this.#openedCatalogRevision === params.catalogRevision
         ) {
-          return { sessionId: this.#openedOnClient, configOptions: this.#configOptions };
+          return {
+            sessionId: this.#openedOnClient,
+            configOptions: this.#configOptions,
+            reusedExisting: true,
+          };
         }
         await closeOpenedOnClient();
         this.#conversationId = undefined;
@@ -873,7 +961,11 @@ export class AgyRuntime {
           this.#piSessionId === params.piSessionId &&
           this.#openedCatalogRevision === params.catalogRevision
         ) {
-          return { sessionId: this.#openedOnClient, configOptions: this.#configOptions };
+          return {
+            sessionId: this.#openedOnClient,
+            configOptions: this.#configOptions,
+            reusedExisting: true,
+          };
         }
         if (this.#openedOnClient) {
           await closeOpenedOnClient();
@@ -883,7 +975,7 @@ export class AgyRuntime {
         }
         if (this.#conversationId && this.#piSessionId === params.piSessionId) {
           const resumed = await tryResume(this.#conversationId);
-          if (resumed) return resumed;
+          if (resumed) return { ...resumed, reusedExisting: false };
           this.#conversationId = undefined;
           this.#turns = 0;
         }
@@ -903,7 +995,11 @@ export class AgyRuntime {
     this.#openedCatalogRevision = params.catalogRevision;
     this.#configOptions = created.configOptions;
     this.#turns = 0;
-    return { sessionId: created.sessionId, configOptions: created.configOptions };
+    return {
+      sessionId: created.sessionId,
+      configOptions: created.configOptions,
+      reusedExisting: false,
+    };
   }
 
   /**
@@ -1018,6 +1114,11 @@ export class AgyRuntime {
       signal: params.signal,
       timeoutMs: remainingMs(),
     });
+    const desiredConfig = {
+      modelId: params.modelId,
+      effort: params.effort,
+      executionMode: params.executionMode,
+    };
     try {
       const session = await this.#openOrResumeSession(client, {
         piSessionId: params.sessionId,
@@ -1028,14 +1129,42 @@ export class AgyRuntime {
         signal: params.signal,
         timeoutMs: remainingMs(),
       });
-      await this.#syncSessionConfig(
-        client,
-        session.sessionId,
-        { modelId: params.modelId, effort: params.effort, executionMode: params.executionMode },
-        session.configOptions,
-        { signal: params.signal, timeoutMs: remainingMs() },
-      );
-      return { client, sessionId: session.sessionId, toolMode, bridgeServerName };
+      let activeSessionId = session.sessionId;
+      try {
+        await this.#syncSessionConfig(
+          client,
+          activeSessionId,
+          desiredConfig,
+          session.configOptions,
+          { signal: params.signal, timeoutMs: remainingMs() },
+        );
+      } catch (err) {
+        if (!isAcpSessionNotFoundError(err)) {
+          throw err;
+        }
+        this.#clearStaleOpenedSession(activeSessionId);
+        if (!session.reusedExisting || params.signal?.aborted || !client.isAlive) {
+          throw err;
+        }
+        const reopened = await this.#openOrResumeSession(client, {
+          piSessionId: params.sessionId,
+          branchEntries: params.branchEntries,
+          allEntries: params.allEntries,
+          mcpServers,
+          catalogRevision,
+          signal: params.signal,
+          timeoutMs: remainingMs(),
+        });
+        await this.#syncSessionConfig(
+          client,
+          reopened.sessionId,
+          desiredConfig,
+          reopened.configOptions,
+          { signal: params.signal, timeoutMs: remainingMs() },
+        );
+        activeSessionId = reopened.sessionId;
+      }
+      return { client, sessionId: activeSessionId, toolMode, bridgeServerName };
     } catch (err) {
       if (isFatalSessionSetupError(err, params.signal, client)) {
         await this.#disposeClient(50);
@@ -1250,7 +1379,7 @@ export class AgyRuntime {
     onQuotaError?: (message: string) => void;
     onCancelled?: () => void;
     onCompleted?: () => void;
-    onUnhandledError?: () => void;
+    onUnhandledError?: (error: Error) => Error | void;
     onSettled?: () => void;
     onFinally?: () => Promise<void> | void;
   }): Promise<void> {
@@ -1372,8 +1501,8 @@ export class AgyRuntime {
         return;
       }
 
-      opts.onUnhandledError?.();
-      controller.fail(error);
+      const finalError = opts.onUnhandledError?.(error) ?? error;
+      controller.fail(finalError);
       opts.onSettled?.();
     } finally {
       await opts.onFinally?.();
@@ -1604,14 +1733,23 @@ export class AgyRuntime {
 
     await this.#awaitActiveWarmup(params.signal);
 
+    const effectiveParams: StartTurnParams =
+      params.getBranchEntries || params.getAllEntries
+        ? {
+            ...params,
+            branchEntries: params.getBranchEntries?.() ?? params.branchEntries,
+            allEntries: params.getAllEntries?.() ?? params.allEntries,
+          }
+        : params;
+
     const effectiveTimeoutMs = computeEffectiveTimeoutMs(
-      params.timeoutMs,
+      effectiveParams.timeoutMs,
       this.#deps.firstResponseTimeoutMs,
     );
 
     // 2. Fresh ACP prompt turn.
     const { client, sessionId, toolMode, bridgeServerName, remainingWatchdogMs } =
-      await this.#openTurnSession(params, effectiveTimeoutMs);
+      await this.#openTurnSession(effectiveParams, effectiveTimeoutMs);
 
     const guard = this.#createTurnGuard(params.signal);
     const { controller, acpTools, quotaTracker, noteFirstResponse, isFirstResponseSeen } = guard;
@@ -1926,11 +2064,19 @@ export class AgyRuntime {
         this.#lastQuotaError = undefined;
         recordTurnState(false);
       },
-      onUnhandledError: () => {
+      onUnhandledError: (error) => {
+        if (isAcpSessionNotFoundError(error) && !isFirstResponseSeen()) {
+          this.#clearStaleOpenedSession(sessionId);
+          if (!client.isAlive) {
+            void this.#disposeClient(50);
+          }
+          return new Error(`Upstream provider returned an error: ${error.message}`);
+        }
         if (!isFirstResponseSeen() || !client.isAlive) {
           if (this.#turns === 0) this.#conversationId = undefined;
           void this.#disposeClient(50);
         }
+        return undefined;
       },
       onSettled: dropIfConsumed,
       onFinally: () => {

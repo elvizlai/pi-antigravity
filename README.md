@@ -43,7 +43,8 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 
 ## Timeouts & Failure Handling
 
-- **First-event watchdog (`120s` default)**: covers both handshake/session setup (`initialize`, `newSession` / `resumeSession`, `setConfigOption`) and pre-first-event `session/prompt`, clearing immediately once any thinking, text, or tool/subagent activity begins — so subagents and long-running tasks have no time limit. If `agy acp` stalls for 120 seconds before emitting an initial event, the runtime cancels and disposes the stalled worker cleanly.
+- **First-event watchdog (`120s` default)**: covers both handshake/session setup (`initialize`, `newSession` / `resumeSession` / `forkSession`, `setConfigOption`) and pre-first-event `session/prompt`, clearing immediately once any thinking, text, or tool/subagent activity begins — so subagents and long-running tasks have no time limit. If `agy acp` stalls for 120 seconds before emitting an initial event, the runtime cancels and disposes the stalled worker cleanly.
+- **Session recovery & `/clone` fork**: on `agy >= 1.5.23`, `-32002` (`Session not found`) automatically reopens/resumes the ACP session on the live worker router, and Pi `/clone` at an exact parent conversation tip uses ACP `session/fork` (`sessionCapabilities.fork`) without replaying history (falling back seamlessly to seeded `session/new` on `agy 1.5.16..1.5.22` or rewound `/fork` branches).
 - **Explicit quota & terminal stop reasons**: quota exhaustion (`Antigravity quota exceeded`), `max_turn_requests`, and `refusal` fail fast without retries.
 
 ## Commands & Flags
