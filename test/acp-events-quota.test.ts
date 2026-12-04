@@ -336,3 +336,98 @@ test("quota detection catches fake end_turn quota banners while avoiding prose f
     false,
   );
 });
+
+test("agy 1.5.24 HTTP 403 appeal-link, user-friendly HTTP, and AI credits banners are detected safely", () => {
+  // AI credits balance exhaustion maps to quota across direct checks and turn tracker.
+  const creditsMessage = "Your AI credits balance is too low to continue.";
+  assert.equal(isAgyQuotaError(creditsMessage), true);
+  assert.deepEqual(parseAgyQuotaNotice(creditsMessage), {
+    message: creditsMessage,
+    resetsIn: undefined,
+  });
+  const creditsTracker = new AgyQuotaTurnTracker();
+  creditsTracker.noteText(`\n⚠ ${creditsMessage}\n`);
+  assert.deepEqual(creditsTracker.detectTurnErrorBanner({ totalTokens: 0, outputTokens: 0 }), {
+    kind: "quota",
+    message: creditsMessage,
+    resetsIn: undefined,
+  });
+
+  // Mid-turn HTTP 403 banners with appended appeal / verification / billing action links.
+  const verifyBanner =
+    "⚠ Verification Required\n\nVerify your account: https://accounts.google.com/signin/v2/challenge";
+  assert.deepEqual(parseAgyErrorBanner(verifyBanner), {
+    kind: "api_error",
+    message:
+      "Verification Required\n\nVerify your account: https://accounts.google.com/signin/v2/challenge",
+  });
+
+  const tosBanner =
+    "⚠ Your account is blocked due to a Terms of Service violation.\n\nSubmit an appeal: https://support.google.com/accounts/contact/suspended";
+  assert.deepEqual(parseAgyErrorBanner(tosBanner), {
+    kind: "api_error",
+    message:
+      "Your account is blocked due to a Terms of Service violation.\n\nSubmit an appeal: https://support.google.com/accounts/contact/suspended",
+  });
+
+  const longUrl = `https://console.cloud.google.com/billing?project=example&token=${"a".repeat(620)}`;
+  const longBillingBanner = `⚠ Action required on your Cloud Billing account.\n\nUpdate billing: ${longUrl}`;
+  assert.ok(longBillingBanner.length > 600);
+  assert.deepEqual(parseAgyErrorBanner(longBillingBanner), {
+    kind: "api_error",
+    message: `Action required on your Cloud Billing account.\n\nUpdate billing: ${longUrl}`,
+  });
+
+  const code403Banner =
+    "⚠ PERMISSION_DENIED (code 403): Access denied.\n\nSubmit an appeal: https://support.google.com/cloud/answer/123";
+  assert.deepEqual(parseAgyErrorBanner(code403Banner), {
+    kind: "api_error",
+    message:
+      "PERMISSION_DENIED (code 403): Access denied.\n\nSubmit an appeal: https://support.google.com/cloud/answer/123",
+  });
+
+  // agy user-friendly HTTP error banners.
+  const userFriendlyBanners = [
+    "Our servers are experiencing high traffic right now, please try again in a minute.",
+    "Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): overloaded)",
+    "There was a network issue connecting to the server, please try again.",
+    "The requested model was not found, or your project does not have access to it.",
+    "Agent execution terminated due to error.",
+  ];
+  for (const body of userFriendlyBanners) {
+    assert.deepEqual(parseAgyErrorBanner(`⚠ ${body}`), {
+      kind: "api_error",
+      message: body,
+    });
+  }
+
+  // False-positive and size/line-cap guards.
+  assert.equal(parseAgyErrorBanner("⚠ note: ordinary lowercase note"), undefined);
+
+  const thoughtGuard = new AgyQuotaTurnTracker();
+  thoughtGuard.noteThought();
+  thoughtGuard.noteText(tosBanner);
+  assert.equal(thoughtGuard.detectTurnErrorBanner({ totalTokens: 0, outputTokens: 0 }), undefined);
+
+  const usageGuard = new AgyQuotaTurnTracker();
+  usageGuard.noteToolActivity();
+  usageGuard.noteUsageUpdate();
+  usageGuard.noteText(verifyBanner);
+  assert.equal(
+    usageGuard.detectTurnErrorBanner({ totalTokens: 10_000, outputTokens: 100 }),
+    undefined,
+  );
+
+  const overLengthBanner = `⚠ Action required on your Cloud Billing account.\n\nUpdate billing: https://console.cloud.google.com/billing?token=${"b".repeat(1500)}`;
+  assert.equal(parseAgyErrorBanner(overLengthBanner), undefined);
+
+  const tooManyLinesBanner = [
+    "⚠ Verification Required",
+    "Line 2",
+    "Line 3",
+    "Line 4",
+    "Line 5",
+    "Verify your account: https://accounts.google.com/signin",
+  ].join("\n");
+  assert.equal(parseAgyErrorBanner(tooManyLinesBanner), undefined);
+});

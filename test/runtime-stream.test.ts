@@ -6728,3 +6728,164 @@ test("session_start(reason: fork) uses ACP session/fork for /clone and falls bac
     fs.rmSync(tmpSessionsDir, { recursive: true, force: true });
   }
 });
+
+test("agy 1.5.24 mid-turn HTTP 403 action-link and AI credits banners fail non-retryably with preserved links", async () => {
+  // 1. Mid-turn HTTP 403 ToS/appeal banner after a bridged tool wave.
+  {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-403-agents-"));
+    const bridge = new AgyPiBridge("pi-403-banner");
+    bridge.setToolSource(() => [{ name: "read", description: "read", parameters: {} }]);
+    bridge.refreshTools();
+    await bridge.start();
+
+    const appealUrl = "https://support.google.com/accounts/contact/suspended?id=abc123";
+    const banner403 = `\n⚠ Your account is blocked due to a Terms of Service violation.\n\nSubmit an appeal: ${appealUrl}\n`;
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      bridge,
+      getToolMode: () => "pi",
+      ensureBridge: async () => true,
+      checkBinary: async () => ({ binary: "agy", version: "1.5.24" }),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          return { sessionId: "agy-403-sess" };
+        },
+        async resumeSession() {
+          return { sessionId: "agy-403-sess" };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(_sid, _blocks, opts) {
+          opts?.onUpdate?.({ sessionUpdate: "usage_update", used: 12_000, size: 1_048_576 });
+          await fetch(bridge.url!, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "pi__read", arguments: { path: "note.txt" } },
+            }),
+          });
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: banner403 },
+          });
+          return {
+            stopReason: "end_turn",
+            usage: { inputTokens: 8_000, outputTokens: 1_200, totalTokens: 9_200 },
+          };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-403-banner",
+      getBranchEntries: () => [],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      let messages: unknown[] = [{ role: "user", content: "check", timestamp: 1 }];
+      const wave1 = streamSimple(testModel(), makeTranscript(messages));
+      const msg1 = await wave1.result();
+      assert.equal(msg1.stopReason, "toolUse");
+      const toolCall = msg1.content.find((b) => b.type === "toolCall");
+      assert.ok(toolCall && toolCall.type === "toolCall");
+
+      messages = [
+        ...messages,
+        msg1,
+        {
+          role: "toolResult",
+          toolCallId: toolCall.id,
+          toolName: "read",
+          content: [{ type: "text", text: "ok" }],
+          isError: false,
+          timestamp: 2,
+        },
+      ];
+
+      const wave2 = streamSimple(testModel(), makeTranscript(messages));
+      const msg2 = await wave2.result();
+      assert.equal(msg2.stopReason, "error");
+      assert.equal(msg2.usage.totalTokens, 0);
+      assert.equal(isRetryableAssistantError(msg2), false);
+      assert.match(msg2.errorMessage ?? "", /Terms of Service violation/);
+      assert.ok(msg2.errorMessage?.includes(appealUrl));
+    } finally {
+      await runtime.dispose();
+      await bridge.close();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. AI credits balance exhaustion banner maps to non-retryable quota exceeded error.
+  {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-credits-agents-"));
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      getToolMode: () => "native",
+      checkBinary: async () => ({ binary: "agy", version: "1.5.24" }),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          return { sessionId: "agy-credits-sess" };
+        },
+        async resumeSession() {
+          return { sessionId: "agy-credits-sess" };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(_sid, _blocks, opts) {
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "\n⚠ Your AI credits balance is too low to continue.\n",
+            },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-credits-banner",
+      getBranchEntries: () => [],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      const msg = await streamSimple(
+        testModel(),
+        makeTranscript([{ role: "user", content: "hello", timestamp: 1 }]),
+      ).result();
+      assert.equal(msg.stopReason, "error");
+      assert.equal(isRetryableAssistantError(msg), false);
+      assert.match(msg.errorMessage ?? "", /quota exceeded/i);
+      assert.equal(runtime.lastQuotaError, "Your AI credits balance is too low to continue.");
+    } finally {
+      await runtime.dispose();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+});
