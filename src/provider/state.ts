@@ -203,19 +203,6 @@ export function resolveInTurnBranchState(
 }
 
 /**
- * Find the active agy conversation owned by the current Pi session branch.
- */
-export function findActiveAgyConversation(
-  sessionId: string,
-  cwd: string,
-  branchEntries: readonly SessionEntryLike[],
-  allEntries?: readonly SessionEntryLike[],
-): AgyConversationState | undefined {
-  const resolved = resolveAgyBranchState(sessionId, cwd, branchEntries, allEntries);
-  return resolved.status === "active" ? resolved.state : undefined;
-}
-
-/**
  * Identify a fork candidate when a newly cloned Pi session's branch ends cleanly
  * on a valid parent `antigravity-state` conversation marker (`turns > 0`, same `cwd`)
  * with no trailing context-mutating entries.

@@ -316,7 +316,6 @@ export function createAntigravityStreamSimple(
                 env: options?.env,
                 timeoutMs: options?.timeoutMs,
                 signal: options?.signal,
-                replayStore: deps.replayStore,
               });
         activeTurnHandle = turn;
 

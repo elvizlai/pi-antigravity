@@ -3,14 +3,12 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
-  buildAgyUsageArgs,
   fetchAgyUsage,
   formatAgyUsageReport,
   formatAgyUsageShort,
   formatReset,
   parseAgyUsageJson,
   remainingPercent,
-  supportsAgyUsageSubcommand,
   usageBar,
   usageWindowLabel,
 } from "../src/acp/usage.ts";
@@ -72,42 +70,12 @@ const USAGE_JSON = `{
   }
 }`;
 
-test("buildAgyUsageArgs selects agy usage subcommand on >= 1.5.22 and print fallback on older releases", () => {
-  assert.equal(supportsAgyUsageSubcommand(undefined), false);
-  assert.equal(supportsAgyUsageSubcommand("not-semver"), false);
-  assert.equal(supportsAgyUsageSubcommand("1.5.16"), false);
-  assert.equal(supportsAgyUsageSubcommand("1.5.21"), false);
-  assert.equal(supportsAgyUsageSubcommand("1.5.22"), true);
-  assert.equal(supportsAgyUsageSubcommand("1.6.0"), true);
-
-  const legacyDefault = buildAgyUsageArgs(30_000);
-  const legacy1521 = buildAgyUsageArgs(30_000, { agyVersion: "1.5.21" });
-  const expectedLegacy = ["--print", "/usage", "--output-format", "json", "--print-timeout", "30s"];
-  assert.deepEqual(legacyDefault, expectedLegacy);
-  assert.deepEqual(legacy1521, expectedLegacy);
-  assert.ok(!legacyDefault.includes("--disable-slash-commands"));
-
-  assert.deepEqual(buildAgyUsageArgs(30_000, { agyVersion: "1.5.22" }), [
-    "usage",
-    "--output-format",
-    "json",
-  ]);
-  const v16Args = buildAgyUsageArgs(30_000, { agyVersion: "1.6.0" });
-  assert.deepEqual(v16Args, ["usage", "--output-format", "json"]);
-  assert.ok(!v16Args.includes("--print-timeout"));
-});
-
-test("parseAgyUsageJson parses groups and unwraps stream-json envelopes", () => {
+test("parseAgyUsageJson parses groups and rejects invalid payloads", () => {
   const report = parseAgyUsageJson(USAGE_JSON);
   assert.equal(report.groups.length, 2);
   assert.equal(report.groups[0]?.name, "Gemini Models");
   assert.equal(report.groups[0]?.buckets[0]?.id, "gemini-weekly");
   assert.equal(report.groups[0]?.buckets[0]?.remainingFraction, 0.9623777270317078);
-
-  const wrapped = parseAgyUsageJson(
-    JSON.stringify({ event: "result", result: JSON.parse(USAGE_JSON) }),
-  );
-  assert.equal(wrapped.groups.length, 2);
 
   assert.throws(() => parseAgyUsageJson("not-json"), /not valid JSON/);
   assert.throws(
@@ -213,7 +181,7 @@ test("formatAgyUsageShort selects model group and paints warning/error pace", ()
   assert.equal(paced, "<error>5m:5%</error> · <warning>5d:38%</warning>");
 });
 
-test("fetchAgyUsage routes by agy version, surfaces errors, and honors AbortSignal", async () => {
+test("fetchAgyUsage invokes agy usage, surfaces errors, and honors AbortSignal", async () => {
   const makeSpawn = (
     onSpawn: (file: string, args: readonly string[]) => void,
     exitCode: number,
@@ -238,7 +206,7 @@ test("fetchAgyUsage routes by agy version, surfaces errors, and honors AbortSign
 
   let capturedFile: string | undefined;
   let capturedArgs: readonly string[] | undefined;
-  const legacyReport = await fetchAgyUsage({
+  const directReport = await fetchAgyUsage({
     binary: "agy-test",
     spawnOverride: makeSpawn(
       (file, args) => {
@@ -250,34 +218,11 @@ test("fetchAgyUsage routes by agy version, surfaces errors, and honors AbortSign
     ),
   });
   assert.equal(capturedFile, "agy-test");
-  assert.deepEqual(capturedArgs, [
-    "--print",
-    "/usage",
-    "--output-format",
-    "json",
-    "--print-timeout",
-    "30s",
-  ]);
-  assert.equal(legacyReport.groups.length, 2);
-
-  const subcommandReport = await fetchAgyUsage({
-    binary: "agy-test",
-    agyVersion: "1.5.22",
-    spawnOverride: makeSpawn(
-      (file, args) => {
-        capturedFile = file;
-        capturedArgs = args;
-      },
-      0,
-      USAGE_JSON,
-    ),
-  });
-  assert.equal(capturedFile, "agy-test");
   assert.deepEqual(capturedArgs, ["usage", "--output-format", "json"]);
-  assert.equal(subcommandReport.groups.length, 2);
+  assert.equal(directReport.groups.length, 2);
 
-  await fetchAgyUsage({
-    checkBinary: async () => ({ binary: "agy-1522", version: "1.5.22" }),
+  const resolvedReport = await fetchAgyUsage({
+    checkBinary: async () => ({ binary: "agy-1525", version: "1.5.25" }),
     spawnOverride: makeSpawn(
       (file, args) => {
         capturedFile = file;
@@ -287,35 +232,14 @@ test("fetchAgyUsage routes by agy version, surfaces errors, and honors AbortSign
       USAGE_JSON,
     ),
   });
-  assert.equal(capturedFile, "agy-1522");
+  assert.equal(capturedFile, "agy-1525");
   assert.deepEqual(capturedArgs, ["usage", "--output-format", "json"]);
-
-  await fetchAgyUsage({
-    checkBinary: async () => ({ binary: "agy-1521", version: "1.5.21" }),
-    spawnOverride: makeSpawn(
-      (file, args) => {
-        capturedFile = file;
-        capturedArgs = args;
-      },
-      0,
-      USAGE_JSON,
-    ),
-  });
-  assert.equal(capturedFile, "agy-1521");
-  assert.deepEqual(capturedArgs, [
-    "--print",
-    "/usage",
-    "--output-format",
-    "json",
-    "--print-timeout",
-    "30s",
-  ]);
+  assert.equal(resolvedReport.groups.length, 2);
 
   await assert.rejects(
     () =>
       fetchAgyUsage({
         binary: "agy-test",
-        agyVersion: "1.5.22",
         spawnOverride: makeSpawn(
           () => {},
           1,
@@ -330,27 +254,11 @@ test("fetchAgyUsage routes by agy version, surfaces errors, and honors AbortSign
     () =>
       fetchAgyUsage({
         binary: "agy-test",
-        agyVersion: "1.5.21",
         spawnOverride: makeSpawn(
           () => {},
           1,
-          JSON.stringify({ status: "ERROR", error: "authentication failed or timed out" }),
-          "Authentication required. Please visit https://example.com\nWaiting...\n",
-        ),
-      }),
-    (err: unknown) => err instanceof Error && err.message === "authentication failed or timed out",
-  );
-
-  await assert.rejects(
-    () =>
-      fetchAgyUsage({
-        binary: "agy-test",
-        agyVersion: "1.5.21",
-        spawnOverride: makeSpawn(
-          () => {},
-          1,
-          `${JSON.stringify({ event: "init" })}\n${JSON.stringify({ event: "result", result: { status: "ERROR", error: "usage unavailable" } })}\n`,
-          "",
+          JSON.stringify({ status: "ERROR", error: "usage unavailable" }),
+          "stderr fallback\n",
         ),
       }),
     (err: unknown) => err instanceof Error && err.message === "usage unavailable",
@@ -364,7 +272,7 @@ test("fetchAgyUsage routes by agy version, surfaces errors, and honors AbortSign
         signal: AbortSignal.abort(),
         checkBinary: async () => {
           checkCalled = true;
-          return { binary: "agy-test", version: "1.5.22" };
+          return { binary: "agy-test", version: "1.5.25" };
         },
       }),
     (err: unknown) => err instanceof Error && err.name === "AbortError",

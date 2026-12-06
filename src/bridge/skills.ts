@@ -43,7 +43,7 @@ function isUnderDir(filePath: string, dir: string): boolean {
  *   skills.
  *
  * Shared `.agents/skills` roots (user-global `~/.agents/skills` and project
- * walk-up) are natively discovered by `agy >= 1.5.16`; never bridged. The
+ * walk-up) are natively discovered by `agy`; never bridged. The
  * exclusion targets the actual `<dir>/.agents/skills/` root boundary, not any
  * ancestor named `.agents` — a pi agent dir or a workspace nested under some
  * `.agents` directory keeps its own private skills. Anything else outside those

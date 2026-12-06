@@ -30,8 +30,6 @@ export interface AcpHttpMcpServer {
 export interface AcpSessionResult {
   sessionId: string;
   configOptions?: AgyAcpConfigOption[];
-  models?: unknown;
-  modes?: unknown;
 }
 
 export interface AcpPromptResult {
@@ -120,16 +118,6 @@ export function isAcpSessionNotFoundError(err: unknown): boolean {
   );
 }
 
-/** True when `initialize` advertises ACP `session/fork` support. */
-export function supportsAcpSessionFork(init: AcpInitializeResult | undefined): boolean {
-  const caps = asRecord(init?.agentCapabilities);
-  if (!caps) return false;
-  const sessionCaps = asRecord(caps.sessionCapabilities) ?? asRecord(caps.session_capabilities);
-  if (!sessionCaps) return false;
-  const forkCap = sessionCaps.fork;
-  return forkCap !== undefined && forkCap !== null && forkCap !== false;
-}
-
 function selectPermissionOptionId(
   options: readonly AcpPermissionOption[] | undefined,
 ): string | undefined {
@@ -166,7 +154,6 @@ export class AgyAcpClient {
   #stderrTail = "";
   #closed = false;
   #exited = false;
-  #supportsSessionFork = false;
   #exitError?: Error;
   #exitPromise: Promise<void>;
   #forceTerminate?: (err: Error) => void;
@@ -250,10 +237,6 @@ export class AgyAcpClient {
 
   get stderrTail(): string {
     return this.#stderrTail.trim();
-  }
-
-  get supportsSessionFork(): boolean {
-    return this.#supportsSessionFork;
   }
 
   #formatStderrSuffix(): string {
@@ -442,7 +425,7 @@ export class AgyAcpClient {
   }
 
   async initialize(options?: AcpRpcCallOptions): Promise<AcpInitializeResult> {
-    const result = await this.#request<AcpInitializeResult>(
+    return this.#request<AcpInitializeResult>(
       "initialize",
       {
         protocolVersion: 1,
@@ -457,8 +440,6 @@ export class AgyAcpClient {
       },
       options,
     );
-    this.#supportsSessionFork = supportsAcpSessionFork(result);
-    return result;
   }
 
   async newSession(options: {

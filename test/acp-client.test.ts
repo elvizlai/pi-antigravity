@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import test from "node:test";
-import { gte, valid } from "semver";
 import { getAgyBinary } from "../src/acp/binary.ts";
 import {
   ACP_SESSION_NOT_FOUND_CODE,
   AcpRequestStallError,
   AgyAcpClient,
   isAcpSessionNotFoundError,
-  supportsAcpSessionFork,
 } from "../src/acp/client.ts";
 
 type SpawnProcessFn = NonNullable<ConstructorParameters<typeof AgyAcpClient>[0]["spawnProcess"]>;
@@ -33,7 +31,7 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.13" } }
+      result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.25" } }
     }) + "\\n");
     return;
   }
@@ -64,7 +62,7 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: msg.id,
-      error: { code: -32004, message: "session not found" }
+      error: { code: -32002, message: "session not found" }
     }) + "\\n");
     return;
   }
@@ -140,7 +138,8 @@ test("AgyAcpClient initialize, newSession, resumeSession missing error, prompt u
 
     await assert.rejects(
       () => client.resumeSession({ sessionId: "missing-id", cwd: process.cwd() }),
-      (err: unknown) => err instanceof Error && /session not found/i.test(err.message),
+      (err: unknown) =>
+        isAcpSessionNotFoundError(err) && /session not found/i.test((err as Error).message),
     );
 
     const chunks: string[] = [];
@@ -193,7 +192,7 @@ test("AgyAcpClient aborts prompt via AbortSignal and kills process tree on dispo
   }
 });
 
-test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.16 is present)", async (t) => {
+test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.25 is present)", async (t) => {
   let binary: string;
   try {
     binary = getAgyBinary();
@@ -210,10 +209,8 @@ test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.
     const init = await client.initialize();
     assert.equal(init.protocolVersion, 1);
     assert.ok(init.agentInfo?.name, "expected ACP agentInfo.name from live agy acp");
-    const ver = init.agentInfo?.version ? valid(init.agentInfo.version) : null;
-    if (ver && gte(ver, "1.5.23")) {
-      assert.equal(client.supportsSessionFork, true);
-    }
+    const caps = init.agentCapabilities as { sessionCapabilities?: { fork?: unknown } } | undefined;
+    assert.ok(caps?.sessionCapabilities?.fork !== undefined, "expected sessionCapabilities.fork");
   } finally {
     await client.dispose(300);
   }
@@ -327,22 +324,7 @@ test("AgyAcpClient.dispose sends SIGTERM after stdin EOF grace and escalates to 
   assert.equal(client2.isAlive, false);
 });
 
-test("supportsAcpSessionFork, isAcpSessionNotFoundError, and AgyAcpClient.forkSession handle capabilities and errors", async () => {
-  assert.equal(supportsAcpSessionFork(undefined), false);
-  assert.equal(supportsAcpSessionFork({ agentCapabilities: {} }), false);
-  assert.equal(
-    supportsAcpSessionFork({ agentCapabilities: { sessionCapabilities: { fork: false } } }),
-    false,
-  );
-  assert.equal(
-    supportsAcpSessionFork({ agentCapabilities: { sessionCapabilities: { fork: {} } } }),
-    true,
-  );
-  assert.equal(
-    supportsAcpSessionFork({ agentCapabilities: { session_capabilities: { fork: {} } } }),
-    true,
-  );
-
+test("isAcpSessionNotFoundError and AgyAcpClient.forkSession handle errors and responses", async () => {
   const errNotFound = Object.assign(new Error("Session not found: abc (code -32002)"), {
     code: ACP_SESSION_NOT_FOUND_CODE,
   });
@@ -366,7 +348,7 @@ test("supportsAcpSessionFork, isAcpSessionNotFoundError, and AgyAcpClient.forkSe
           result: {
             protocolVersion: 1,
             agentCapabilities: { sessionCapabilities: { fork: {} } },
-            agentInfo: { name: "mock-agy", version: "1.5.23" }
+            agentInfo: { name: "mock-agy", version: "1.5.25" }
           }
         }) + "\\n");
         return;
@@ -422,9 +404,7 @@ test("supportsAcpSessionFork, isAcpSessionNotFoundError, and AgyAcpClient.forkSe
   });
 
   try {
-    assert.equal(client.supportsSessionFork, false);
     await client.initialize();
-    assert.equal(client.supportsSessionFork, true);
 
     const forked = await client.forkSession({ sessionId: "src-ok", cwd: process.cwd() });
     assert.equal(forked.sessionId, "forked-1");

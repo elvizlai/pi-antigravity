@@ -63,7 +63,7 @@ import {
   resolveInTurnBranchState,
   type SessionEntryLike,
 } from "./state.ts";
-import { type AgyReplayStore, AgyTurnController } from "./turn.ts";
+import { AgyTurnController } from "./turn.ts";
 
 export const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 120_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
@@ -109,7 +109,6 @@ export class AgyFirstResponseTimeoutError extends Error {
 
 export interface AgyAcpClientLike {
   readonly isAlive: boolean;
-  readonly supportsSessionFork?: boolean;
   initialize(options?: AcpRpcCallOptions): Promise<AcpInitializeResult>;
   newSession(options: {
     cwd: string;
@@ -173,7 +172,6 @@ export interface AgyRuntimeDeps {
   ) => Promise<{ binary: string; version: string }>;
   createClient?: (options: AgyAcpClientOptions) => AgyAcpClientLike;
   onPersistedState?: (state: AgyConversationState) => void;
-  onWarning?: (message: string) => void;
   onWorkingStatus?: (message: string | undefined) => void;
 }
 
@@ -195,7 +193,6 @@ export interface StartTurnParams {
   env?: Record<string, string>;
   timeoutMs?: number;
   signal?: AbortSignal;
-  replayStore: AgyReplayStore;
 }
 
 export interface AgyWarmupForkOptions {
@@ -228,8 +225,6 @@ export interface StartAuxiliaryTurnParams {
 
 export interface TurnSessionHandle {
   controller: AgyTurnController;
-  attachExisting: boolean;
-  bridgeServerName?: string;
   signalTurnAbort: () => void;
   onConsumed?: () => void;
 }
@@ -246,10 +241,7 @@ interface ActiveTurn {
   controller: AgyTurnController;
   client: AgyAcpClientLike;
   sessionId: string;
-  modelId: string;
   piSessionId: string;
-  toolMode: AgyToolMode;
-  bridgeServerName?: string;
   bridgeCallLabels: Map<string, string>;
   pendingToolImageBatches: BridgedToolImageBatch[];
   noteFirstResponse: () => void;
@@ -544,7 +536,6 @@ export class AgyRuntime {
         signal.aborted ||
         this.#activeTurn ||
         this.#conversationId ||
-        !client.supportsSessionFork ||
         !client.forkSession
       ) {
         return;
@@ -812,6 +803,31 @@ export class AgyRuntime {
       }
     };
 
+    const createNewSession = async (): Promise<{
+      sessionId: string;
+      configOptions?: AgyAcpConfigOption[];
+      reusedExisting: boolean;
+    }> => {
+      this.#conversationId = undefined;
+      this.#turns = 0;
+      const created = await client.newSession({
+        cwd: this.#deps.cwd,
+        mcpServers: params.mcpServers,
+        signal: params.signal,
+        timeoutMs: params.timeoutMs,
+      });
+      this.#conversationId = created.sessionId;
+      this.#piSessionId = params.piSessionId;
+      this.#openedOnClient = created.sessionId;
+      this.#openedCatalogRevision = params.catalogRevision;
+      this.#configOptions = created.configOptions;
+      return {
+        sessionId: created.sessionId,
+        configOptions: created.configOptions,
+        reusedExisting: false,
+      };
+    };
+
     if (this.#piSessionId && this.#piSessionId !== params.piSessionId) {
       this.#inTurnContinuation = undefined;
       await closeOpenedOnClient();
@@ -854,25 +870,7 @@ export class AgyRuntime {
         }
         this.#inTurnContinuation = undefined;
         await closeOpenedOnClient();
-        this.#conversationId = undefined;
-        this.#turns = 0;
-        const created = await client.newSession({
-          cwd: this.#deps.cwd,
-          mcpServers: params.mcpServers,
-          signal: params.signal,
-          timeoutMs: params.timeoutMs,
-        });
-        this.#conversationId = created.sessionId;
-        this.#piSessionId = params.piSessionId;
-        this.#openedOnClient = created.sessionId;
-        this.#openedCatalogRevision = params.catalogRevision;
-        this.#configOptions = created.configOptions;
-        this.#turns = 0;
-        return {
-          sessionId: created.sessionId,
-          configOptions: created.configOptions,
-          reusedExisting: false,
-        };
+        return createNewSession();
       }
       this.#inTurnContinuation = undefined;
     }
@@ -983,23 +981,7 @@ export class AgyRuntime {
       }
     }
 
-    const created = await client.newSession({
-      cwd: this.#deps.cwd,
-      mcpServers: params.mcpServers,
-      signal: params.signal,
-      timeoutMs: params.timeoutMs,
-    });
-    this.#conversationId = created.sessionId;
-    this.#piSessionId = params.piSessionId;
-    this.#openedOnClient = created.sessionId;
-    this.#openedCatalogRevision = params.catalogRevision;
-    this.#configOptions = created.configOptions;
-    this.#turns = 0;
-    return {
-      sessionId: created.sessionId,
-      configOptions: created.configOptions,
-      reusedExisting: false,
-    };
+    return createNewSession();
   }
 
   /**
@@ -1087,7 +1069,6 @@ export class AgyRuntime {
   }): Promise<{
     client: AgyAcpClientLike;
     sessionId: string;
-    toolMode: AgyToolMode;
     bridgeServerName?: string;
   }> {
     const deadlineMs =
@@ -1164,7 +1145,7 @@ export class AgyRuntime {
         );
         activeSessionId = reopened.sessionId;
       }
-      return { client, sessionId: activeSessionId, toolMode, bridgeServerName };
+      return { client, sessionId: activeSessionId, bridgeServerName };
     } catch (err) {
       if (isFatalSessionSetupError(err, params.signal, client)) {
         await this.#disposeClient(50);
@@ -1193,7 +1174,6 @@ export class AgyRuntime {
   ): Promise<{
     client: AgyAcpClientLike;
     sessionId: string;
-    toolMode: AgyToolMode;
     bridgeServerName?: string;
     remainingWatchdogMs: number;
   }> {
@@ -1526,7 +1506,7 @@ export class AgyRuntime {
     const bridge = this.#deps.bridge;
     const resolvedCount =
       options?.samePiSession && options.messages
-        ? this.resolveBridgeResultsFromMessages(options.messages, {
+        ? this.#resolveBridgeResultsFor(bridge, options.messages, {
             allowImages: options.allowImages,
             labels: active.bridgeCallLabels,
             outImageBatches: options.outImageBatches,
@@ -1636,7 +1616,7 @@ export class AgyRuntime {
         isContinuationAfterToolUse(params.messages);
       if (canContinue) {
         const activeToolsBeforeAck = active.getActiveAcpToolIds();
-        this.resolveBridgeResultsFromMessages(params.messages, {
+        this.#resolveBridgeResultsFor(this.#deps.bridge, params.messages, {
           allowImages,
           labels: active.bridgeCallLabels,
           outImageBatches: active.pendingToolImageBatches,
@@ -1644,8 +1624,6 @@ export class AgyRuntime {
         if (active.pendingToolImageBatches.length === 0 || active.controller.isSettled) {
           return {
             controller: active.controller,
-            attachExisting: true,
-            bridgeServerName: active.bridgeServerName,
             signalTurnAbort: () => active.requestAbort(),
           };
         }
@@ -1654,8 +1632,6 @@ export class AgyRuntime {
         if ((bridge?.pendingCount ?? 0) > 0) {
           return {
             controller: active.controller,
-            attachExisting: true,
-            bridgeServerName: active.bridgeServerName,
             signalTurnAbort: () => active.requestAbort(),
           };
         }
@@ -1688,8 +1664,6 @@ export class AgyRuntime {
         ) {
           return {
             controller: active.controller,
-            attachExisting: true,
-            bridgeServerName: active.bridgeServerName,
             signalTurnAbort: () => active.requestAbort(),
           };
         }
@@ -1748,7 +1722,7 @@ export class AgyRuntime {
     );
 
     // 2. Fresh ACP prompt turn.
-    const { client, sessionId, toolMode, bridgeServerName, remainingWatchdogMs } =
+    const { client, sessionId, bridgeServerName, remainingWatchdogMs } =
       await this.#openTurnSession(effectiveParams, effectiveTimeoutMs);
 
     const guard = this.#createTurnGuard(params.signal);
@@ -1871,10 +1845,7 @@ export class AgyRuntime {
       controller,
       client,
       sessionId,
-      modelId: params.modelId,
       piSessionId: params.sessionId,
-      toolMode,
-      bridgeServerName,
       bridgeCallLabels: new Map(),
       pendingToolImageBatches: [],
       noteFirstResponse,
@@ -2087,8 +2058,6 @@ export class AgyRuntime {
 
     return {
       controller,
-      attachExisting: false,
-      bridgeServerName,
       signalTurnAbort: guard.requestAbort,
     };
   }
@@ -2147,7 +2116,6 @@ export class AgyRuntime {
 
     return {
       controller: guard.controller,
-      attachExisting: false,
       signalTurnAbort: guard.requestAbort,
     };
   }
@@ -2179,8 +2147,6 @@ export class AgyRuntime {
       this.#resolveBridgeResultsFor(existing.bridge, params.messages, { allowImages: false });
       return {
         controller: existing.controller,
-        attachExisting: true,
-        bridgeServerName: existing.bridge.serverName,
         signalTurnAbort: () => existing.requestAbort(),
         onConsumed: () => {
           if (existing.promptDone) {
@@ -2331,8 +2297,6 @@ export class AgyRuntime {
 
     return {
       controller,
-      attachExisting: false,
-      bridgeServerName: auxServerName,
       signalTurnAbort: guard.requestAbort,
       onConsumed: () => {
         if (auxTurn.promptDone) {
@@ -2340,18 +2304,6 @@ export class AgyRuntime {
         }
       },
     };
-  }
-
-  /** Resolve pending bridged MCP calls from trailing `toolResult` messages in context. */
-  resolveBridgeResultsFromMessages(
-    messages: Parameters<typeof collectTurnToolResults>[0],
-    options?: {
-      allowImages?: boolean;
-      labels?: ReadonlyMap<string, string>;
-      outImageBatches?: BridgedToolImageBatch[];
-    },
-  ): number {
-    return this.#resolveBridgeResultsFor(this.#deps.bridge, messages, options);
   }
 
   #resolveBridgeResultsFor(

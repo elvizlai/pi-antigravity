@@ -31,9 +31,9 @@ import {
   saveAgySettings,
 } from "../src/provider/settings.ts";
 
-test("parseAgyVersion and checkAgyBinary enforce >= 1.5.16 and cache per binary fingerprint", async () => {
+test("parseAgyVersion and checkAgyBinary enforce >= 1.5.25 and cache per binary fingerprint", async () => {
   resetAgyBinaryCache();
-  assert.equal(parseAgyVersion("agy version v1.5.16"), "1.5.16");
+  assert.equal(parseAgyVersion("agy version v1.5.25"), "1.5.25");
   assert.equal(parseAgyVersion("not-a-version"), undefined);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-bin-"));
@@ -42,19 +42,22 @@ test("parseAgyVersion and checkAgyBinary enforce >= 1.5.16 and cache per binary 
 
   try {
     await assert.rejects(
-      () => checkAgyBinary({ binaryPath: fakeBin, runner: async () => "agy 1.5.15" }),
-      (err: unknown) => err instanceof AgyCompatibilityError && err.detectedVersion === "1.5.15",
+      () => checkAgyBinary({ binaryPath: fakeBin, runner: async () => "agy 1.5.24" }),
+      (err: unknown) =>
+        err instanceof AgyCompatibilityError &&
+        err.detectedVersion === "1.5.24" &&
+        err.minimumVersion === "1.5.25",
     );
 
     let runs = 0;
     const runner = async () => {
       runs += 1;
-      return "agy 1.5.16";
+      return "agy 1.5.25";
     };
     const info1 = await checkAgyBinary({ binaryPath: fakeBin, runner });
     const info2 = await checkAgyBinary({ binaryPath: fakeBin, runner });
-    assert.equal(info1.version, "1.5.16");
-    assert.equal(info2.version, "1.5.16");
+    assert.equal(info1.version, "1.5.25");
+    assert.equal(info2.version, "1.5.25");
     assert.equal(runs, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -96,12 +99,12 @@ test("model parsing, fallback merge, effort stripping, and config planning", () 
     assert.deepEqual(getSupportedThinkingLevels(orch), ["off"]);
   }
 
-  const candidate = resolveAcpModelCandidate("gemini-3.1-pro-high", {
+  const candidate = resolveAcpModelCandidate("gemini-4-neon-high", {
     id: "model",
     type: "select",
-    options: [{ value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" }],
+    options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
   });
-  assert.deepEqual(candidate, { modelId: "gemini-3.1-pro", impliedEffort: "high" });
+  assert.deepEqual(candidate, { modelId: "gemini-4-neon", impliedEffort: "high" });
 
   const resolvedEffort = resolveAcpThoughtLevel("max", {
     id: "thought_level",

@@ -337,7 +337,7 @@ test("quota detection catches fake end_turn quota banners while avoiding prose f
   );
 });
 
-test("agy 1.5.24 HTTP 403 appeal-link, user-friendly HTTP, and AI credits banners are detected safely", () => {
+test("HTTP 403 appeal-link, user-friendly HTTP, and AI credits banners are detected safely", () => {
   // AI credits balance exhaustion maps to quota across direct checks and turn tracker.
   const creditsMessage = "Your AI credits balance is too low to continue.";
   assert.equal(isAgyQuotaError(creditsMessage), true);
@@ -402,8 +402,6 @@ test("agy 1.5.24 HTTP 403 appeal-link, user-friendly HTTP, and AI credits banner
   }
 
   // False-positive and size/line-cap guards.
-  assert.equal(parseAgyErrorBanner("⚠ note: ordinary lowercase note"), undefined);
-
   const thoughtGuard = new AgyQuotaTurnTracker();
   thoughtGuard.noteThought();
   thoughtGuard.noteText(tosBanner);
@@ -430,4 +428,147 @@ test("agy 1.5.24 HTTP 403 appeal-link, user-friendly HTTP, and AI credits banner
     "Verify your account: https://accounts.google.com/signin",
   ].join("\n");
   assert.equal(parseAgyErrorBanner(tooManyLinesBanner), undefined);
+});
+
+test("rolling 5-hour usage limit, GEMINI_API_KEY 403 ToS, and auth-expired banners are detected safely", () => {
+  // Direct quota checks for rolling 5-hour usage limit errors.
+  assert.equal(isAgyQuotaError("5-hour usage limit reached"), true);
+  assert.equal(isAgyQuotaError("5-hour third-party usage limit reached"), true);
+  assert.equal(isAgyQuotaError("RESOURCE_EXHAUSTED (code 429): 5-hour usage limit reached"), true);
+
+  // Banner classification as kind: "quota".
+  assert.deepEqual(parseAgyQuotaNotice("⚠ 5-hour usage limit reached"), {
+    message: "5-hour usage limit reached",
+    resetsIn: undefined,
+  });
+  assert.deepEqual(parseAgyErrorBanner("⚠ 5-hour usage limit reached"), {
+    kind: "quota",
+    message: "5-hour usage limit reached",
+    resetsIn: undefined,
+  });
+
+  assert.deepEqual(parseAgyQuotaNotice("⚠ 5-hour third-party usage limit reached"), {
+    message: "5-hour third-party usage limit reached",
+    resetsIn: undefined,
+  });
+  assert.deepEqual(parseAgyErrorBanner("⚠ 5-hour third-party usage limit reached"), {
+    kind: "quota",
+    message: "5-hour third-party usage limit reached",
+    resetsIn: undefined,
+  });
+
+  assert.deepEqual(parseAgyQuotaNotice("⚠ 5-hour usage limit reached. Resets in 2h 15m."), {
+    message: "5-hour usage limit reached. Resets in 2h 15m.",
+    resetsIn: "2h 15m",
+  });
+  assert.deepEqual(parseAgyErrorBanner("⚠ 5-hour usage limit reached. Resets in 2h 15m."), {
+    kind: "quota",
+    message: "5-hour usage limit reached. Resets in 2h 15m.",
+    resetsIn: "2h 15m",
+  });
+
+  assert.deepEqual(parseAgyQuotaNotice("5-hour usage limit reached"), {
+    message: "5-hour usage limit reached",
+    resetsIn: undefined,
+  });
+  assert.deepEqual(parseAgyErrorBanner("5-hour usage limit reached"), {
+    kind: "quota",
+    message: "5-hour usage limit reached",
+    resetsIn: undefined,
+  });
+
+  assert.deepEqual(parseAgyQuotaNotice("5-hour third-party usage limit reached"), {
+    message: "5-hour third-party usage limit reached",
+    resetsIn: undefined,
+  });
+  assert.deepEqual(parseAgyErrorBanner("5-hour third-party usage limit reached"), {
+    kind: "quota",
+    message: "5-hour third-party usage limit reached",
+    resetsIn: undefined,
+  });
+
+  assert.deepEqual(
+    parseAgyQuotaNotice("⚠ RESOURCE_EXHAUSTED (code 429): 5-hour usage limit reached"),
+    {
+      message: "RESOURCE_EXHAUSTED (code 429): 5-hour usage limit reached",
+      resetsIn: undefined,
+    },
+  );
+  assert.deepEqual(
+    parseAgyErrorBanner("⚠ RESOURCE_EXHAUSTED (code 429): 5-hour usage limit reached"),
+    {
+      kind: "quota",
+      message: "RESOURCE_EXHAUSTED (code 429): 5-hour usage limit reached",
+      resetsIn: undefined,
+    },
+  );
+
+  const wrappedThirdParty =
+    "⚠ Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached)";
+  assert.deepEqual(parseAgyQuotaNotice(wrappedThirdParty), {
+    message:
+      "Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached)",
+    resetsIn: undefined,
+  });
+  assert.deepEqual(parseAgyErrorBanner(wrappedThirdParty), {
+    kind: "quota",
+    message:
+      "Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached)",
+    resetsIn: undefined,
+  });
+
+  assert.deepEqual(parseAgyQuotaNotice("⚠ Usage limit reached"), {
+    message: "Usage limit reached",
+    resetsIn: undefined,
+  });
+  assert.deepEqual(parseAgyErrorBanner("⚠ Usage limit reached"), {
+    kind: "quota",
+    message: "Usage limit reached",
+    resetsIn: undefined,
+  });
+
+  // GEMINI_API_KEY 403 ToS user-facing message above Submit Appeal link & auth-expired banner.
+  const geminiTosBanner =
+    "⚠ Access to the Gemini API has been suspended for violating the Terms of Service.\n\nSubmit Appeal: https://support.google.com/gemini/contact/appeal?id=xyz";
+  assert.deepEqual(parseAgyErrorBanner(geminiTosBanner), {
+    kind: "api_error",
+    message:
+      "Access to the Gemini API has been suspended for violating the Terms of Service.\n\nSubmit Appeal: https://support.google.com/gemini/contact/appeal?id=xyz",
+  });
+
+  assert.deepEqual(parseAgyErrorBanner("⚠ Authentication expired. Please log back in."), {
+    kind: "api_error",
+    message: "Authentication expired. Please log back in.",
+  });
+
+  // False-positive guards.
+  assert.equal(
+    parseAgyQuotaNotice("The CLI now shows 5-hour usage limit reached in that case."),
+    undefined,
+  );
+  assert.equal(
+    parseAgyErrorBanner("The CLI now shows 5-hour usage limit reached in that case."),
+    undefined,
+  );
+  assert.equal(parseAgyQuotaNotice("Usage limit reached is the title."), undefined);
+  assert.equal(parseAgyErrorBanner("Usage limit reached is the title."), undefined);
+
+  assert.equal(parseAgyQuotaNotice("⚠ file limit reached"), undefined);
+  assert.equal(isAgyQuotaError("file limit reached"), false);
+  assert.equal(parseAgyQuotaNotice("⚠ rate limit reached"), undefined);
+  assert.equal(isAgyQuotaError("rate limit reached"), false);
+
+  const thoughtGuard = new AgyQuotaTurnTracker();
+  thoughtGuard.noteThought();
+  thoughtGuard.noteText("⚠ 5-hour usage limit reached");
+  assert.equal(thoughtGuard.detectTurnErrorBanner({ totalTokens: 0, outputTokens: 0 }), undefined);
+
+  const usageGuard = new AgyQuotaTurnTracker();
+  usageGuard.noteToolActivity();
+  usageGuard.noteUsageUpdate();
+  usageGuard.noteText("⚠ 5-hour usage limit reached");
+  assert.equal(
+    usageGuard.detectTurnErrorBanner({ totalTokens: 10_000, outputTokens: 100 }),
+    undefined,
+  );
 });

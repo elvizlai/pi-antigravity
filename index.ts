@@ -347,7 +347,6 @@ export function createAntigravityExtension(
         onPersistedState: (state) => {
           pendingState = state;
         },
-        onWarning: (msg) => notify(activeCtx, msg, "warning"),
         onWorkingStatus: (message) => setWorkingMessage(activeCtx, message),
       });
 
@@ -408,7 +407,7 @@ export function createAntigravityExtension(
         getBranchEntries: () =>
           (!isShutdown() ? activeCtx?.sessionManager.getBranch() : undefined) ?? [],
         getAllEntries: () =>
-          (!isShutdown() ? activeCtx?.sessionManager.getEntries?.() : undefined) ?? [],
+          (!isShutdown() ? activeCtx?.sessionManager.getEntries() : undefined) ?? [],
         requireMatchingSessionId: () => !isShutdown() && activeCtx !== undefined,
         getExecutionMode: () => executionMode,
         getMainToolNames: () => (isShutdown() ? [] : pi.getAllTools().map((t) => t.name)),
@@ -798,14 +797,10 @@ export function createAntigravityExtension(
       applyCliFlagsOnce();
       const signal = lifecycleAbort.signal;
       activeCtx = ctx;
-      const promptSkills = event.systemPromptOptions?.skills?.filter(
-        (skill) => !skill.disableModelInvocation,
+      applyPrivateSkills(
+        event.systemPromptOptions.skills.filter((skill) => !skill.disableModelInvocation),
+        ctx.cwd,
       );
-      if (promptSkills) {
-        applyPrivateSkills(promptSkills, ctx.cwd);
-      } else {
-        seedSkillsFromCommands(ctx);
-      }
       if (ctx.model?.provider !== PROVIDER_ID) {
         return;
       }

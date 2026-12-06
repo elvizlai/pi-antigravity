@@ -23,12 +23,12 @@ const MAX_API_ERROR_BANNER_LENGTH = 1_500;
 const MAX_BANNER_NON_EMPTY_LINES = 5;
 
 const QUOTA_CORE_REGEX =
-  /(?:Individual quota reached|quota(?:\s+limit)?\s+reached|You have exhausted your (?:capacity|quota)|prepaid balance is insufficient|AI credits balance is too low)/i;
+  /(?:Individual quota reached|quota(?:\s+limit)?\s+reached|(?:5-hour(?:\s+third-party)?\s+)?usage\s+limit\s+reached|You have exhausted your (?:capacity|quota)|prepaid balance is insufficient|AI credits balance is too low)/i;
 const RESETS_IN_REGEX = /Resets in\s+([^\n.]+)/i;
 const API_ERROR_BANNER_REGEX =
   /^(?:[A-Z][A-Z0-9_]{2,}(?:\s*\(code\s*\d+\))?:\s+\S+|(?:API|RPC|Authentication|Network|Internal)\s+error\b.*|Error(?:\s*\(code\s*\d+\))?:\s+\S+|(?:agent executor error|failed to construct executor):\s+\S+)/;
 const AGY_USER_ERROR_BANNER_REGEX =
-  /^(?:Verification Required\b|Verify your account\b|Your account (?:is blocked|has been (?:suspended|disabled|locked))\b|Our servers are experiencing high traffic right now\b|There was a network issue connecting to the server\b|The requested model was not found, or your project does not have access to it\b|Agent execution terminated due to error\b)/;
+  /^(?:Verification Required\b|Verify your account\b|Your account (?:is blocked|has been (?:suspended|disabled|locked))\b|Authentication expired\. Please log back in\b|Our servers are experiencing high traffic right now\b|There was a network issue connecting to the server\b|The requested model was not found, or your project does not have access to it\b|Agent execution terminated due to error\b)/;
 const ACTION_LINK_SUFFIX_REGEX = /\r?\n\r?\n(?:[^\r\n]{1,120}:\s+)?https?:\/\/\S+$/;
 
 function countNonEmptyLines(text: string): number {
@@ -43,7 +43,7 @@ export function parseAgyQuotaNotice(text: string): AgyQuotaNotice | undefined {
   const firstLine = trimmed.split("\n", 1)[0]?.trim() ?? "";
   const looksLikeBanner =
     firstLine.startsWith(QUOTA_PREFIX) ||
-    /^(?:Error:\s*)?(?:Individual quota reached|Your organization's prepaid balance|Your AI credits balance)\b/i.test(
+    /^(?:Error:\s*)?(?:Individual quota reached|5-hour(?:\s+third-party)?\s+usage\s+limit\s+reached|Your organization's prepaid balance|Your AI credits balance)\b/i.test(
       firstLine,
     );
   if (!looksLikeBanner || !QUOTA_CORE_REGEX.test(trimmed)) return undefined;

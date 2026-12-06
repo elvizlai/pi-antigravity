@@ -17,7 +17,6 @@ import {
 } from "../src/provider/prompt.ts";
 import {
   AGY_STATE_ENTRY_TYPE,
-  findActiveAgyConversation,
   findAgyForkCandidate,
   parseAgyStateEntry,
   resolveAgyBranchState,
@@ -145,7 +144,7 @@ test("collectTurnToolResults gathers trailing matching tool results", () => {
   assert.equal(results[0]?.callId, "c1");
 });
 
-test("findActiveAgyConversation enforces session ownership and invalidation markers", () => {
+test("parseAgyStateEntry and resolveAgyBranchState enforce session ownership and invalidation markers", () => {
   const validMarker = {
     type: "custom",
     customType: AGY_STATE_ENTRY_TYPE,
@@ -158,59 +157,49 @@ test("findActiveAgyConversation enforces session ownership and invalidation mark
       turns: 2,
     },
   };
-  const legacyMarker = {
-    type: "custom",
-    customType: AGY_STATE_ENTRY_TYPE,
-    data: {
-      version: 1,
-      kind: "conversation",
-      sessionId: "pi-1",
-      conversationId: "acp-legacy",
-      cwd: "/work",
-      modelId: "gemini-4-hydrogen",
-      turns: 3,
-      usage: { input_tokens: 10 },
-    },
-  };
 
   assert.equal(parseAgyStateEntry({ version: 2 }), undefined);
-  assert.equal(findActiveAgyConversation("pi-1", "/work", [validMarker])?.conversationId, "acp-1");
-  assert.equal(
-    findActiveAgyConversation("pi-1", "/work", [legacyMarker])?.conversationId,
-    "acp-legacy",
+  assert.deepEqual(resolveAgyBranchState("pi-1", "/work", [validMarker]), {
+    status: "active",
+    state: validMarker.data,
+  });
+  assert.deepEqual(
+    resolveAgyBranchState("pi-1", "/work", [validMarker, { type: "model_change" }]),
+    {
+      status: "active",
+      state: validMarker.data,
+    },
   );
-  assert.equal(
-    findActiveAgyConversation("pi-1", "/work", [validMarker, { type: "model_change" }])
-      ?.conversationId,
-    "acp-1",
-  );
-  assert.equal(findActiveAgyConversation("pi-fork", "/work", [validMarker]), undefined);
-  assert.equal(findActiveAgyConversation("pi-1", "/other", [validMarker]), undefined);
-  assert.equal(
-    findActiveAgyConversation("pi-1", "/work", [
+  assert.equal(resolveAgyBranchState("pi-fork", "/work", [validMarker]).status, "invalidated");
+  assert.equal(resolveAgyBranchState("pi-1", "/other", [validMarker]).status, "invalidated");
+  assert.deepEqual(
+    resolveAgyBranchState("pi-1", "/work", [
       validMarker,
       { type: "message", message: { role: "user" } },
-    ])?.conversationId,
-    "acp-1",
+    ]),
+    {
+      status: "active",
+      state: validMarker.data,
+    },
   );
   assert.equal(
-    findActiveAgyConversation("pi-1", "/work", [
+    resolveAgyBranchState("pi-1", "/work", [
       validMarker,
       { type: "message", message: { role: "assistant" } },
       { type: "message", message: { role: "user" } },
-    ]),
-    undefined,
+    ]).status,
+    "invalidated",
   );
   assert.equal(
-    findActiveAgyConversation("pi-1", "/work", [
+    resolveAgyBranchState("pi-1", "/work", [
       validMarker,
       {
         type: "custom",
         customType: AGY_STATE_ENTRY_TYPE,
         data: { version: 1, kind: "reset", sessionId: "pi-1", cwd: "/work" },
       },
-    ]),
-    undefined,
+    ]).status,
+    "reset",
   );
 });
 
@@ -471,10 +460,6 @@ test("resolveAgyBranchState distinguishes none, active, reset, compaction, and t
   assert.equal(
     resolveAgyBranchState("pi-1", "/work", [markerT1], [markerT1, markerT3]).status,
     "invalidated",
-  );
-  assert.equal(
-    findActiveAgyConversation("pi-1", "/work", [markerT1], [markerT1, markerT3]),
-    undefined,
   );
 });
 
