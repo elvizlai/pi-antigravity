@@ -205,7 +205,12 @@ export class AgyPiBridge {
     this.#updateCatalogRevision();
   }
 
-  #buildMcpToolList(): Array<{ name: string; description: string; inputSchema: unknown }> {
+  #buildMcpToolList(): Array<{
+    name: string;
+    description: string;
+    inputSchema: unknown;
+    _meta: { "antigravity/alwaysLoad": true };
+  }> {
     return [
       ...this.#tools
         .filter((tool) => !this.#dynamic.has(tool.name))
@@ -214,11 +219,13 @@ export class AgyPiBridge {
           description:
             tool.description || `pi tool "${tool.name}" bridged into agy by ${BRIDGE_SERVER_NAME}.`,
           inputSchema: tool.parameters,
+          _meta: { "antigravity/alwaysLoad": true as const },
         })),
       ...[...this.#dynamic].map(([name, definition]) => ({
         name: `${BRIDGE_TOOL_PREFIX}${name}`,
         description: definition.description,
         inputSchema: definition.parameters,
+        _meta: { "antigravity/alwaysLoad": true as const },
       })),
     ];
   }

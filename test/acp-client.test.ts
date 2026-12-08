@@ -31,7 +31,7 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.25" } }
+      result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.26" } }
     }) + "\\n");
     return;
   }
@@ -115,20 +115,19 @@ rl.on("line", (line) => {
 `;
 
 test("AgyAcpClient initialize, newSession, resumeSession missing error, prompt updates, and dispose", async () => {
+  let capturedArgs: string[] | undefined;
   const client = new AgyAcpClient({
     binary: process.execPath,
     cwd: process.cwd(),
     env: { CUSTOM_ENV_FLAG: "yes" },
-    spawnProcess: ((binary: string, args: string[], options: Parameters<typeof spawn>[2]) =>
-      spawnMockAcpProcess(
-        MOCK_ACP_SERVER_SCRIPT,
-        binary,
-        args,
-        options,
-      )) as unknown as SpawnProcessFn,
+    spawnProcess: ((binary: string, args: string[], options: Parameters<typeof spawn>[2]) => {
+      capturedArgs = args;
+      return spawnMockAcpProcess(MOCK_ACP_SERVER_SCRIPT, binary, args, options);
+    }) as unknown as SpawnProcessFn,
   });
 
   try {
+    assert.deepEqual(capturedArgs, ["acp", "--dangerously-skip-permissions"]);
     const init = await client.initialize();
     assert.equal(init.protocolVersion, 1);
     assert.equal(init.agentInfo?.name, "mock-agy");
@@ -192,7 +191,7 @@ test("AgyAcpClient aborts prompt via AbortSignal and kills process tree on dispo
   }
 });
 
-test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.25 is present)", async (t) => {
+test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.26 is present)", async (t) => {
   let binary: string;
   try {
     binary = getAgyBinary();
@@ -209,8 +208,11 @@ test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.
     const init = await client.initialize();
     assert.equal(init.protocolVersion, 1);
     assert.ok(init.agentInfo?.name, "expected ACP agentInfo.name from live agy acp");
-    const caps = init.agentCapabilities as { sessionCapabilities?: { fork?: unknown } } | undefined;
+    const caps = init.agentCapabilities as
+      | { sessionCapabilities?: { fork?: unknown }; mcpCapabilities?: { http?: boolean } }
+      | undefined;
     assert.ok(caps?.sessionCapabilities?.fork !== undefined, "expected sessionCapabilities.fork");
+    assert.equal(caps?.mcpCapabilities?.http, true, "expected single-process mcpCapabilities.http");
   } finally {
     await client.dispose(300);
   }
@@ -348,7 +350,7 @@ test("isAcpSessionNotFoundError and AgyAcpClient.forkSession handle errors and r
           result: {
             protocolVersion: 1,
             agentCapabilities: { sessionCapabilities: { fork: {} } },
-            agentInfo: { name: "mock-agy", version: "1.5.25" }
+            agentInfo: { name: "mock-agy", version: "1.5.26" }
           }
         }) + "\\n");
         return;

@@ -283,6 +283,16 @@ function stableEnvFingerprint(env: Record<string, string> | undefined): string {
   return JSON.stringify(entries);
 }
 
+function buildBridgeMcpServer(name: string, url: string, token: string): AcpHttpMcpServer {
+  return {
+    type: "http",
+    name,
+    url,
+    headers: token ? [{ name: "x-pi-bridge-token", value: token }] : [],
+    _meta: { antigravity: { forceAllToolsEager: true } },
+  };
+}
+
 function extractBridgeCallLabel(args: JsonObject): string | undefined {
   for (const key of ["path", "file_path", "filePath", "url", "uri"]) {
     const value = args[key];
@@ -371,7 +381,7 @@ export class AgyRuntime {
   #conversationId: string | undefined;
   #piSessionId: string | undefined;
   #openedOnClient: string | undefined;
-  #openedCatalogRevision: number | undefined;
+  #mcpLoadedCatalogRevision: number | undefined;
   #configOptions: AgyAcpConfigOption[] | undefined;
   #turns = 0;
   #failedResumeIds = new Set<string>();
@@ -408,7 +418,7 @@ export class AgyRuntime {
     this.#conversationId = undefined;
     this.#piSessionId = undefined;
     this.#openedOnClient = undefined;
-    this.#openedCatalogRevision = undefined;
+    this.#mcpLoadedCatalogRevision = undefined;
     this.#configOptions = undefined;
     this.#turns = 0;
     this.#failedResumeIds.clear();
@@ -432,7 +442,6 @@ export class AgyRuntime {
     }
     this.#conversationId = undefined;
     this.#openedOnClient = undefined;
-    this.#openedCatalogRevision = undefined;
     this.#configOptions = undefined;
     this.#turns = 0;
     this.#failedResumeIds.clear();
@@ -523,10 +532,12 @@ export class AgyRuntime {
       const toolMode = this.#deps.getToolMode?.() ?? "pi";
       const { agentName, mcpServers } = await this.#ensurePiToolsAgent(toolMode);
       if (signal.aborted || this.#activeTurn) return;
+      const catalogRevision = mcpServers.length > 0 ? (this.#deps.bridge?.catalogRevision ?? 0) : 0;
       const timeoutMs = this.#deps.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
       const client = await this.#ensureClient({
         agentName,
         mcpServers,
+        catalogRevision,
         env: params?.env,
         signal,
         timeoutMs,
@@ -541,8 +552,8 @@ export class AgyRuntime {
         return;
       }
       const { piSessionId, source, onForked } = params.fork;
-      const catalogRevision = mcpServers.length > 0 ? (this.#deps.bridge?.catalogRevision ?? 0) : 0;
       try {
+        if (mcpServers.length > 0) this.#mcpLoadedCatalogRevision = catalogRevision;
         const forked = await client.forkSession({
           sessionId: source.conversationId,
           cwd: this.#deps.cwd,
@@ -557,7 +568,6 @@ export class AgyRuntime {
         this.#conversationId = forked.sessionId;
         this.#piSessionId = piSessionId;
         this.#openedOnClient = forked.sessionId;
-        this.#openedCatalogRevision = catalogRevision;
         this.#configOptions = forked.configOptions;
         this.#turns = source.turns;
         this.#skipHistorySeed = false;
@@ -601,7 +611,7 @@ export class AgyRuntime {
     this.#client = undefined;
     this.#clientFingerprint = undefined;
     this.#openedOnClient = undefined;
-    this.#openedCatalogRevision = undefined;
+    this.#mcpLoadedCatalogRevision = undefined;
     this.#configOptions = undefined;
     if (this.#pendingDispose) {
       await this.#pendingDispose.catch(() => {});
@@ -647,12 +657,7 @@ export class AgyRuntime {
 
     const token = this.#deps.bridgeToken ?? "";
     const mcpServers: AcpHttpMcpServer[] = [
-      {
-        type: "http",
-        name: bridge.serverName,
-        url: bridge.url,
-        headers: token ? [{ name: "x-pi-bridge-token", value: token }] : [],
-      },
+      buildBridgeMcpServer(bridge.serverName, bridge.url, token),
     ];
 
     const desiredKey = bridge.serverName;
@@ -682,6 +687,7 @@ export class AgyRuntime {
   async #ensureClient(params: {
     agentName?: string;
     mcpServers?: readonly AcpHttpMcpServer[];
+    catalogRevision?: number;
     env?: Record<string, string>;
     signal?: AbortSignal;
     timeoutMs?: number;
@@ -703,7 +709,12 @@ export class AgyRuntime {
       env: stableEnvFingerprint(effectiveEnv),
     });
 
-    if (this.#client?.isAlive && this.#clientFingerprint === fingerprint) {
+    const catalogStale =
+      Boolean(params.mcpServers?.length) &&
+      this.#mcpLoadedCatalogRevision !== undefined &&
+      this.#mcpLoadedCatalogRevision !== params.catalogRevision;
+
+    if (this.#client?.isAlive && this.#clientFingerprint === fingerprint && !catalogStale) {
       return this.#client;
     }
 
@@ -743,7 +754,6 @@ export class AgyRuntime {
   #clearStaleOpenedSession(staleSessionId: string): void {
     if (this.#openedOnClient === staleSessionId) {
       this.#openedOnClient = undefined;
-      this.#openedCatalogRevision = undefined;
       this.#configOptions = undefined;
     }
     if (this.#turns === 0 && this.#conversationId === staleSessionId) {
@@ -766,7 +776,6 @@ export class AgyRuntime {
     const closeOpenedOnClient = async () => {
       const opened = this.#openedOnClient;
       this.#openedOnClient = undefined;
-      this.#openedCatalogRevision = undefined;
       this.#configOptions = undefined;
       if (opened && this.#client === client) {
         await client.closeSession?.(opened)?.catch(() => {});
@@ -778,6 +787,7 @@ export class AgyRuntime {
       markerTurns?: number,
     ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[] } | undefined> => {
       try {
+        if (params.mcpServers.length > 0) this.#mcpLoadedCatalogRevision = params.catalogRevision;
         const resumed = await client.resumeSession({
           sessionId: candidateId,
           cwd: this.#deps.cwd,
@@ -789,7 +799,6 @@ export class AgyRuntime {
         this.#conversationId = resumed.sessionId;
         this.#piSessionId = params.piSessionId;
         this.#openedOnClient = resumed.sessionId;
-        this.#openedCatalogRevision = params.catalogRevision;
         this.#configOptions = resumed.configOptions;
         if (markerTurns !== undefined) {
           this.#turns = samePrevious ? Math.max(this.#turns, markerTurns) : markerTurns;
@@ -810,6 +819,7 @@ export class AgyRuntime {
     }> => {
       this.#conversationId = undefined;
       this.#turns = 0;
+      if (params.mcpServers.length > 0) this.#mcpLoadedCatalogRevision = params.catalogRevision;
       const created = await client.newSession({
         cwd: this.#deps.cwd,
         mcpServers: params.mcpServers,
@@ -819,7 +829,6 @@ export class AgyRuntime {
       this.#conversationId = created.sessionId;
       this.#piSessionId = params.piSessionId;
       this.#openedOnClient = created.sessionId;
-      this.#openedCatalogRevision = params.catalogRevision;
       this.#configOptions = created.configOptions;
       return {
         sessionId: created.sessionId,
@@ -854,8 +863,7 @@ export class AgyRuntime {
         if (
           this.#openedOnClient === convId &&
           this.#client === client &&
-          this.#piSessionId === params.piSessionId &&
-          this.#openedCatalogRevision === params.catalogRevision
+          this.#piSessionId === params.piSessionId
         ) {
           this.#turns = Math.max(1, this.#turns);
           return { sessionId: convId, configOptions: this.#configOptions, reusedExisting: true };
@@ -887,11 +895,7 @@ export class AgyRuntime {
         this.#skipHistorySeed = false;
         const markerId = branchState.state.conversationId;
         if (this.#failedResumeIds.has(markerId)) {
-          if (
-            this.#openedOnClient &&
-            this.#client === client &&
-            this.#openedCatalogRevision === params.catalogRevision
-          ) {
+          if (this.#openedOnClient && this.#client === client) {
             return {
               sessionId: this.#openedOnClient,
               configOptions: this.#configOptions,
@@ -910,11 +914,7 @@ export class AgyRuntime {
           break;
         }
 
-        if (
-          this.#openedOnClient === markerId &&
-          this.#client === client &&
-          this.#openedCatalogRevision === params.catalogRevision
-        ) {
+        if (this.#openedOnClient === markerId && this.#client === client) {
           this.#turns = Math.max(this.#turns, branchState.state.turns);
           return { sessionId: markerId, configOptions: this.#configOptions, reusedExisting: true };
         }
@@ -936,8 +936,7 @@ export class AgyRuntime {
           this.#openedOnClient &&
           this.#client === client &&
           this.#piSessionId === params.piSessionId &&
-          this.#turns === 0 &&
-          this.#openedCatalogRevision === params.catalogRevision
+          this.#turns === 0
         ) {
           return {
             sessionId: this.#openedOnClient,
@@ -956,8 +955,7 @@ export class AgyRuntime {
         if (
           this.#openedOnClient &&
           this.#client === client &&
-          this.#piSessionId === params.piSessionId &&
-          this.#openedCatalogRevision === params.catalogRevision
+          this.#piSessionId === params.piSessionId
         ) {
           return {
             sessionId: this.#openedOnClient,
@@ -1091,6 +1089,7 @@ export class AgyRuntime {
     const client = await this.#ensureClient({
       agentName,
       mcpServers,
+      catalogRevision,
       env: params.env,
       signal: params.signal,
       timeoutMs: remainingMs(),
@@ -2192,14 +2191,7 @@ export class AgyRuntime {
         agentName: auxAgent.agentName,
         modelId: params.modelId,
         effort: params.effort,
-        mcpServers: [
-          {
-            type: "http",
-            name: auxServerName,
-            url: auxBridge.url,
-            headers: [{ name: "x-pi-bridge-token", value: auxToken }],
-          },
-        ],
+        mcpServers: [buildBridgeMcpServer(auxServerName, auxBridge.url, auxToken)],
         env: params.env,
         signal: params.signal,
         effectiveTimeoutMs,

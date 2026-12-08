@@ -89,11 +89,16 @@ test("AgyPiBridge enforces token header, exposes tools/list + activate_skill, an
       headers: { "content-type": "application/json", "x-pi-bridge-token": "secret-token" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
     });
-    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const listJson = (await listRes.json()) as {
+      result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> };
+    };
     assert.deepEqual(listJson.result.tools.map((t) => t.name).sort(), [
       "pi__activate_skill",
       "pi__read",
     ]);
+    for (const tool of listJson.result.tools) {
+      assert.deepEqual(tool._meta, { "antigravity/alwaysLoad": true });
+    }
 
     const revBefore = bridge.catalogRevision;
     assert.equal(
@@ -113,12 +118,15 @@ test("AgyPiBridge enforces token header, exposes tools/list + activate_skill, an
       body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/list" }),
     });
     const updatedListJson = (await updatedListRes.json()) as {
-      result: { tools: Array<{ name: string }> };
+      result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> };
     };
     assert.deepEqual(updatedListJson.result.tools.map((t) => t.name).sort(), [
       "pi__activate_skill",
       "pi__bash",
     ]);
+    for (const tool of updatedListJson.result.tools) {
+      assert.deepEqual(tool._meta, { "antigravity/alwaysLoad": true });
+    }
     // Restore original tool source before testing pi__read call below.
     assert.equal(bridge.refreshTools(), true);
 

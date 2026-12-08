@@ -1,14 +1,14 @@
 # elvizlai/pi-antigravity
 
-Clean 4-layer ACP [Pi](https://github.com/earendil-works/pi) provider extension powered directly by `agy acp` (`agy >= 1.5.25`).
+Clean 4-layer ACP [Pi](https://github.com/earendil-works/pi) provider extension powered directly by `agy acp` (`agy >= 1.5.26`).
 
-Communicates over Antigravity CLI's public stdio JSON-RPC Agent Client Protocol (`agy acp --dangerously-skip-permissions --process-per-session`).
+Communicates over Antigravity CLI's public stdio JSON-RPC Agent Client Protocol (`agy acp --dangerously-skip-permissions`).
 
 ## Architecture
 
 ![Architecture](./docs/architecture.png)
 
-- `src/acp/` — Shared type/abort helpers (`shared.ts`), process-group cleanup & detached one-shot CLI runner (`process-tree.ts`), binary verification (`agy >= 1.5.25`), ACP JSON-RPC 2.0 client transport (per-RPC abort/stall timeouts & 3-stage `stdin EOF -> SIGTERM -> SIGKILL` disposal), protocol event normalization, model discovery & config planning, `agy usage` quota fetching/formatting, and quota/stop-reason classification.
+- `src/acp/` — Shared type/abort helpers (`shared.ts`), process-group cleanup & detached one-shot CLI runner (`process-tree.ts`), binary verification (`agy >= 1.5.26`), ACP JSON-RPC 2.0 client transport (per-RPC abort/stall timeouts & 3-stage `stdin EOF -> SIGTERM -> SIGKILL` disposal), protocol event normalization, model discovery & config planning, `agy usage` quota fetching/formatting, and quota/stop-reason classification.
 - `src/bridge/` — Localhost HTTP MCP server bridging Pi active tools & Pi-private skills (`pi__activate_skill`), `--agent` lifecycle helpers, and automatic `HINDSIGHT_DISABLE_HOOKS=1` propagation when Pi's Hindsight extension is active (preventing duplicate prompt injection and double session write-back).
 - `src/provider/` — Extension settings (`~/.pi/agent/antigravity.json`), session-branch persistence, transcript prompt/system extraction (`getCurrentSystemMessage`), inline bridged tool-image continuation (`splitToolResultImages` / `buildToolImageContinuationPrompt`), wave turn controller + replay store, runtime & first-response stall watchdog, Pi `streamSimple` adapter, and TUI card rendering.
 - `index.ts` — Thin Pi extension entrypoint registering provider `"antigravity"` (with `refreshModels` & `streamSimple`), flags, display-only `antigravity` wrapper tool, commands, and session hooks.
@@ -17,7 +17,7 @@ Communicates over Antigravity CLI's public stdio JSON-RPC Agent Client Protocol 
 
 - Node.js `>= 22.18.0`
 - Pi `>= 1.8.0`
-- Antigravity CLI (`agy`) `>= 1.5.25`
+- Antigravity CLI (`agy`) `>= 1.5.26`
 
 ## Installation
 
@@ -40,12 +40,12 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 | **Multimodal files** | `pi__read` images are forwarded inline on a same-session `session/prompt` continuation; non-image files (e.g. PDF/MP4) are not natively read by `agy`                                                                                                  | `agy`'s native `read_file` handles images, PDFs, audio, and video directly                                                                              |
 
 - In `agy` mode, non-daemon background tasks and subagents stay alive within a single `session/prompt` turn until completion, while daemon tasks and interactive multi-turn `/swarm` workflows still benefit from a persistent Pi session (`interactive` TUI or `pi --mode rpc`); Pi's built-in `/compact` (and extension commands such as `/goal` if installed) take precedence locally before prompts reach `agy acp`.
-- `agy >= 1.5.25` natively discovers both user-global `~/.agents/skills` and workspace `.agents/skills` in `acp:agy` and `acp:pi` modes, while Pi-private skills (`~/.pi/agent` and `.pi`) are bridged via `pi__activate_skill` in `acp:pi`.
+- `agy >= 1.5.26` natively discovers both user-global `~/.agents/skills` and workspace `.agents/skills` in `acp:agy` and `acp:pi` modes, while Pi-private skills (`~/.pi/agent` and `.pi`) are bridged via `pi__activate_skill` in `acp:pi`.
 
 ## Timeouts & Failure Handling
 
 - **First-event watchdog (`120s` default)**: covers both handshake/session setup (`initialize`, `newSession` / `resumeSession` / `forkSession`, `setConfigOption`) and pre-first-event `session/prompt`, clearing immediately once any thinking, text, or tool/subagent activity begins — so subagents and long-running tasks have no time limit. If `agy acp` stalls for 120 seconds before emitting an initial event, the runtime cancels and disposes the stalled worker cleanly.
-- **Session recovery & `/clone` fork**: `-32002` (`Session not found`) automatically reopens/resumes the ACP session on the live worker router, and Pi `/clone` at an exact parent conversation tip uses ACP `session/fork` without replaying history (falling back seamlessly to seeded `session/new` on rewound `/fork` branches or missing parent sessions).
+- **Session recovery & `/clone` fork**: `-32002` (`Session not found`) automatically reopens/resumes the ACP session on the live ACP server, and Pi `/clone` at an exact parent conversation tip uses ACP `session/fork` without replaying history (falling back seamlessly to seeded `session/new` on rewound `/fork` branches or missing parent sessions).
 - **Explicit quota & terminal stop reasons**: quota exhaustion (`Antigravity quota exceeded`), `max_turn_requests`, and `refusal` fail fast without retries.
 
 ## Commands & Flags
@@ -53,7 +53,7 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 - `/agy-tools [pi|agy]` — Switch or inspect tool routing (persists to `~/.pi/agent/antigravity.json`)
 - `/agy-plan [on|off]` — Toggle ACP `plan` execution mode vs `default`
 - `/agy-reset` — Reset the bound ACP conversation and start fresh on the next turn
-- `/agy-doctor` — Verify `agy >= 1.5.25`, bridge server state, ACP connection, and quota status
+- `/agy-doctor` — Verify `agy >= 1.5.26`, bridge server state, ACP connection, and quota status
 - `/agy-models` — Refresh available models from `agy models`
 - `/agy-usage` — Show Antigravity 5-hour and weekly model quotas (progress bars & reset times)
 

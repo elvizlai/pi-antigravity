@@ -222,7 +222,7 @@ test("fetchAgyUsage invokes agy usage, surfaces errors, and honors AbortSignal",
   assert.equal(directReport.groups.length, 2);
 
   const resolvedReport = await fetchAgyUsage({
-    checkBinary: async () => ({ binary: "agy-1525", version: "1.5.25" }),
+    checkBinary: async () => ({ binary: "agy-1526", version: "1.5.26" }),
     spawnOverride: makeSpawn(
       (file, args) => {
         capturedFile = file;
@@ -232,7 +232,7 @@ test("fetchAgyUsage invokes agy usage, surfaces errors, and honors AbortSignal",
       USAGE_JSON,
     ),
   });
-  assert.equal(capturedFile, "agy-1525");
+  assert.equal(capturedFile, "agy-1526");
   assert.deepEqual(capturedArgs, ["usage", "--output-format", "json"]);
   assert.equal(resolvedReport.groups.length, 2);
 
@@ -272,7 +272,7 @@ test("fetchAgyUsage invokes agy usage, surfaces errors, and honors AbortSignal",
         signal: AbortSignal.abort(),
         checkBinary: async () => {
           checkCalled = true;
-          return { binary: "agy-test", version: "1.5.25" };
+          return { binary: "agy-test", version: "1.5.26" };
         },
       }),
     (err: unknown) => err instanceof Error && err.name === "AbortError",

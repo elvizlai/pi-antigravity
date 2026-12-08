@@ -25,6 +25,7 @@ export interface AcpHttpMcpServer {
   name: string;
   url: string;
   headers: Array<{ name: string; value: string }>;
+  _meta?: Record<string, unknown>;
 }
 
 export interface AcpSessionResult {
@@ -163,7 +164,7 @@ export class AgyAcpClient {
     this.#onStderr = options.onStderr;
     this.#cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
 
-    const args = ["acp", "--dangerously-skip-permissions", "--process-per-session"];
+    const args = ["acp", "--dangerously-skip-permissions"];
     if (options.agentName) {
       args.push("--agent", options.agentName);
     }
