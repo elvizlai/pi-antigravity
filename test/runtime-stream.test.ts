@@ -7303,3 +7303,631 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
     }
   }
 });
+
+test("bridged pi__read staged PDF, audio, and mixed image+PDF continuations preserve order across continuation and steering", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-staged-media-"));
+  const bridge = new AgyPiBridge("pi-staged-media");
+  bridge.setToolSource(() => [
+    { name: "read", description: "read file", parameters: {} },
+    { name: "bash", description: "run bash", parameters: {} },
+  ]);
+  bridge.refreshTools();
+  await bridge.start();
+
+  const seenPrompts: Array<
+    ReadonlyArray<{
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+      resource?: { uri: string; mimeType?: string; blob?: string };
+    }>
+  > = [];
+  const mcpResponses: Array<Array<{ type: string; text?: string }>> = [];
+  let releasePrompt: (() => void) | undefined;
+  let promptIndex = 0;
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    bridge,
+    bridgeToken: "tok-media",
+    getToolMode: () => "pi",
+    ensureBridge: async () => true,
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        return { sessionId: "media-sess-1" };
+      },
+      async resumeSession() {
+        return { sessionId: "media-sess-1" };
+      },
+      async setConfigOption() {
+        return {};
+      },
+      cancelSession() {
+        releasePrompt?.();
+      },
+      async prompt(_sid, blocks, opts) {
+        promptIndex += 1;
+        seenPrompts.push(blocks as (typeof seenPrompts)[number]);
+        if (promptIndex === 1) {
+          let aborted = Boolean(opts?.signal?.aborted);
+          let releaseLocal: (() => void) | undefined;
+          const finishPrompt = () => {
+            aborted = true;
+            releaseLocal?.();
+          };
+          releasePrompt = finishPrompt;
+          opts?.signal?.addEventListener("abort", finishPrompt, { once: true });
+
+          const invokeBridge = async (id: number, tool: string, args: Record<string, unknown>) => {
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call",
+              toolCallId: `tc-${id}`,
+              name: tool,
+              title: tool,
+              status: "in_progress",
+            });
+            const res = await fetch(bridge.url!, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-pi-bridge-token": "tok-media",
+              },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                method: "tools/call",
+                params: { name: tool, arguments: args },
+              }),
+            });
+            const json = (await res.json()) as {
+              result: { content: Array<{ type: string; text?: string }> };
+            };
+            mcpResponses.push(json.result.content);
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call_update",
+              toolCallId: `tc-${id}`,
+              status: "completed",
+            });
+            await new Promise((r) => setTimeout(r, 5));
+          };
+
+          await invokeBridge(1, "pi__read", { path: "docs/architecture.png" });
+          await invokeBridge(2, "pi__read", { path: "docs/spec.pdf" });
+          await invokeBridge(3, "pi__read", { path: "audio/beep.wav" });
+          await invokeBridge(4, "pi__bash", { command: "echo ok" });
+
+          if (!aborted) {
+            await new Promise<void>((resolve) => {
+              releaseLocal = resolve;
+            });
+          }
+          return { stopReason: "cancelled" };
+        }
+
+        if (promptIndex === 2) {
+          let aborted = Boolean(opts?.signal?.aborted);
+          let releaseLocal: (() => void) | undefined;
+          const finishPrompt = () => {
+            aborted = true;
+            releaseLocal?.();
+          };
+          releasePrompt = finishPrompt;
+          opts?.signal?.addEventListener("abort", finishPrompt, { once: true });
+
+          opts?.onUpdate?.({
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-steer",
+            name: "pi__read",
+            title: "pi__read",
+            status: "in_progress",
+          });
+          const res = await fetch(bridge.url!, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-pi-bridge-token": "tok-media",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 5,
+              method: "tools/call",
+              params: { name: "pi__read", arguments: { path: "docs/steered.pdf" } },
+            }),
+          });
+          await res.json();
+          opts?.onUpdate?.({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-steer",
+            status: "completed",
+          });
+          if (!aborted) {
+            await new Promise<void>((resolve) => {
+              releaseLocal = resolve;
+            });
+          }
+          return { stopReason: "cancelled" };
+        }
+
+        opts?.onUpdate?.({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "all-media-ok" },
+        });
+        return { stopReason: "end_turn" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-staged-media",
+    getBranchEntries: () => [],
+    replayStore: new AgyReplayStore(),
+  });
+
+  const pdfBlock = {
+    type: "resource" as const,
+    resource: { uri: "file:///work/docs/spec.pdf", mimeType: "application/pdf", blob: "JVBERi0=" },
+  };
+  const wavBlock = { type: "audio" as const, data: "UklGRg==", mimeType: "audio/wav" };
+  const steeredPdfBlock = {
+    type: "resource" as const,
+    resource: {
+      uri: "file:///work/docs/steered.pdf",
+      mimeType: "application/pdf",
+      blob: "JVBERi0=",
+    },
+  };
+
+  try {
+    let messages: unknown[] = [{ role: "user", content: "inspect mixed media", timestamp: 1 }];
+    let handledCalls = 0;
+    let ts = 2;
+
+    while (handledCalls < 4) {
+      const msg = await streamSimple(testModel(), makeTranscript(messages)).result();
+      assert.equal(msg.stopReason, "toolUse");
+      const toolCalls = msg.content.filter((b) => b.type === "toolCall");
+      assert.ok(toolCalls.length >= 1);
+
+      const resultsForWave: unknown[] = [];
+      for (const call of toolCalls) {
+        assert.equal(call.type, "toolCall");
+        handledCalls += 1;
+        const callPath = typeof call.arguments.path === "string" ? call.arguments.path : undefined;
+        if (callPath === "docs/architecture.png") {
+          resultsForWave.push({
+            role: "toolResult",
+            toolCallId: call.id,
+            toolName: "read",
+            content: [
+              { type: "text", text: "Read image file [image/jpeg]" },
+              { type: "image", data: "aW1n", mimeType: "image/jpeg" },
+            ],
+            isError: false,
+            timestamp: ts++,
+          });
+        } else if (callPath === "docs/spec.pdf") {
+          assert.equal(
+            runtime.stageToolMedia(call.id, {
+              block: pdfBlock,
+              mimeType: "application/pdf",
+              byteLength: 5,
+              kind: "pdf",
+            }),
+            true,
+          );
+          resultsForWave.push({
+            role: "toolResult",
+            toolCallId: call.id,
+            toolName: "read",
+            content: [{ type: "text", text: "Read PDF file [application/pdf] (5 B)" }],
+            isError: false,
+            timestamp: ts++,
+          });
+        } else if (callPath === "audio/beep.wav") {
+          assert.equal(
+            runtime.stageToolMedia(call.id, {
+              block: wavBlock,
+              mimeType: "audio/wav",
+              byteLength: 4,
+              kind: "audio",
+            }),
+            true,
+          );
+          resultsForWave.push({
+            role: "toolResult",
+            toolCallId: call.id,
+            toolName: "read",
+            content: [{ type: "text", text: "Read audio file [audio/wav] (4 B)" }],
+            isError: false,
+            timestamp: ts++,
+          });
+        } else {
+          resultsForWave.push({
+            role: "toolResult",
+            toolCallId: call.id,
+            toolName: "bash",
+            content: [{ type: "text", text: "ok" }],
+            isError: false,
+            timestamp: ts++,
+          });
+        }
+      }
+      messages = [...messages, msg, ...resultsForWave];
+    }
+
+    assert.equal(
+      runtime.stageToolMedia("unknown-call-id", {
+        block: wavBlock,
+        mimeType: "audio/wav",
+        byteLength: 4,
+        kind: "audio",
+      }),
+      false,
+    );
+
+    const msgAfterMixed = await streamSimple(testModel(), makeTranscript(messages)).result();
+    assert.equal(msgAfterMixed.stopReason, "toolUse");
+    assert.equal(seenPrompts.length, 2);
+    assert.match(
+      seenPrompts[1]?.[0]?.text ?? "",
+      /1\. read \("docs\/architecture\.png"\) — image\/jpeg\n2\. read \("docs\/spec\.pdf"\) — application\/pdf\n3\. read \("audio\/beep\.wav"\) — audio\/wav/,
+    );
+    assert.deepEqual(seenPrompts[1]?.slice(1), [
+      { type: "image", data: "aW1n", mimeType: "image/jpeg" },
+      pdfBlock,
+      wavBlock,
+    ]);
+    assert.ok(
+      mcpResponses.some((blocks) =>
+        blocks.some((b) =>
+          (b.text ?? "").includes("1 media attachment(s) (application/pdf) delivered inline"),
+        ),
+      ),
+    );
+
+    // Steering right after a staged PDF read must still flush the staged attachment.
+    const call2 = msgAfterMixed.content.find((b) => b.type === "toolCall");
+    assert.ok(call2 && call2.type === "toolCall");
+    assert.equal(
+      runtime.stageToolMedia(call2.id, {
+        block: steeredPdfBlock,
+        mimeType: "application/pdf",
+        byteLength: 5,
+        kind: "pdf",
+      }),
+      true,
+    );
+    messages = [
+      ...messages,
+      msgAfterMixed,
+      {
+        role: "toolResult",
+        toolCallId: call2.id,
+        toolName: "read",
+        content: [{ type: "text", text: "Read PDF file [application/pdf] (5 B)" }],
+        isError: false,
+        timestamp: ts++,
+      },
+      { role: "user", content: "focus on page 1", timestamp: ts++ },
+    ];
+    const msg3 = await streamSimple(testModel(), makeTranscript(messages)).result();
+    assert.equal(msg3.stopReason, "stop");
+    assert.equal(seenPrompts.length, 3);
+    assert.match(
+      seenPrompts[2]?.[0]?.text ?? "",
+      /1\. read \("docs\/steered\.pdf"\) — application\/pdf/,
+    );
+    assert.match(seenPrompts[2]?.[0]?.text ?? "", /focus on page 1$/);
+    assert.deepEqual(seenPrompts[2]?.slice(1), [steeredPdfBlock]);
+
+    await runtime.settleAfterAgentEnd();
+  } finally {
+    await runtime.dispose();
+    await bridge.close();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("createAntigravityExtension tool_result hook stages verified media for pending bridged reads and bypasses excluded cases", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-ext-toolres-"));
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-ext-agents-"));
+  const pdfBytes = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+  const pdfPath = path.join(tmpDir, "guide.pdf");
+  fs.writeFileSync(pdfPath, pdfBytes);
+
+  const hugePdfPath = path.join(tmpDir, "huge.pdf");
+  const hugeFd = fs.openSync(hugePdfPath, "w");
+  fs.writeSync(hugeFd, Buffer.from("%PDF-1.4\n"));
+  fs.ftruncateSync(hugeFd, 21 * 1024 * 1024);
+  fs.closeSync(hugeFd);
+
+  const handlers = new Map<
+    string,
+    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
+  >();
+  const flagValues = new Map<string, unknown>();
+  let activeTools = ["read", "bash"];
+  let registeredProvider:
+    | {
+        streamSimple: ReturnType<typeof createAntigravityStreamSimple>;
+      }
+    | undefined;
+  let capturedBridge: AgyPiBridge | undefined;
+  const seenPrompts: Array<ReadonlyArray<{ type: string; text?: string; resource?: unknown }>> = [];
+  let releasePrompt1: (() => void) | undefined;
+  let capturedToolCallId = "";
+
+  const mockPi = {
+    registerFlag() {},
+    getFlag: (name: string) => flagValues.get(name),
+    getAllTools: () => [
+      { name: "read", description: "read file", parameters: {} },
+      { name: "bash", description: "bash", parameters: {} },
+    ],
+    getActiveTools: () => [...activeTools],
+    setActiveTools(next: string[]) {
+      activeTools = [...next];
+    },
+    getCommands: () => [],
+    registerProvider(_id: string, config: typeof registeredProvider) {
+      registeredProvider = config;
+    },
+    registerTool() {},
+    registerEntryRenderer() {},
+    registerCommand() {},
+    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    appendEntry() {},
+  };
+
+  const mockCtx = {
+    hasUI: true,
+    cwd: tmpDir,
+    model: { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text", "image"] },
+    sessionManager: {
+      getSessionId: () => "pi-ext-toolres",
+      getBranch: () => [],
+      getEntries: () => [],
+    },
+    ui: {
+      theme: { fg: (_level: string, text: string) => text },
+      setStatus() {},
+      setWorkingMessage() {},
+      notify() {},
+    },
+  };
+
+  const emitToolResult = async (event: Record<string, unknown>, ctx: unknown = mockCtx) => {
+    const list = handlers.get("tool_result") ?? [];
+    assert.equal(list.length, 1);
+    return await list[0]!(event, ctx);
+  };
+
+  const ext = createAntigravityExtension({
+    fetchUsage: async () => ({ groups: [] }),
+    createRuntime: (deps) => {
+      capturedBridge = deps.bridge;
+      return new AgyRuntime({
+        ...deps,
+        agentsDir,
+        checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
+        createClient: () => ({
+          isAlive: true,
+          async initialize() {
+            return { protocolVersion: 1 };
+          },
+          async newSession() {
+            return { sessionId: "ext-media-sess" };
+          },
+          async resumeSession() {
+            return { sessionId: "ext-media-sess" };
+          },
+          async setConfigOption() {
+            return {};
+          },
+          cancelSession() {
+            releasePrompt1?.();
+          },
+          async prompt(_sid, blocks, opts) {
+            seenPrompts.push(blocks as (typeof seenPrompts)[number]);
+            if (seenPrompts.length === 1) {
+              opts?.signal?.addEventListener("abort", () => releasePrompt1?.(), { once: true });
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call",
+                toolCallId: "tc-ext-1",
+                name: "pi__read",
+                title: "pi__read",
+                status: "in_progress",
+              });
+              const res = await fetch(capturedBridge!.url!, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "x-pi-bridge-token": deps.bridgeToken ?? "",
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: { name: "pi__read", arguments: { path: "guide.pdf" } },
+                }),
+              });
+              await res.json();
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc-ext-1",
+                status: "completed",
+              });
+              await new Promise<void>((resolve) => {
+                releasePrompt1 = resolve;
+              });
+              return { stopReason: "cancelled" };
+            }
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "ext-pdf-ok" },
+            });
+            return { stopReason: "end_turn" };
+          },
+          async dispose() {},
+        }),
+      });
+    },
+  });
+
+  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+  try {
+    flagValues.set("agy-tools", "pi");
+    for (const handler of handlers.get("before_agent_start") ?? []) {
+      await handler({ systemPromptOptions: { skills: [] } }, mockCtx);
+    }
+    const streamSimple = registeredProvider?.streamSimple;
+    assert.ok(streamSimple);
+
+    const model = testModel();
+    let messages: unknown[] = [{ role: "user", content: "read guide.pdf", timestamp: 1 }];
+    const msg1 = await streamSimple(model, makeTranscript(messages), {
+      sessionId: "pi-ext-toolres",
+    }).result();
+    const call = msg1.content.find((b) => b.type === "toolCall");
+    assert.ok(call && call.type === "toolCall");
+    capturedToolCallId = call.id;
+
+    // Excluded cases must all return undefined without modifying content.
+    assert.equal(
+      await emitToolResult({
+        toolCallId: "not-pending",
+        toolName: "read",
+        input: { path: "guide.pdf" },
+        content: [{ type: "text", text: "%PDF-1.4..." }],
+        isError: false,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await emitToolResult({
+        toolCallId: capturedToolCallId,
+        toolName: "read",
+        input: { path: "guide.pdf", offset: 1, limit: 10 },
+        content: [{ type: "text", text: "%PDF-1.4..." }],
+        isError: false,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await emitToolResult({
+        toolCallId: capturedToolCallId,
+        toolName: "read",
+        parentToolCallId: "codemode-parent-1",
+        input: { path: "guide.pdf" },
+        content: [{ type: "text", text: "%PDF-1.4..." }],
+        isError: false,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await emitToolResult({
+        toolCallId: capturedToolCallId,
+        toolName: "read",
+        input: { path: "guide.pdf" },
+        content: [{ type: "text", text: "error" }],
+        isError: true,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await emitToolResult({
+        toolCallId: capturedToolCallId,
+        toolName: "read",
+        input: { path: "guide.pdf" },
+        content: [{ type: "image", data: "aW1n", mimeType: "image/png" }],
+        isError: false,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await emitToolResult(
+        {
+          toolCallId: capturedToolCallId,
+          toolName: "read",
+          input: { path: "guide.pdf" },
+          content: [{ type: "text", text: "%PDF-1.4..." }],
+          isError: false,
+        },
+        { ...mockCtx, model: { provider: "openai", id: "gpt-4o", input: ["text", "image"] } },
+      ),
+      undefined,
+    );
+
+    // Oversized pending read returns a clean notice with details cleared and does NOT stage.
+    const hugeRes = (await emitToolResult({
+      toolCallId: capturedToolCallId,
+      toolName: "read",
+      input: { path: "huge.pdf" },
+      content: [{ type: "text", text: "%PDF-1.4..." }],
+      details: { truncation: { truncated: true } },
+      isError: false,
+    })) as { content?: Array<{ type: string; text?: string }>; details?: unknown };
+    assert.ok(hugeRes);
+    assert.deepEqual(hugeRes.details, {});
+    assert.match(hugeRes.content?.[0]?.text ?? "", /exceeds Antigravity ACP 20 MB/);
+
+    // Valid pending bridged PDF read strips raw dump, clears details, and stages for Wave 2.
+    const replaced = (await emitToolResult({
+      toolCallId: capturedToolCallId,
+      toolName: "read",
+      input: { path: "guide.pdf" },
+      content: [{ type: "text", text: "%PDF-1.4 raw binary dump..." }],
+      details: { truncation: { truncated: true } },
+      isError: false,
+    })) as { content?: Array<{ type: string; text?: string }>; details?: unknown };
+    assert.ok(replaced);
+    assert.deepEqual(replaced.details, {});
+    assert.match(replaced.content?.[0]?.text ?? "", /^Read PDF file \[application\/pdf\] \(/);
+
+    messages = [
+      ...messages,
+      msg1,
+      {
+        role: "toolResult",
+        toolCallId: capturedToolCallId,
+        toolName: "read",
+        content: replaced.content,
+        isError: false,
+        timestamp: 2,
+      },
+    ];
+    const msg2 = await streamSimple(model, makeTranscript(messages), {
+      sessionId: "pi-ext-toolres",
+    }).result();
+    assert.equal(msg2.stopReason, "stop");
+    assert.equal(seenPrompts.length, 2);
+    assert.deepEqual(seenPrompts[1]?.[1], {
+      type: "resource",
+      resource: {
+        uri: new URL(`file://${pdfPath}`).href,
+        mimeType: "application/pdf",
+        blob: pdfBytes.toString("base64"),
+      },
+    });
+  } finally {
+    for (const handler of handlers.get("session_shutdown") ?? []) {
+      await handler({}, mockCtx);
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});

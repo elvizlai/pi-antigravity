@@ -32,6 +32,7 @@ import {
   piPrivateSkills,
   type SkillLite,
 } from "./src/bridge/skills.ts";
+import { loadReadToolMedia } from "./src/provider/media.ts";
 import {
   BRIDGE_PENDING_TOOL_MESSAGE,
   WRAPPER_TOOL_DESCRIPTION,
@@ -820,6 +821,46 @@ export function createAntigravityExtension(
           );
         }
       }
+    });
+
+    pi.on("tool_result", async (event, ctx) => {
+      if (
+        isShutdown() ||
+        toolMode !== "pi" ||
+        ctx.model?.provider !== PROVIDER_ID ||
+        !ctx.model.input.includes("image") ||
+        event.toolName !== "read" ||
+        event.isError ||
+        event.parentToolCallId !== undefined ||
+        event.input.offset !== undefined ||
+        event.input.limit !== undefined ||
+        event.content.some((block) => block.type === "image") ||
+        !runtime?.hasPendingBridgeCall(event.toolCallId)
+      ) {
+        return undefined;
+      }
+      const rawPath = event.input.path;
+      if (typeof rawPath !== "string" || !rawPath.trim()) {
+        return undefined;
+      }
+      const firstText = event.content.find((block) => block.type === "text")?.text;
+      const loaded = await loadReadToolMedia(rawPath, ctx.cwd, { firstText });
+      if (!loaded) {
+        return undefined;
+      }
+      if (loaded.status === "oversized") {
+        return {
+          content: [{ type: "text", text: loaded.summary }],
+          details: {},
+        };
+      }
+      if (!runtime?.stageToolMedia(event.toolCallId, loaded.item)) {
+        return undefined;
+      }
+      return {
+        content: [{ type: "text", text: loaded.summary }],
+        details: {},
+      };
     });
 
     pi.on("agent_end", async () => {

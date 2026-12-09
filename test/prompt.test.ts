@@ -6,14 +6,14 @@ import test from "node:test";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
   buildSeededSessionPrompt,
-  buildToolImageContinuationPrompt,
+  buildToolMediaContinuationPrompt,
   collectTurnToolResults,
   extractSystemPromptAppend,
   extractTrailingUserPrompt,
   isContinuationAfterToolUse,
   MAX_AGY_PROMPT_BYTES,
   prependSystemContext,
-  splitToolResultImages,
+  splitToolResultMedia,
 } from "../src/provider/prompt.ts";
 import {
   AGY_STATE_ENTRY_TYPE,
@@ -245,17 +245,17 @@ test("isContinuationAfterToolUse distinguishes pure tool continuations from stee
   ]);
 });
 
-test("splitToolResultImages and buildToolImageContinuationPrompt handle text-only, vision, and steered prompts", () => {
-  const textOnly = splitToolResultImages({
+test("splitToolResultMedia and buildToolMediaContinuationPrompt handle text-only, vision, multimodal, caps, and steered prompts", () => {
+  const textOnly = splitToolResultMedia({
     callId: "c-text",
     name: "read",
     content: [{ type: "text", text: "plain" }],
     isError: false,
   });
-  assert.equal(textOnly.imageBatch, undefined);
+  assert.equal(textOnly.mediaBatch, undefined);
   assert.deepEqual(textOnly.mcpContent, [{ type: "text", text: "plain" }]);
 
-  const vision = splitToolResultImages(
+  const vision = splitToolResultMedia(
     {
       callId: "c-img",
       name: "read",
@@ -265,7 +265,7 @@ test("splitToolResultImages and buildToolImageContinuationPrompt handle text-onl
       ],
       isError: false,
     },
-    { allowImages: true, label: "s07/ep001/refs/suanian_face2.jpg" },
+    { allowMedia: true, label: "s07/ep001/refs/suanian_face2.jpg" },
   );
   assert.equal(
     vision.mcpContent.some((b) => b.type === "image"),
@@ -276,14 +276,21 @@ test("splitToolResultImages and buildToolImageContinuationPrompt handle text-onl
     vision.mcpContent[1]?.type === "text" ? vision.mcpContent[1].text : "",
     /delivered inline in the immediate continuation message/,
   );
-  assert.deepEqual(vision.imageBatch, {
+  assert.deepEqual(vision.mediaBatch, {
     callId: "c-img",
     name: "read",
     label: "s07/ep001/refs/suanian_face2.jpg",
-    images: [{ type: "image", data: "Zm9v", mimeType: "image/jpeg" }],
+    media: [
+      {
+        block: { type: "image", data: "Zm9v", mimeType: "image/jpeg" },
+        mimeType: "image/jpeg",
+        byteLength: 3,
+        kind: "image",
+      },
+    ],
   });
 
-  const omitted = splitToolResultImages(
+  const omitted = splitToolResultMedia(
     {
       callId: "c-img",
       name: "read",
@@ -293,22 +300,74 @@ test("splitToolResultImages and buildToolImageContinuationPrompt handle text-onl
       ],
       isError: false,
     },
-    { allowImages: false },
+    { allowMedia: false },
   );
-  assert.equal(omitted.imageBatch, undefined);
+  assert.equal(omitted.mediaBatch, undefined);
   assert.deepEqual(omitted.mcpContent, [
     { type: "text", text: "Read image file [image/jpeg]" },
     { type: "text", text: "(1 image(s) omitted — this agy request is text-only)" },
   ]);
 
-  const continuation = buildToolImageContinuationPrompt(
+  const pdfBlock = {
+    type: "resource" as const,
+    resource: { uri: "file:///tmp/spec.pdf", mimeType: "application/pdf", blob: "JVBERi0=" },
+  };
+  const wavBlock = { type: "audio" as const, data: "UklGRg==", mimeType: "audio/wav" };
+  const mp4Block = {
+    type: "resource" as const,
+    resource: { uri: "file:///tmp/clip.mp4", mimeType: "video/mp4", blob: "AAAA" },
+  };
+  const stagedPdf = splitToolResultMedia(
+    {
+      callId: "c-pdf",
+      name: "read",
+      content: [{ type: "text", text: "Read PDF file [application/pdf] (5 B)" }],
+      isError: false,
+    },
+    {
+      allowMedia: true,
+      label: "/tmp/spec.pdf",
+      stagedMedia: [{ block: pdfBlock, mimeType: "application/pdf", byteLength: 5, kind: "pdf" }],
+    },
+  );
+  assert.match(
+    stagedPdf.mcpContent[1]?.type === "text" ? stagedPdf.mcpContent[1].text : "",
+    /1 media attachment\(s\) \(application\/pdf\) delivered inline/,
+  );
+
+  const omittedStaged = splitToolResultMedia(
+    {
+      callId: "c-pdf",
+      name: "read",
+      content: [{ type: "text", text: "Read PDF file [application/pdf] (5 B)" }],
+      isError: false,
+    },
+    {
+      allowMedia: false,
+      stagedMedia: [{ block: pdfBlock, mimeType: "application/pdf", byteLength: 5, kind: "pdf" }],
+    },
+  );
+  assert.equal(omittedStaged.mediaBatch, undefined);
+  assert.deepEqual(omittedStaged.mcpContent, [
+    { type: "text", text: "Read PDF file [application/pdf] (5 B)" },
+    { type: "text", text: "(1 media attachment(s) omitted — this agy request is text-only)" },
+  ]);
+
+  const continuation = buildToolMediaContinuationPrompt(
     [
-      vision.imageBatch!,
+      vision.mediaBatch!,
       {
         callId: "c-img-2",
         name: "read",
         label: "grid.png",
-        images: [{ type: "image", data: "YmFy", mimeType: "image/png" }],
+        media: [
+          {
+            block: { type: "image", data: "YmFy", mimeType: "image/png" },
+            mimeType: "image/png",
+            byteLength: 3,
+            kind: "image",
+          },
+        ],
       },
     ],
     [
@@ -330,6 +389,44 @@ test("splitToolResultImages and buildToolImageContinuationPrompt handle text-onl
     { type: "image", data: "Zm9v", mimeType: "image/jpeg" },
     { type: "image", data: "YmFy", mimeType: "image/png" },
     { type: "image", data: "dXNlcg==", mimeType: "image/webp" },
+  ]);
+
+  // Mixed media + size-cap enforcement (trailing user media counts toward 30 MB budget).
+  const mixed = buildToolMediaContinuationPrompt(
+    [
+      stagedPdf.mediaBatch!,
+      {
+        callId: "c-wav",
+        name: "read",
+        label: "/tmp/beep.wav",
+        media: [{ block: wavBlock, mimeType: "audio/wav", byteLength: 4, kind: "audio" }],
+      },
+      {
+        callId: "c-mp4-too-big-item",
+        name: "read",
+        label: "/tmp/huge.mp4",
+        media: [{ block: mp4Block, mimeType: "video/mp4", byteLength: 100, kind: "video" }],
+      },
+      {
+        callId: "c-mp4-over-total",
+        name: "read",
+        label: "/tmp/second.mp4",
+        media: [{ block: mp4Block, mimeType: "video/mp4", byteLength: 15, kind: "video" }],
+      },
+    ],
+    [{ type: "image", data: "AAAAAAAAAAAAAAAA", mimeType: "image/png" }],
+    { maxItemBytes: 50, maxTotalMediaBytes: 25 },
+  );
+  const mixedText = mixed[0]?.type === "text" ? mixed[0].text : "";
+  assert.match(mixedText, /\[Bridged tool media result\(s\) attached in order:/);
+  assert.match(mixedText, /1\. read \("\/tmp\/spec\.pdf"\) — application\/pdf/);
+  assert.match(mixedText, /2\. read \("\/tmp\/beep\.wav"\) — audio\/wav/);
+  assert.match(mixedText, /exceeds 20 MB per-file inline media limit/);
+  assert.match(mixedText, /exceeds 30 MB per-prompt inline media limit/);
+  assert.deepEqual(mixed.slice(1), [
+    pdfBlock,
+    wavBlock,
+    { type: "image", data: "AAAAAAAAAAAAAAAA", mimeType: "image/png" },
   ]);
 });
 
@@ -559,12 +656,19 @@ test("prependSystemContext and buildSeededSessionPrompt budget customSystemConte
   assert.equal(seededBudgetedText.includes("OLD_TURN"), false);
 
   // Pure image continuation (no trailing user message) with trailingPrompt + customSystemContext.
-  const imageContinuation = buildToolImageContinuationPrompt([
+  const imageContinuation = buildToolMediaContinuationPrompt([
     {
       callId: "c1",
       name: "read",
       label: "shot.png",
-      images: [{ type: "image", data: "aW1n", mimeType: "image/png" }],
+      media: [
+        {
+          block: { type: "image", data: "aW1n", mimeType: "image/png" },
+          mimeType: "image/png",
+          byteLength: 3,
+          kind: "image",
+        },
+      ],
     },
   ]);
   const imageTranscript = asTranscript([
@@ -1018,7 +1122,7 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
   }
 });
 
-test("prependSystemContext, buildSeededSessionPrompt, and buildToolImageContinuationPrompt preserve audio and resource blocks", () => {
+test("prependSystemContext, buildSeededSessionPrompt, and buildToolMediaContinuationPrompt preserve audio and resource blocks", () => {
   const audioBlock = { type: "audio" as const, data: "AAAA", mimeType: "audio/mpeg" };
   const pdfResourceBlock = {
     type: "resource" as const,
@@ -1089,13 +1193,20 @@ test("prependSystemContext, buildSeededSessionPrompt, and buildToolImageContinua
   }
   assert.deepEqual(seeded.slice(1), [imageBlock, audioBlock, pdfResourceBlock, videoResourceBlock]);
 
-  const continuation = buildToolImageContinuationPrompt(
+  const continuation = buildToolMediaContinuationPrompt(
     [
       {
         callId: "c1",
         name: "read",
         label: "/tmp/chart.png",
-        images: [{ type: "image", data: "CHART", mimeType: "image/png" }],
+        media: [
+          {
+            block: { type: "image", data: "CHART", mimeType: "image/png" },
+            mimeType: "image/png",
+            byteLength: 3,
+            kind: "image",
+          },
+        ],
       },
     ],
     [{ type: "text", text: "also check these" }, audioBlock, pdfResourceBlock],

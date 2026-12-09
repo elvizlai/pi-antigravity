@@ -7,7 +7,14 @@ import {
 } from "@earendil-works/pi-ai";
 import type { AcpContentBlock } from "../acp/client.ts";
 import { WRAPPER_TOOL_NAME } from "../bridge/server.ts";
+import {
+  type BridgedToolMediaItem,
+  decodedBase64ByteLength,
+  MAX_ACP_INLINE_MEDIA_ITEM_BYTES,
+  MAX_ACP_INLINE_MEDIA_TOTAL_BYTES,
+} from "./media.ts";
 
+export type { BridgedToolMediaItem };
 export { WRAPPER_TOOL_NAME };
 
 /**
@@ -43,6 +50,13 @@ const OMITTED_SYSTEM_SECTIONS = new Set(["preamble", "tools", "rules", "docs", "
 
 function omittedImagesPrompt(images: number): string {
   return `(${images} image(s) omitted — this agy request is text-only)`;
+}
+
+function omittedMediaPrompt(media: readonly BridgedToolMediaItem[]): string {
+  if (media.every((entry) => entry.kind === "image")) {
+    return omittedImagesPrompt(media.length);
+  }
+  return `(${media.length} media attachment(s) omitted — this agy request is text-only)`;
 }
 
 /**
@@ -505,100 +519,157 @@ export interface CollectedToolResult {
   isError: boolean;
 }
 
-export interface BridgedToolImageBatch {
+export interface BridgedToolMediaBatch {
   callId: string;
   name: string;
   label?: string;
-  images: Array<{ type: "image"; data: string; mimeType: string }>;
+  media: BridgedToolMediaItem[];
 }
 
 /**
- * Partition a bridged tool result into text-only MCP content and an optional
- * image batch for inline ACP `session/prompt` continuation.
+ * Partition a bridged tool result (plus any staged non-image media) into
+ * text-only MCP content and an optional media batch for inline ACP
+ * `session/prompt` continuation.
  */
-export function splitToolResultImages(
+export function splitToolResultMedia(
   item: CollectedToolResult,
-  options?: { allowImages?: boolean; label?: string },
-): { mcpContent: (TextContent | ImageContent)[]; imageBatch?: BridgedToolImageBatch } {
+  options?: {
+    allowMedia?: boolean;
+    label?: string;
+    stagedMedia?: readonly BridgedToolMediaItem[];
+  },
+): { mcpContent: (TextContent | ImageContent)[]; mediaBatch?: BridgedToolMediaBatch } {
   const textBlocks: TextContent[] = [];
-  const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  const media: BridgedToolMediaItem[] = [];
 
   for (const part of item.content) {
     if (part.type === "text") {
       textBlocks.push(part);
     } else if (part.type === "image") {
-      images.push({ type: "image", data: part.data, mimeType: part.mimeType });
+      media.push({
+        block: { type: "image", data: part.data, mimeType: part.mimeType },
+        mimeType: part.mimeType,
+        byteLength: decodedBase64ByteLength(part.data),
+        kind: "image",
+      });
     }
   }
+  if (options?.stagedMedia) {
+    media.push(...options.stagedMedia);
+  }
 
-  if (images.length === 0) {
+  if (media.length === 0) {
     return { mcpContent: item.content };
   }
 
-  if (options?.allowImages === false) {
+  if (options?.allowMedia === false) {
     return {
-      mcpContent: [...textBlocks, { type: "text", text: omittedImagesPrompt(images.length) }],
+      mcpContent: [...textBlocks, { type: "text", text: omittedMediaPrompt(media) }],
     };
   }
 
-  const mimeSummary = [...new Set(images.map((img) => img.mimeType))].join(", ");
+  const allImages = media.every((entry) => entry.kind === "image");
+  const mimeSummary = [...new Set(media.map((entry) => entry.mimeType))].join(", ");
+  const handoffText = allImages
+    ? `[${media.length} image attachment(s) (${mimeSummary}) delivered inline in the immediate continuation message — inspect the attached image(s) directly without calling ${item.name} again.]`
+    : `[${media.length} media attachment(s) (${mimeSummary}) delivered inline in the immediate continuation message — inspect the attached media directly without calling ${item.name} again.]`;
   return {
-    mcpContent: [
-      ...textBlocks,
-      {
-        type: "text",
-        text: `[${images.length} image attachment(s) (${mimeSummary}) delivered inline in the immediate continuation message — inspect the attached image(s) directly without calling ${item.name} again.]`,
-      },
-    ],
-    imageBatch: {
+    mcpContent: [...textBlocks, { type: "text", text: handoffText }],
+    mediaBatch: {
       callId: item.callId,
       name: item.name,
       ...(options?.label ? { label: options.label } : {}),
-      images,
+      media,
     },
   };
 }
 
+function acpBlockMediaBytes(block: AcpContentBlock): number {
+  if (block.type === "image" || block.type === "audio") {
+    return decodedBase64ByteLength(block.data);
+  }
+  if (block.type === "resource" && "blob" in block.resource) {
+    return decodedBase64ByteLength(block.resource.blob);
+  }
+  return 0;
+}
+
 /**
- * Build an ACP `session/prompt` payload carrying bridged tool image results
- * in execution order, optionally merged with any trailing user steering prompt.
+ * Build an ACP `session/prompt` payload carrying bridged tool media results
+ * in execution order, enforcing ACP inline byte ceilings and optionally merging
+ * any trailing user steering prompt.
  */
-export function buildToolImageContinuationPrompt(
-  batches: readonly BridgedToolImageBatch[],
+export function buildToolMediaContinuationPrompt(
+  batches: readonly BridgedToolMediaBatch[],
   trailingPrompt?: readonly AcpContentBlock[],
-  options?: { maxBytes?: number },
+  options?: { maxBytes?: number; maxItemBytes?: number; maxTotalMediaBytes?: number },
 ): AcpContentBlock[] {
   if (batches.length === 0) {
     return trailingPrompt ? [...trailingPrompt] : [];
   }
 
-  const lines: string[] = ["[Bridged tool image result(s) attached in order:"];
-  const toolImageBlocks: AcpContentBlock[] = [];
-  for (const batch of batches) {
-    const target = batch.label ? ` (${JSON.stringify(batch.label)})` : "";
-    for (const img of batch.images) {
-      toolImageBlocks.push(img);
-      lines.push(`${toolImageBlocks.length}. ${batch.name}${target} — ${img.mimeType}`);
-    }
-  }
-  lines.push(
-    "Continue the current turn using these attached image(s); do not re-call the tool for the same image(s).]",
-  );
-  const manifestText = lines.join("\n");
+  const maxItemBytes = options?.maxItemBytes ?? MAX_ACP_INLINE_MEDIA_ITEM_BYTES;
+  const maxTotalMediaBytes = options?.maxTotalMediaBytes ?? MAX_ACP_INLINE_MEDIA_TOTAL_BYTES;
 
-  const textParts: string[] = [manifestText];
+  const trailingTextParts: string[] = [];
   const trailingMedia: AcpContentBlock[] = [];
+  let totalMediaBytes = 0;
   for (const block of trailingPrompt ?? []) {
     if (block.type === "text") {
-      if (block.text.trim()) textParts.push(block.text);
+      if (block.text.trim()) trailingTextParts.push(block.text);
     } else {
       trailingMedia.push(block);
+      totalMediaBytes += acpBlockMediaBytes(block);
     }
   }
 
+  const itemLines: string[] = [];
+  const toolMediaBlocks: AcpContentBlock[] = [];
+  let allImages = true;
+  let omittedCount = 0;
+  for (const batch of batches) {
+    const target = batch.label ? ` (${JSON.stringify(batch.label)})` : "";
+    for (const entry of batch.media) {
+      if (entry.kind !== "image") {
+        allImages = false;
+      }
+      if (entry.byteLength > maxItemBytes) {
+        omittedCount += 1;
+        itemLines.push(
+          `- ${batch.name}${target} — ${entry.mimeType} omitted (exceeds 20 MB per-file inline media limit)`,
+        );
+        continue;
+      }
+      if (totalMediaBytes + entry.byteLength > maxTotalMediaBytes) {
+        omittedCount += 1;
+        itemLines.push(
+          `- ${batch.name}${target} — ${entry.mimeType} omitted (exceeds 30 MB per-prompt inline media limit; read files separately in smaller batches)`,
+        );
+        continue;
+      }
+      totalMediaBytes += entry.byteLength;
+      toolMediaBlocks.push(entry.block);
+      itemLines.push(`${toolMediaBlocks.length}. ${batch.name}${target} — ${entry.mimeType}`);
+    }
+  }
+
+  const header =
+    allImages && omittedCount === 0
+      ? "[Bridged tool image result(s) attached in order:"
+      : toolMediaBlocks.length === 0
+        ? "[Bridged tool media result(s):"
+        : "[Bridged tool media result(s) attached in order:";
+  const footer =
+    allImages && omittedCount === 0
+      ? "Continue the current turn using these attached image(s); do not re-call the tool for the same image(s).]"
+      : toolMediaBlocks.length === 0
+        ? "None of the media attachments could be included inline because of the Antigravity ACP inline media size limits; use smaller files or bash extraction instead.]"
+        : "Continue the current turn using these attached media items; do not re-call the tool for the same media.]";
+  const manifestText = [header, ...itemLines, footer].join("\n");
+
   const maxBytes = options?.maxBytes ?? MAX_AGY_PROMPT_BYTES;
-  const boundedText = truncateUtf8Tail(textParts.join("\n\n"), maxBytes);
-  return [{ type: "text", text: boundedText }, ...toolImageBlocks, ...trailingMedia];
+  const boundedText = truncateUtf8Tail([manifestText, ...trailingTextParts].join("\n\n"), maxBytes);
+  return [{ type: "text", text: boundedText }, ...toolMediaBlocks, ...trailingMedia];
 }
 
 function hasMeaningfulUserContent(

@@ -46,14 +46,15 @@ import {
 import { AgyPiBridge, type BridgeCall, type BridgeToolDef } from "../bridge/server.ts";
 import {
   BACKGROUND_ACP_TOOL_MESSAGE,
-  type BridgedToolImageBatch,
+  type BridgedToolMediaBatch,
+  type BridgedToolMediaItem,
   buildSeededSessionPrompt,
-  buildToolImageContinuationPrompt,
+  buildToolMediaContinuationPrompt,
   collectTurnToolResults,
   isContinuationAfterToolUse,
   prependSystemContext,
   RETRY_AFTER_TOOL_CONTINUATION_PROMPT,
-  splitToolResultImages,
+  splitToolResultMedia,
 } from "./prompt.ts";
 import { AgyWorkingStatusTracker } from "./render.ts";
 import type { AgyToolMode } from "./settings.ts";
@@ -244,7 +245,7 @@ interface ActiveTurn {
   sessionId: string;
   piSessionId: string;
   bridgeCallLabels: Map<string, string>;
-  pendingToolImageBatches: BridgedToolImageBatch[];
+  pendingToolMediaBatches: BridgedToolMediaBatch[];
   noteFirstResponse: () => void;
   isFirstResponseSeen?: () => boolean;
   noteBridgeCall: () => void;
@@ -390,6 +391,7 @@ export class AgyRuntime {
   #lastQuotaError: string | undefined;
   #activeTurn: ActiveTurn | undefined;
   #auxTurns = new Set<AuxiliaryTurn>();
+  #stagedToolMedia = new Map<string, BridgedToolMediaItem[]>();
   #inTurnContinuation:
     | { piSessionId: string; conversationId: string; owner?: ActiveTurn }
     | undefined;
@@ -411,10 +413,26 @@ export class AgyRuntime {
     return Boolean(this.#client?.isAlive);
   }
 
+  hasPendingBridgeCall(callId: string): boolean {
+    return Boolean(this.#deps.bridge?.hasPendingCall(callId));
+  }
+
+  stageToolMedia(callId: string, item: BridgedToolMediaItem): boolean {
+    if (!this.hasPendingBridgeCall(callId)) return false;
+    const existing = this.#stagedToolMedia.get(callId);
+    if (existing) {
+      existing.push(item);
+    } else {
+      this.#stagedToolMedia.set(callId, [item]);
+    }
+    return true;
+  }
+
   async resetConversation(): Promise<void> {
     if (this.#activeTurn) {
       this.#activeTurn.requestAbort();
     }
+    this.#stagedToolMedia.clear();
     this.#inTurnContinuation = undefined;
     this.#conversationId = undefined;
     this.#piSessionId = undefined;
@@ -433,6 +451,7 @@ export class AgyRuntime {
    * keeping the initialized `agy acp` worker process warm for the next turn.
    */
   async invalidateConversation(): Promise<void> {
+    this.#stagedToolMedia.clear();
     this.#inTurnContinuation = undefined;
     const active = this.#activeTurn;
     if (active) {
@@ -450,6 +469,7 @@ export class AgyRuntime {
   }
 
   async dispose(): Promise<void> {
+    this.#stagedToolMedia.clear();
     this.#inTurnContinuation = undefined;
     this.#warmupAbort?.abort();
     this.#warmupAbort = undefined;
@@ -1495,7 +1515,8 @@ export class AgyRuntime {
       messages?: TranscriptContext["messages"];
       samePiSession?: boolean;
       allowImages?: boolean;
-      outImageBatches?: BridgedToolImageBatch[];
+      outMediaBatches?: BridgedToolMediaBatch[];
+      stagedMedia?: Map<string, BridgedToolMediaItem[]>;
       signal?: AbortSignal;
     },
   ): Promise<void> {
@@ -1509,11 +1530,13 @@ export class AgyRuntime {
         ? this.#resolveBridgeResultsFor(bridge, options.messages, {
             allowImages: options.allowImages,
             labels: active.bridgeCallLabels,
-            outImageBatches: options.outImageBatches,
+            outMediaBatches: options.outMediaBatches,
+            stagedMedia: options.stagedMedia,
           })
         : 0;
     const cancelledCount =
       bridge?.cancelPendingCalls("antigravity: turn interrupted before tool call ran.") ?? 0;
+    this.#stagedToolMedia.clear();
 
     if ((resolvedCount > 0 || cancelledCount > 0) && bridge) {
       await bridge.flushResponses();
@@ -1582,6 +1605,7 @@ export class AgyRuntime {
    * (`agent_end`), e.g. when a tool batch terminates early or aborts mid-turn.
    */
   async settleAfterAgentEnd(): Promise<void> {
+    this.#stagedToolMedia.clear();
     this.#inTurnContinuation = undefined;
     const active = this.#activeTurn;
     if (!active) {
@@ -1605,7 +1629,7 @@ export class AgyRuntime {
   async startOrContinueTurn(params: StartTurnParams): Promise<TurnSessionHandle> {
     const active = this.#activeTurn;
     const allowImages = params.allowImages ?? true;
-    let continuationImageBatches: BridgedToolImageBatch[] = [];
+    let continuationMediaBatches: BridgedToolMediaBatch[] = [];
 
     // 1. Continuation wave: attach to an active or settled-but-unconsumed turn ONLY when trailing messages are tool results.
     if (active) {
@@ -1619,9 +1643,10 @@ export class AgyRuntime {
         this.#resolveBridgeResultsFor(this.#deps.bridge, params.messages, {
           allowImages,
           labels: active.bridgeCallLabels,
-          outImageBatches: active.pendingToolImageBatches,
+          outMediaBatches: active.pendingToolMediaBatches,
+          stagedMedia: this.#stagedToolMedia,
         });
-        if (active.pendingToolImageBatches.length === 0 || active.controller.isSettled) {
+        if (active.pendingToolMediaBatches.length === 0 || active.controller.isSettled) {
           return {
             controller: active.controller,
             signalTurnAbort: () => active.requestAbort(),
@@ -1668,7 +1693,7 @@ export class AgyRuntime {
           };
         }
 
-        continuationImageBatches = active.pendingToolImageBatches.splice(0);
+        continuationMediaBatches = active.pendingToolMediaBatches.splice(0);
         const continueConversationId =
           this.#turns > 0 || active.isFirstResponseSeen?.() ? active.sessionId : undefined;
         await this.#interruptActiveTurn(active, {
@@ -1679,8 +1704,8 @@ export class AgyRuntime {
           ? { piSessionId: params.sessionId, conversationId: continueConversationId }
           : undefined;
       } else {
-        const steeredBatches = samePiSession ? [...active.pendingToolImageBatches] : [];
-        active.pendingToolImageBatches.length = 0;
+        const steeredBatches = samePiSession ? [...active.pendingToolMediaBatches] : [];
+        active.pendingToolMediaBatches.length = 0;
         const continueConversationId =
           samePiSession && (this.#turns > 0 || active.isFirstResponseSeen?.())
             ? active.sessionId
@@ -1689,14 +1714,15 @@ export class AgyRuntime {
           messages: params.messages,
           samePiSession,
           allowImages,
-          outImageBatches: steeredBatches,
+          outMediaBatches: steeredBatches,
+          stagedMedia: this.#stagedToolMedia,
           signal: params.signal,
         });
         this.#inTurnContinuation = continueConversationId
           ? { piSessionId: params.sessionId, conversationId: continueConversationId }
           : undefined;
         if (samePiSession && steeredBatches.length > 0) {
-          continuationImageBatches = steeredBatches;
+          continuationMediaBatches = steeredBatches;
         }
       }
     }
@@ -1847,7 +1873,7 @@ export class AgyRuntime {
       sessionId,
       piSessionId: params.sessionId,
       bridgeCallLabels: new Map(),
-      pendingToolImageBatches: [],
+      pendingToolMediaBatches: [],
       noteFirstResponse,
       isFirstResponseSeen,
       noteBridgeCall: () => {
@@ -1951,19 +1977,19 @@ export class AgyRuntime {
 
     const customSys = this.#turns === 0 ? params.systemPromptAppend?.trim() : undefined;
     const hasToolContinuationFallback =
-      continuationImageBatches.length === 0 &&
+      continuationMediaBatches.length === 0 &&
       params.prompt.length === 0 &&
       !params.promptReplaced &&
       isContinuationAfterToolUse(params.messages);
     const livePrompt: AcpContentBlock[] =
-      continuationImageBatches.length > 0
-        ? buildToolImageContinuationPrompt(continuationImageBatches, params.prompt)
+      continuationMediaBatches.length > 0
+        ? buildToolMediaContinuationPrompt(continuationMediaBatches, params.prompt)
         : hasToolContinuationFallback
           ? [{ type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT }]
           : params.prompt;
 
     const hasSynthesizedTrailingPrompt =
-      continuationImageBatches.length > 0 || hasToolContinuationFallback;
+      continuationMediaBatches.length > 0 || hasToolContinuationFallback;
     let outboundPrompt: AcpContentBlock[];
     if (shouldSeedHistory) {
       const seeded = buildSeededSessionPrompt(params.messages, {
@@ -2308,7 +2334,8 @@ export class AgyRuntime {
     options?: {
       allowImages?: boolean;
       labels?: ReadonlyMap<string, string>;
-      outImageBatches?: BridgedToolImageBatch[];
+      outMediaBatches?: BridgedToolMediaBatch[];
+      stagedMedia?: Map<string, BridgedToolMediaItem[]>;
     },
   ): number {
     if (!bridge || bridge.pendingCount === 0) return 0;
@@ -2316,9 +2343,12 @@ export class AgyRuntime {
     const results = collectTurnToolResults(messages, pendingIds);
     let resolved = 0;
     for (const item of results) {
-      const { mcpContent, imageBatch } = splitToolResultImages(item, {
-        allowImages: options?.allowImages ?? true,
+      const staged = options?.stagedMedia?.get(item.callId);
+      if (staged) options?.stagedMedia?.delete(item.callId);
+      const { mcpContent, mediaBatch } = splitToolResultMedia(item, {
+        allowMedia: options?.allowImages ?? true,
         label: options?.labels?.get(item.callId),
+        stagedMedia: staged,
       });
       if (
         bridge.resolveCall(item.callId, {
@@ -2327,8 +2357,8 @@ export class AgyRuntime {
         })
       ) {
         resolved += 1;
-        if (imageBatch) {
-          options?.outImageBatches?.push(imageBatch);
+        if (mediaBatch) {
+          options?.outMediaBatches?.push(mediaBatch);
         }
       }
     }

@@ -255,6 +255,10 @@ export class AgyPiBridge {
     return [...this.#pending.keys()];
   }
 
+  hasPendingCall(callId: string): boolean {
+    return this.#pending.has(callId);
+  }
+
   start(): Promise<void> {
     if (this.#server) return Promise.resolve();
     const server = createServer((req, res) => this.#handleHttp(req, res));
