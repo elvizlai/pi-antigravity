@@ -28,7 +28,7 @@ const RESETS_IN_REGEX = /Resets in\s+([^\n.]+)/i;
 const API_ERROR_BANNER_REGEX =
   /^(?:[A-Z][A-Z0-9_]{2,}(?:\s*\(code\s*\d+\))?:\s+\S+|(?:API|RPC|Authentication|Network|Internal)\s+error\b.*|Error(?:\s*\(code\s*\d+\))?:\s+\S+|(?:agent executor error|failed to construct executor):\s+\S+)/;
 const AGY_USER_ERROR_BANNER_REGEX =
-  /^(?:Verification Required\b|Verify your account\b|Your account (?:is blocked|has been (?:suspended|disabled|locked))\b|Authentication expired\. Please log back in\b|Our servers are experiencing high traffic right now\b|There was a network issue connecting to the server\b|The requested model was not found, or your project does not have access to it\b|Agent execution terminated due to error\b)/;
+  /^(?:Verification Required\b|Verify your account\b|Your account (?:is blocked|is not eligible|is still under provisioning|has been (?:suspended|disabled|locked))\b|This (?:Google )?[Aa]ccount (?:doesn't have access|is not eligible)\b|Authentication expired\. Please log back in\b|Our servers are experiencing high traffic right now\b|There was a network issue connecting to the server\b|The requested model was not found, or your project does not have access to it\b|Agent execution terminated due to error\b)/;
 const ACTION_LINK_SUFFIX_REGEX = /\r?\n\r?\n(?:[^\r\n]{1,120}:\s+)?https?:\/\/\S+$/;
 
 function countNonEmptyLines(text: string): number {

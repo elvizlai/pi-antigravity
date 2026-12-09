@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-ai";
 import antigravityExtension, { createAntigravityExtension } from "../index.ts";
 import {
+  ACP_INVALID_PARAMS_CODE,
   ACP_SESSION_NOT_FOUND_CODE,
   type AcpHttpMcpServer,
   AcpRequestStallError,
@@ -137,7 +138,7 @@ test("AgyRuntime reuses session, falls back from missing resume to newSession, a
     cwd: "/work",
     getToolMode: () => "native",
     getExecutionMode: () => "plan",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => client,
     onPersistedState: (s) => persisted.push(s),
   });
@@ -212,7 +213,7 @@ test("first-response stall timeout cancels/disposes hung worker and lets Pi auto
     cwd: "/work",
     getToolMode: () => "native",
     firstResponseTimeoutMs: 40,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: (opts) => {
       spawnCount += 1;
       seenEnvs.push(opts.env);
@@ -317,7 +318,7 @@ test("fast transient RPC errors remain retryable for Pi built-in autoRetry", asy
   const runtime = new AgyRuntime({
     cwd: "/work",
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -364,7 +365,7 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
   const runtime = new AgyRuntime({
     cwd: "/work",
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => {
       spawnCount += 1;
       return {
@@ -443,7 +444,7 @@ test("bridged MCP tool call suspends wave and resumes seamlessly when Pi toolRes
     bridgeToken: "tok-test",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -575,7 +576,7 @@ test("multi-step cumulative PromptResponse.usage scales to usage_update.used wit
   const runtime = new AgyRuntime({
     cwd: "/work",
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -687,7 +688,7 @@ test("upstream ⚠ error banners after tool waves fail with stopReason error (40
       bridge,
       getToolMode: () => "pi",
       ensureBridge: async () => true,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       createClient: () => ({
         isAlive: true,
         async initialize() {
@@ -788,7 +789,7 @@ test("native wrapper tool replay store preserves output, explicit failures, and 
     cwd: "/work",
     getToolMode: () => "native",
     onWorkingStatus: (msg) => workingStatuses.push(msg),
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -916,7 +917,7 @@ test("pending ACP tools settle naturally across turns while background tools flu
   const runtime = new AgyRuntime({
     cwd: "/work",
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -1134,7 +1135,7 @@ test("native acp:agy multi-step tools split waves at thinking/text boundaries so
   const runtime = new AgyRuntime({
     cwd: "/work",
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -1317,7 +1318,7 @@ test("warmupClient reuses warm process across invalidation and recycles single-p
       bridge,
       bridgeToken: "tok-warmup",
       getToolMode: () => "pi",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       createClient: () => {
         spawnCount += 1;
         const clientId = spawnCount;
@@ -1680,7 +1681,7 @@ test("setup stall and abort during resumeSession dispose client without wiping s
     cwd: "/work",
     getToolMode: () => "native",
     firstResponseTimeoutMs: 40,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => {
       let alive = true;
       return {
@@ -1804,7 +1805,7 @@ test("stopReason max_turn_requests and refusal fail fast without retries while m
   const runtime = new AgyRuntime({
     cwd: "/work",
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -1903,7 +1904,7 @@ test("host Hindsight detection injects HINDSIGHT_DISABLE_HOOKS=1 into warmed and
     cwd: "/work",
     getToolMode: () => "native",
     isHostHindsightActive: () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: (opts) => {
       spawnCount += 1;
       seenEnvs.push(opts.env);
@@ -1980,7 +1981,7 @@ test("mid-turn steering in acp:pi flushes executed tool results, cancels superse
     bridgeToken: "tok-steer",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     onPersistedState: (s) => persistedStates.push(s),
     createClient: () => ({
       isAlive: true,
@@ -2187,7 +2188,7 @@ test("mid-turn steering in acp:agy (native) interrupts in-flight and settled wav
       cwd: "/work",
       getToolMode: () => "native",
       cancelGraceMs: 100,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       createClient: () => ({
         isAlive: true,
         async initialize() {
@@ -2322,7 +2323,7 @@ test("settleAfterAgentEnd cancels unsettled turn and pending bridge calls, persi
     getToolMode: () => "pi",
     ensureBridge: async () => true,
     onPersistedState: (s) => persisted.push(s),
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -2451,7 +2452,7 @@ test("bridged pi__read image result strips MCP image payload and continues same 
     bridgeToken: "tok-img",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -2641,7 +2642,7 @@ test("parallel bridged calls (pi__read image + pi__bash text) wait for sibling c
     bridgeToken: "tok-par",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -2853,7 +2854,7 @@ test("serial parallel bridged pi__read image calls preserve strict image order i
     siblingToolSettleMs: 50,
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -3037,7 +3038,7 @@ test("mixed serial parallel bridged calls (pi__read image -> pi__bash -> pi__rea
     siblingToolSettleMs: 50,
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -3235,7 +3236,7 @@ test("stuck bridged tool ack timeout falls through to image continuation without
     siblingToolSettleMs: 20,
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -3362,7 +3363,7 @@ test("text-only model omits bridged tool images over MCP without cancelling the 
     bridgeToken: "tok-txt",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -3476,7 +3477,7 @@ test("compaction isolates summarization on ephemeral clients and resets main ACP
     cwd: "/work",
     agentsDir,
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     onPersistedState: (s) => persisted.push(s),
     createClient: (opts) => {
       const isEphemeral = (opts.agentName ?? "").startsWith("pi-ephemeral-");
@@ -3687,7 +3688,7 @@ test("side-thread isolation, /agy-reset skip-seed, and /tree rewind invalidation
     cwd: "/work",
     agentsDir,
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     onPersistedState: (s) => persisted.push(s),
     createClient: (opts) => {
       const isEphemeral = (opts.agentName ?? "").startsWith("pi-ephemeral-");
@@ -3874,7 +3875,7 @@ test("bridged image handoff on Turn 1 preserves ACP session when branchEntries a
     bridgeToken: "tok-live-img",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -4039,7 +4040,7 @@ test("mid-turn steering after subagent-notify keeps existing Turn N ACP session 
     bridgeToken: "tok-steer-live",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => ({
       isAlive: true,
       async initialize() {
@@ -4214,7 +4215,7 @@ test("forced new ACP session during image handoff seeds history, customSys, mani
     getToolMode: () => "pi",
     cancelGraceMs: 10,
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => {
       let alive = true;
       return {
@@ -4357,7 +4358,7 @@ test("large systemPromptAppend plus >200KB history stays within MAX_AGY_PROMPT_B
     cwd: "/work",
     agentsDir,
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: (opts) => {
       const isEphemeral = (opts.agentName ?? "").startsWith("pi-ephemeral-");
       let alive = true;
@@ -4512,7 +4513,7 @@ test("watchdog-style auxiliary turn sharing main sessionId isolates ACP + MCP br
     bridge: mainBridge,
     agentsDir,
     getToolMode: () => "pi",
-    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.27" }),
     createClient(opts) {
       const isAux = (opts.agentName ?? "").startsWith("pi-aux-");
       if (!isAux) {
@@ -4737,7 +4738,7 @@ test("auxiliary turn aborts cleanly during tool_wave (watchdog_ask yield) withou
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.27" }),
     createClient() {
       let auxMcpServer: AcpHttpMcpServer | undefined;
       return {
@@ -4842,7 +4843,7 @@ test("foreground subagent with different sessionId and tools routes to pi-aux wh
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.27" }),
     createClient(opts) {
       return {
         isAlive: true,
@@ -4942,7 +4943,7 @@ test("streamSimple syncs prepareLoadout/codemode tools into main bridge and emit
     bridge,
     bridgeToken: "tok-loadout",
     getToolMode: () => "pi",
-    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.27" }),
     createClient() {
       spawnCount += 1;
       return {
@@ -5075,7 +5076,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
     const runtime = new AgyRuntime({
       cwd: "/work",
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       onPersistedState: (s) => persisted.push(s),
       createClient: () => ({
         isAlive: true,
@@ -5150,7 +5151,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
       bridge,
       getToolMode: () => "pi",
       ensureBridge: async () => true,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       onPersistedState: (s) => persisted.push(s),
       createClient: () => ({
         isAlive: true,
@@ -5297,7 +5298,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
     const runtime = new AgyRuntime({
       cwd: "/work",
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       createClient: () => ({
         isAlive: true,
         async initialize() {
@@ -5418,7 +5419,7 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
     bridgeToken: "tok-stale",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => {
       const workerId = ++workerSeq;
       let alive = true;
@@ -6091,7 +6092,7 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
     cwd: "/work",
     agentsDir,
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => {
       spawnCount += 1;
       const client: AgyAcpClientLike = {
@@ -6269,7 +6270,7 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
   }
 });
 
-test("runtime recovers -32002 on session/prompt before first response without killing healthy router", async () => {
+test("runtime recovers -32002 on session/prompt before first response without killing healthy ACP server", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-32002-prompt-"));
   let spawnCount = 0;
   let disposeCount = 0;
@@ -6280,7 +6281,7 @@ test("runtime recovers -32002 on session/prompt before first response without ki
     cwd: "/work",
     agentsDir,
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
     createClient: () => {
       spawnCount += 1;
       const client: AgyAcpClientLike = {
@@ -6347,7 +6348,7 @@ test("runtime recovers -32002 on session/prompt before first response without ki
       },
     });
 
-    // Simulate dead per-session worker while router remains alive.
+    // Simulate missing/evicted session while single-process ACP server remains alive.
     failNextPrompt = true;
     const failedTurn = await streamSimple(
       testModel(),
@@ -6363,7 +6364,7 @@ test("runtime recovers -32002 on session/prompt before first response without ki
     assert.equal(disposeCount, 0);
     assert.equal(runtime.isConnected, true);
 
-    // Retry resumes on the same warm router and succeeds.
+    // Retry resumes on the same warm ACP server and succeeds.
     const retriedTurn = await streamSimple(
       testModel(),
       makeTranscript([
@@ -6519,7 +6520,7 @@ test("session_start(reason: fork) uses ACP session/fork for /clone and falls bac
           new AgyRuntime({
             ...deps,
             agentsDir,
-            checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+            checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
             createClient: () => ({
               isAlive: true,
               async initialize() {
@@ -6611,7 +6612,7 @@ test("session_start(reason: fork) uses ACP session/fork for /clone and falls bac
           new AgyRuntime({
             ...deps,
             agentsDir,
-            checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+            checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
             createClient: () => ({
               isAlive: true,
               async initialize() {
@@ -6701,7 +6702,7 @@ test("session_start(reason: fork) uses ACP session/fork for /clone and falls bac
           new AgyRuntime({
             ...deps,
             agentsDir,
-            checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+            checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
             createClient: () => ({
               isAlive: true,
               async initialize() {
@@ -6795,7 +6796,7 @@ test("mid-turn HTTP 403 action-link and AI credits banners fail non-retryably wi
       bridge,
       getToolMode: () => "pi",
       ensureBridge: async () => true,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       createClient: () => ({
         isAlive: true,
         async initialize() {
@@ -6885,7 +6886,7 @@ test("mid-turn HTTP 403 action-link and AI credits banners fail non-retryably wi
       cwd: "/work",
       agentsDir,
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       createClient: () => ({
         isAlive: true,
         async initialize() {
@@ -6956,7 +6957,7 @@ test("rolling 5-hour usage limit banners (including wrapped code 429) fail non-r
       bridge,
       getToolMode: () => "pi",
       ensureBridge: async () => true,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       createClient: () => ({
         isAlive: true,
         async initialize() {
@@ -7047,7 +7048,7 @@ test("rolling 5-hour usage limit banners (including wrapped code 429) fail non-r
       cwd: "/work",
       agentsDir,
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.26" }),
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
       createClient: () => ({
         isAlive: true,
         async initialize() {
@@ -7093,6 +7094,209 @@ test("rolling 5-hour usage limit banners (including wrapped code 429) fail non-r
       assert.equal(isRetryableAssistantError(msg), false);
       assert.match(msg.errorMessage ?? "", /quota exceeded/i);
       assert.equal(runtime.lastQuotaError, "5-hour usage limit reached");
+    } finally {
+      await runtime.dispose();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("up-front -32602 prompt validation error preserves warm single-process ACP client and recovers on next valid prompt", async () => {
+  // 1. Cold Turn 1 + established Turn 2 with alive client: -32602 fails fast without disposing client.
+  {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-32602-alive-"));
+    let spawnCount = 0;
+    let newCount = 0;
+    let disposeCount = 0;
+    let rejectNextPrompt = true;
+    const promptSessions: string[] = [];
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      getToolMode: () => "native",
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
+      createClient: () => {
+        spawnCount += 1;
+        return {
+          isAlive: true,
+          async initialize() {
+            return { protocolVersion: 1 };
+          },
+          async newSession() {
+            newCount += 1;
+            return { sessionId: `sess-32602-${newCount}` };
+          },
+          async resumeSession(opts) {
+            return { sessionId: opts.sessionId };
+          },
+          async setConfigOption() {
+            return {};
+          },
+          cancelSession() {},
+          async prompt(sid, _blocks, opts) {
+            promptSessions.push(sid);
+            if (rejectNextPrompt) {
+              rejectNextPrompt = false;
+              throw Object.assign(
+                new Error(
+                  "Invalid prompt: prompt[0]: image: media exceeds 20MB limit (code -32602)",
+                ),
+                { code: ACP_INVALID_PARAMS_CODE },
+              );
+            }
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "ok-after-32602" },
+            });
+            return { stopReason: "end_turn" };
+          },
+          async dispose() {
+            disposeCount += 1;
+          },
+        };
+      },
+    });
+
+    try {
+      const branchEntries: Array<{ type: string; customType?: string; data?: unknown }> = [];
+      const streamSimple = createAntigravityStreamSimple({
+        getRuntime: () => runtime,
+        getSessionId: () => "pi-32602-alive",
+        getBranchEntries: () => branchEntries,
+        replayStore: new AgyReplayStore(),
+      });
+      const model = testModel();
+
+      // Turn 1 (turns === 0) rejects up front with -32602.
+      const t1 = await streamSimple(
+        model,
+        makeTranscript([{ role: "user", content: "oversized image", timestamp: 1 }]),
+      ).result();
+      assert.equal(t1.stopReason, "error");
+      assert.equal(isRetryableAssistantError(t1), false);
+      assert.equal(isContextOverflow(t1, model.contextWindow), false);
+      assert.match(t1.errorMessage ?? "", /media exceeds 20MB limit \(code -32602\)/);
+      assert.equal(disposeCount, 0);
+      assert.equal(runtime.isConnected, true);
+
+      // Next valid prompt reuses the same warm ACP client and open session.
+      const t2 = await streamSimple(
+        model,
+        makeTranscript([{ role: "user", content: "valid prompt", timestamp: 2 }]),
+      ).result();
+      assert.equal(t2.stopReason, "stop");
+      assert.equal(spawnCount, 1);
+      assert.equal(newCount, 1);
+      assert.equal(disposeCount, 0);
+      assert.deepEqual(promptSessions, ["sess-32602-1", "sess-32602-1"]);
+
+      // Established conversation (turns > 0) rejects with -32602, keeps client & session alive, and recovers.
+      branchEntries.push({
+        type: "custom",
+        customType: AGY_STATE_ENTRY_TYPE,
+        data: {
+          version: 1,
+          kind: "conversation",
+          sessionId: "pi-32602-alive",
+          conversationId: "sess-32602-1",
+          cwd: "/work",
+          turns: 1,
+        },
+      });
+      rejectNextPrompt = true;
+      const t3 = await streamSimple(
+        model,
+        makeTranscript([
+          { role: "user", content: "valid prompt", timestamp: 2 },
+          t2,
+          { role: "user", content: "bad audio", timestamp: 3 },
+        ]),
+      ).result();
+      assert.equal(t3.stopReason, "error");
+      assert.equal(isRetryableAssistantError(t3), false);
+      assert.equal(isContextOverflow(t3, model.contextWindow), false);
+      assert.equal(disposeCount, 0);
+      assert.equal(runtime.isConnected, true);
+
+      const t4 = await streamSimple(
+        model,
+        makeTranscript([
+          { role: "user", content: "valid prompt", timestamp: 2 },
+          t2,
+          { role: "user", content: "retry valid", timestamp: 4 },
+        ]),
+      ).result();
+      assert.equal(t4.stopReason, "stop");
+      assert.equal(spawnCount, 1);
+      assert.equal(newCount, 1);
+      assert.equal(disposeCount, 0);
+      assert.deepEqual(promptSessions, [
+        "sess-32602-1",
+        "sess-32602-1",
+        "sess-32602-1",
+        "sess-32602-1",
+      ]);
+    } finally {
+      await runtime.dispose();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. If client dies concurrently with -32602 (client.isAlive === false), dead client is disposed as usual.
+  {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-32602-dead-"));
+    let disposeCount = 0;
+    let alive = true;
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      getToolMode: () => "native",
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
+      createClient: () => ({
+        get isAlive() {
+          return alive;
+        },
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          return { sessionId: "sess-32602-dead" };
+        },
+        async resumeSession(opts) {
+          return { sessionId: opts.sessionId };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt() {
+          alive = false;
+          throw Object.assign(new Error("Invalid prompt (code -32602)"), {
+            code: ACP_INVALID_PARAMS_CODE,
+          });
+        },
+        async dispose() {
+          disposeCount += 1;
+        },
+      }),
+    });
+
+    try {
+      const streamSimple = createAntigravityStreamSimple({
+        getRuntime: () => runtime,
+        getSessionId: () => "pi-32602-dead",
+        getBranchEntries: () => [],
+        replayStore: new AgyReplayStore(),
+      });
+      const res = await streamSimple(
+        testModel(),
+        makeTranscript([{ role: "user", content: "bad", timestamp: 1 }]),
+      ).result();
+      assert.equal(res.stopReason, "error");
+      assert.equal(disposeCount, 1);
+      assert.equal(runtime.isConnected, false);
     } finally {
       await runtime.dispose();
       fs.rmSync(agentsDir, { recursive: true, force: true });

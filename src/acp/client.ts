@@ -10,9 +10,15 @@ import {
 } from "./process-tree.ts";
 import { asRecord, makeAbortError } from "./shared.ts";
 
+export type AcpEmbeddedResource =
+  | { uri: string; mimeType?: string; text: string }
+  | { uri: string; mimeType?: string; blob: string };
+
 export type AcpContentBlock =
   | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "audio"; data: string; mimeType: string }
+  | { type: "resource"; resource: AcpEmbeddedResource };
 
 export interface AcpInitializeResult {
   protocolVersion?: number;
@@ -116,6 +122,15 @@ export const ACP_SESSION_NOT_FOUND_CODE = -32002;
 export function isAcpSessionNotFoundError(err: unknown): boolean {
   return (
     err instanceof Error && (err as Error & { code?: unknown }).code === ACP_SESSION_NOT_FOUND_CODE
+  );
+}
+
+export const ACP_INVALID_PARAMS_CODE = -32602;
+
+/** True when `err` is an ACP JSON-RPC `-32602` (invalid params / prompt validation) error. */
+export function isAcpInvalidParamsError(err: unknown): boolean {
+  return (
+    err instanceof Error && (err as Error & { code?: unknown }).code === ACP_INVALID_PARAMS_CODE
   );
 }
 

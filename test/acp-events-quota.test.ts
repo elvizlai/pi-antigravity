@@ -151,10 +151,10 @@ test("normalizeAcpPromptUsage and isBridgedMcpTool work across standard ACP shap
 
 test("quota detection catches fake end_turn quota banners while avoiding prose false positives", () => {
   const banner = parseAgyQuotaNotice(
-    "⚠ Individual quota reached for gemini-pro. Resets in 2h 15m.",
+    "⚠ Individual quota reached for gemini-4-neon. Resets in 2h 15m.",
   );
   assert.deepEqual(banner, {
-    message: "Individual quota reached for gemini-pro. Resets in 2h 15m.",
+    message: "Individual quota reached for gemini-4-neon. Resets in 2h 15m.",
     resetsIn: "2h 15m",
   });
   assert.equal(isAgyQuotaError("You have exhausted your capacity for this model"), true);
@@ -430,7 +430,7 @@ test("HTTP 403 appeal-link, user-friendly HTTP, and AI credits banners are detec
   assert.equal(parseAgyErrorBanner(tooManyLinesBanner), undefined);
 });
 
-test("rolling 5-hour usage limit, GEMINI_API_KEY 403 ToS, and auth-expired banners are detected safely", () => {
+test("rolling 5-hour usage limit, GEMINI_API_KEY 403 ToS, auth-expired, and account access banners are detected safely", () => {
   // Direct quota checks for rolling 5-hour usage limit errors.
   assert.equal(isAgyQuotaError("5-hour usage limit reached"), true);
   assert.equal(isAgyQuotaError("5-hour third-party usage limit reached"), true);
@@ -540,6 +540,35 @@ test("rolling 5-hour usage limit, GEMINI_API_KEY 403 ToS, and auth-expired banne
     kind: "api_error",
     message: "Authentication expired. Please log back in.",
   });
+
+  // Account access / eligibility / provisioning banners.
+  const accountAccessBanners = [
+    "This Google Account doesn't have access to Antigravity. If this is a work or school account, contact your administrator, or sign in with another account.",
+    "This account is not eligible for Antigravity.",
+    "Your account is not eligible for Gemini Code Assist at this time.",
+    "Your account is still under provisioning.\nThis usually takes about 30 seconds. Please try again later.",
+  ];
+  for (const body of accountAccessBanners) {
+    assert.deepEqual(parseAgyErrorBanner(`⚠ ${body}`), {
+      kind: "api_error",
+      message: body,
+    });
+    assert.equal(parseAgyErrorBanner(body), undefined);
+
+    const withThought = new AgyQuotaTurnTracker();
+    withThought.noteThought();
+    withThought.noteText(`⚠ ${body}`);
+    assert.equal(withThought.detectTurnErrorBanner({ totalTokens: 0, outputTokens: 0 }), undefined);
+
+    const withUsage = new AgyQuotaTurnTracker();
+    withUsage.noteToolActivity();
+    withUsage.noteUsageUpdate();
+    withUsage.noteText(`⚠ ${body}`);
+    assert.equal(
+      withUsage.detectTurnErrorBanner({ totalTokens: 10_000, outputTokens: 100 }),
+      undefined,
+    );
+  }
 
   // False-positive guards.
   assert.equal(

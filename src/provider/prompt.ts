@@ -359,7 +359,7 @@ export function buildSeededSessionPrompt(
   }
 
   const liveParts: string[] = [];
-  const imageBlocks: AcpContentBlock[] = [];
+  const mediaBlocks: AcpContentBlock[] = [];
   let omittedImages = 0;
   const allowImages = options?.allowImages ?? true;
   if (options?.trailingPrompt) {
@@ -368,10 +368,12 @@ export function buildSeededSessionPrompt(
         if (block.text.trim()) liveParts.push(block.text);
       } else if (block.type === "image") {
         if (allowImages) {
-          imageBlocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
+          mediaBlocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
         } else {
           omittedImages += 1;
         }
+      } else {
+        mediaBlocks.push(block);
       }
     }
   } else {
@@ -385,7 +387,7 @@ export function buildSeededSessionPrompt(
           if (part.text.trim()) liveParts.push(part.text);
         } else if (part.type === "image") {
           if (allowImages) {
-            imageBlocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+            mediaBlocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
           } else {
             omittedImages += 1;
           }
@@ -405,7 +407,7 @@ export function buildSeededSessionPrompt(
   if (isSlashPrompt) {
     const liveBytes = Buffer.byteLength(liveText, "utf8");
     if (liveBytes >= maxBytes) {
-      return [{ type: "text", text: truncateUtf8Head(liveText, maxBytes) }, ...imageBlocks];
+      return [{ type: "text", text: truncateUtf8Head(liveText, maxBytes) }, ...mediaBlocks];
     }
   }
 
@@ -481,7 +483,7 @@ export function buildSeededSessionPrompt(
     if (contextText) {
       result.push({ type: "text", text: contextText });
     }
-    result.push(...imageBlocks);
+    result.push(...mediaBlocks);
     return result;
   }
 
@@ -492,7 +494,7 @@ export function buildSeededSessionPrompt(
   if (boundedText) {
     result.push({ type: "text", text: boundedText });
   }
-  result.push(...imageBlocks);
+  result.push(...mediaBlocks);
   return result;
 }
 
@@ -585,18 +587,18 @@ export function buildToolImageContinuationPrompt(
   const manifestText = lines.join("\n");
 
   const textParts: string[] = [manifestText];
-  const trailingImages: AcpContentBlock[] = [];
+  const trailingMedia: AcpContentBlock[] = [];
   for (const block of trailingPrompt ?? []) {
     if (block.type === "text") {
       if (block.text.trim()) textParts.push(block.text);
-    } else if (block.type === "image") {
-      trailingImages.push(block);
+    } else {
+      trailingMedia.push(block);
     }
   }
 
   const maxBytes = options?.maxBytes ?? MAX_AGY_PROMPT_BYTES;
   const boundedText = truncateUtf8Tail(textParts.join("\n\n"), maxBytes);
-  return [{ type: "text", text: boundedText }, ...toolImageBlocks, ...trailingImages];
+  return [{ type: "text", text: boundedText }, ...toolImageBlocks, ...trailingMedia];
 }
 
 function hasMeaningfulUserContent(

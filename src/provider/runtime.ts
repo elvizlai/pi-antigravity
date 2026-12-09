@@ -10,6 +10,7 @@ import {
   type AcpSessionResult,
   AgyAcpClient,
   type AgyAcpClientOptions,
+  isAcpInvalidParamsError,
   isAcpSessionNotFoundError,
 } from "../acp/client.ts";
 import {
@@ -2041,6 +2042,9 @@ export class AgyRuntime {
             void this.#disposeClient(50);
           }
           return new Error(`Upstream provider returned an error: ${error.message}`);
+        }
+        if (isAcpInvalidParamsError(error) && client.isAlive) {
+          return undefined;
         }
         if (!isFirstResponseSeen() || !client.isAlive) {
           if (this.#turns === 0) this.#conversationId = undefined;

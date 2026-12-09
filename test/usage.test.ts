@@ -53,15 +53,13 @@ const USAGE_JSON = `{
               "id": "3p-weekly",
               "name": "Weekly Limit Remaining",
               "window": "weekly",
-              "remaining_fraction": 1,
-              "reset_time": "1970-01-01T00:00:00Z"
+              "remaining_fraction": 1
             },
             {
               "id": "3p-5h",
               "name": "Five Hour Limit Remaining",
               "window": "5h",
-              "remaining_fraction": 1,
-              "reset_time": "1970-01-01T00:00:00Z"
+              "remaining_fraction": 1
             }
           ]
         }
@@ -76,6 +74,7 @@ test("parseAgyUsageJson parses groups and rejects invalid payloads", () => {
   assert.equal(report.groups[0]?.name, "Gemini Models");
   assert.equal(report.groups[0]?.buckets[0]?.id, "gemini-weekly");
   assert.equal(report.groups[0]?.buckets[0]?.remainingFraction, 0.9623777270317078);
+  assert.equal(report.groups[1]?.buckets[1]?.resetTime, undefined);
 
   assert.throws(() => parseAgyUsageJson("not-json"), /not valid JSON/);
   assert.throws(
@@ -129,7 +128,7 @@ test("remainingPercent, usageBar, usageWindowLabel, and formatReset handle epoch
   assert.equal(formatReset("1970-01-01T00:00:00Z", now), undefined);
 });
 
-test("formatAgyUsageReport renders bars, percentages, and omits epoch reset times", () => {
+test("formatAgyUsageReport renders bars, percentages, and omits missing reset times", () => {
   const report = parseAgyUsageJson(USAGE_JSON);
   const now = new Date("2026-11-21T07:24:01Z");
   const lines = formatAgyUsageReport(report, now).split("\n");
@@ -222,7 +221,7 @@ test("fetchAgyUsage invokes agy usage, surfaces errors, and honors AbortSignal",
   assert.equal(directReport.groups.length, 2);
 
   const resolvedReport = await fetchAgyUsage({
-    checkBinary: async () => ({ binary: "agy-1526", version: "1.5.26" }),
+    checkBinary: async () => ({ binary: "agy-1527", version: "1.5.27" }),
     spawnOverride: makeSpawn(
       (file, args) => {
         capturedFile = file;
@@ -232,7 +231,7 @@ test("fetchAgyUsage invokes agy usage, surfaces errors, and honors AbortSignal",
       USAGE_JSON,
     ),
   });
-  assert.equal(capturedFile, "agy-1526");
+  assert.equal(capturedFile, "agy-1527");
   assert.deepEqual(capturedArgs, ["usage", "--output-format", "json"]);
   assert.equal(resolvedReport.groups.length, 2);
 
@@ -272,7 +271,7 @@ test("fetchAgyUsage invokes agy usage, surfaces errors, and honors AbortSignal",
         signal: AbortSignal.abort(),
         checkBinary: async () => {
           checkCalled = true;
-          return { binary: "agy-test", version: "1.5.26" };
+          return { binary: "agy-test", version: "1.5.27" };
         },
       }),
     (err: unknown) => err instanceof Error && err.name === "AbortError",

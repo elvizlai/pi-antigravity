@@ -3,9 +3,11 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 import { getAgyBinary } from "../src/acp/binary.ts";
 import {
+  ACP_INVALID_PARAMS_CODE,
   ACP_SESSION_NOT_FOUND_CODE,
   AcpRequestStallError,
   AgyAcpClient,
+  isAcpInvalidParamsError,
   isAcpSessionNotFoundError,
 } from "../src/acp/client.ts";
 
@@ -31,7 +33,7 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.26" } }
+      result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.27" } }
     }) + "\\n");
     return;
   }
@@ -52,7 +54,7 @@ rl.on("line", (line) => {
               { value: "plan", name: "Plan" },
             ],
           },
-          { id: "model", category: "model", type: "select", currentValue: "gemini-pro" }
+          { id: "model", category: "model", type: "select", currentValue: "gemini-4-neon" }
         ]
       }
     }) + "\\n");
@@ -191,7 +193,7 @@ test("AgyAcpClient aborts prompt via AbortSignal and kills process tree on dispo
   }
 });
 
-test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.26 is present)", async (t) => {
+test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.27 is present)", async (t) => {
   let binary: string;
   try {
     binary = getAgyBinary();
@@ -209,8 +211,19 @@ test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.
     assert.equal(init.protocolVersion, 1);
     assert.ok(init.agentInfo?.name, "expected ACP agentInfo.name from live agy acp");
     const caps = init.agentCapabilities as
-      | { sessionCapabilities?: { fork?: unknown }; mcpCapabilities?: { http?: boolean } }
+      | {
+          promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
+          sessionCapabilities?: { fork?: unknown };
+          mcpCapabilities?: { http?: boolean };
+        }
       | undefined;
+    assert.equal(caps?.promptCapabilities?.image, true, "expected promptCapabilities.image");
+    assert.equal(
+      caps?.promptCapabilities?.embeddedContext,
+      true,
+      "expected promptCapabilities.embeddedContext",
+    );
+    assert.equal(caps?.promptCapabilities?.audio, true, "expected promptCapabilities.audio");
     assert.ok(caps?.sessionCapabilities?.fork !== undefined, "expected sessionCapabilities.fork");
     assert.equal(caps?.mcpCapabilities?.http, true, "expected single-process mcpCapabilities.http");
   } finally {
@@ -326,16 +339,19 @@ test("AgyAcpClient.dispose sends SIGTERM after stdin EOF grace and escalates to 
   assert.equal(client2.isAlive, false);
 });
 
-test("isAcpSessionNotFoundError and AgyAcpClient.forkSession handle errors and responses", async () => {
+test("isAcpSessionNotFoundError, isAcpInvalidParamsError, and AgyAcpClient.forkSession handle errors and responses", async () => {
   const errNotFound = Object.assign(new Error("Session not found: abc (code -32002)"), {
     code: ACP_SESSION_NOT_FOUND_CODE,
   });
   const errInvalidParams = Object.assign(new Error("Invalid params (code -32602)"), {
-    code: -32602,
+    code: ACP_INVALID_PARAMS_CODE,
   });
   assert.equal(isAcpSessionNotFoundError(errNotFound), true);
   assert.equal(isAcpSessionNotFoundError(errInvalidParams), false);
   assert.equal(isAcpSessionNotFoundError({ code: -32002 }), false);
+  assert.equal(isAcpInvalidParamsError(errInvalidParams), true);
+  assert.equal(isAcpInvalidParamsError(errNotFound), false);
+  assert.equal(isAcpInvalidParamsError({ code: ACP_INVALID_PARAMS_CODE }), false);
 
   const forkServerScript = `
     const readline = require("node:readline");
@@ -350,7 +366,7 @@ test("isAcpSessionNotFoundError and AgyAcpClient.forkSession handle errors and r
           result: {
             protocolVersion: 1,
             agentCapabilities: { sessionCapabilities: { fork: {} } },
-            agentInfo: { name: "mock-agy", version: "1.5.26" }
+            agentInfo: { name: "mock-agy", version: "1.5.27" }
           }
         }) + "\\n");
         return;

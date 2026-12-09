@@ -164,7 +164,7 @@ function specToPiModel(spec: AgyModelSpec): Model<string> {
   };
 }
 
-/** Return built-in fallback models derived from live `agy 1.5.26` ACP capabilities. */
+/** Return built-in fallback models derived from live `agy 1.5.27` ACP capabilities. */
 export function getFallbackModels(): Model<string>[] {
   return DEFAULT_FALLBACK_SPECS.map(specToPiModel);
 }

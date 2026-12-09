@@ -144,65 +144,6 @@ test("collectTurnToolResults gathers trailing matching tool results", () => {
   assert.equal(results[0]?.callId, "c1");
 });
 
-test("parseAgyStateEntry and resolveAgyBranchState enforce session ownership and invalidation markers", () => {
-  const validMarker = {
-    type: "custom",
-    customType: AGY_STATE_ENTRY_TYPE,
-    data: {
-      version: 1,
-      kind: "conversation",
-      sessionId: "pi-1",
-      conversationId: "acp-1",
-      cwd: "/work",
-      turns: 2,
-    },
-  };
-
-  assert.equal(parseAgyStateEntry({ version: 2 }), undefined);
-  assert.deepEqual(resolveAgyBranchState("pi-1", "/work", [validMarker]), {
-    status: "active",
-    state: validMarker.data,
-  });
-  assert.deepEqual(
-    resolveAgyBranchState("pi-1", "/work", [validMarker, { type: "model_change" }]),
-    {
-      status: "active",
-      state: validMarker.data,
-    },
-  );
-  assert.equal(resolveAgyBranchState("pi-fork", "/work", [validMarker]).status, "invalidated");
-  assert.equal(resolveAgyBranchState("pi-1", "/other", [validMarker]).status, "invalidated");
-  assert.deepEqual(
-    resolveAgyBranchState("pi-1", "/work", [
-      validMarker,
-      { type: "message", message: { role: "user" } },
-    ]),
-    {
-      status: "active",
-      state: validMarker.data,
-    },
-  );
-  assert.equal(
-    resolveAgyBranchState("pi-1", "/work", [
-      validMarker,
-      { type: "message", message: { role: "assistant" } },
-      { type: "message", message: { role: "user" } },
-    ]).status,
-    "invalidated",
-  );
-  assert.equal(
-    resolveAgyBranchState("pi-1", "/work", [
-      validMarker,
-      {
-        type: "custom",
-        customType: AGY_STATE_ENTRY_TYPE,
-        data: { version: 1, kind: "reset", sessionId: "pi-1", cwd: "/work" },
-      },
-    ]).status,
-    "reset",
-  );
-});
-
 test("isContinuationAfterToolUse distinguishes pure tool continuations from steered user turns", () => {
   const assistantTurn = {
     role: "assistant" as const,
@@ -392,7 +333,7 @@ test("splitToolResultImages and buildToolImageContinuationPrompt handle text-onl
   ]);
 });
 
-test("resolveAgyBranchState distinguishes none, active, reset, compaction, and tree rewind", () => {
+test("parseAgyStateEntry and resolveAgyBranchState enforce ownership, reset, compaction, and tree rewind", () => {
   const markerT1 = {
     type: "custom",
     customType: AGY_STATE_ENTRY_TYPE,
@@ -418,6 +359,7 @@ test("resolveAgyBranchState distinguishes none, active, reset, compaction, and t
     },
   };
 
+  assert.equal(parseAgyStateEntry({ version: 2 }), undefined);
   assert.equal(
     resolveAgyBranchState("pi-1", "/work", [
       { type: "session" },
@@ -430,6 +372,7 @@ test("resolveAgyBranchState distinguishes none, active, reset, compaction, and t
     resolveAgyBranchState("pi-1", "/work", [
       markerT1,
       { type: "usage" },
+      { type: "model_change" },
       { type: "custom_message" },
       { type: "message", message: { role: "bashExecution" } },
       { type: "message", message: { role: "user" } },
@@ -438,6 +381,16 @@ test("resolveAgyBranchState distinguishes none, active, reset, compaction, and t
       status: "active",
       state: markerT1.data,
     },
+  );
+  assert.equal(resolveAgyBranchState("pi-fork", "/work", [markerT1]).status, "invalidated");
+  assert.equal(resolveAgyBranchState("pi-1", "/other", [markerT1]).status, "invalidated");
+  assert.equal(
+    resolveAgyBranchState("pi-1", "/work", [
+      markerT1,
+      { type: "message", message: { role: "assistant" } },
+      { type: "message", message: { role: "user" } },
+    ]).status,
+    "invalidated",
   );
   assert.equal(
     resolveAgyBranchState("pi-1", "/work", [
@@ -1063,4 +1016,94 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("prependSystemContext, buildSeededSessionPrompt, and buildToolImageContinuationPrompt preserve audio and resource blocks", () => {
+  const audioBlock = { type: "audio" as const, data: "AAAA", mimeType: "audio/mpeg" };
+  const pdfResourceBlock = {
+    type: "resource" as const,
+    resource: {
+      uri: "file:///tmp/spec.pdf",
+      mimeType: "application/pdf",
+      blob: "JVBERi0=",
+    },
+  };
+  const videoResourceBlock = {
+    type: "resource" as const,
+    resource: {
+      uri: "file:///tmp/demo.mp4",
+      mimeType: "video/mp4",
+      blob: "AAAA",
+    },
+  };
+  const imageBlock = { type: "image" as const, data: "PNGDATA", mimeType: "image/png" };
+
+  const prefixed = prependSystemContext(
+    [{ type: "text", text: "inspect attachments" }, audioBlock, pdfResourceBlock],
+    "Custom system rule.",
+  );
+  assert.deepEqual(prefixed, [
+    { type: "text", text: "Custom system rule.\n\ninspect attachments" },
+    audioBlock,
+    pdfResourceBlock,
+  ]);
+
+  const seeded = buildSeededSessionPrompt(
+    asTranscript([
+      { role: "user", content: "earlier question", timestamp: 1 },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "earlier answer" }],
+        api: "antigravity-acp",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "stop",
+        timestamp: 2,
+      },
+      { role: "user", content: "current question", timestamp: 3 },
+    ]),
+    {
+      customSystemContext: "Extension instruction.",
+      trailingPrompt: [
+        { type: "text", text: "review audio and pdf" },
+        imageBlock,
+        audioBlock,
+        pdfResourceBlock,
+        videoResourceBlock,
+      ],
+    },
+  );
+  assert.equal(seeded[0]?.type, "text");
+  if (seeded[0]?.type === "text") {
+    assert.match(seeded[0].text, /Extension instruction\./);
+    assert.match(seeded[0].text, /earlier answer/);
+    assert.match(seeded[0].text, /review audio and pdf/);
+  }
+  assert.deepEqual(seeded.slice(1), [imageBlock, audioBlock, pdfResourceBlock, videoResourceBlock]);
+
+  const continuation = buildToolImageContinuationPrompt(
+    [
+      {
+        callId: "c1",
+        name: "read",
+        label: "/tmp/chart.png",
+        images: [{ type: "image", data: "CHART", mimeType: "image/png" }],
+      },
+    ],
+    [{ type: "text", text: "also check these" }, audioBlock, pdfResourceBlock],
+  );
+  assert.equal(continuation[0]?.type, "text");
+  assert.deepEqual(continuation.slice(1), [
+    { type: "image", data: "CHART", mimeType: "image/png" },
+    audioBlock,
+    pdfResourceBlock,
+  ]);
 });

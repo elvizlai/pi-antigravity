@@ -5,11 +5,11 @@ import { gte, valid } from "semver";
 import which from "which";
 import { execAgyCommand } from "./process-tree.ts";
 
-/** Minimum `agy` CLI version required (single-process HTTP MCP, `forceAllToolsEager`, `agy usage`, `session/fork`, `-32002`, native `~/.agents/skills`). */
-const MIN_AGY_VERSION = "1.5.26";
+/** Minimum `agy` CLI version required (multimodal `audio`/embedded prompts, `-32602` validation, single-process HTTP MCP, `forceAllToolsEager`, `agy usage`, `session/fork`, `-32002`, native `~/.agents/skills`). */
+const MIN_AGY_VERSION = "1.5.27";
 
 const AGY_INSTALL_HINT =
-  "Install or upgrade Antigravity CLI >= 1.5.26 (`agy update`, `npm i -g @google/antigravity`, or official installer) and ensure `agy` is on PATH.";
+  "Install or upgrade Antigravity CLI >= 1.5.27 (`agy update`, `npm i -g @google/antigravity`, or official installer) and ensure `agy` is on PATH.";
 
 const AGY_PROBE_TIMEOUT_MS = 10_000;
 
