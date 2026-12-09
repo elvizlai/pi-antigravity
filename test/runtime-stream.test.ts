@@ -1529,7 +1529,7 @@ test("warmupClient reuses warm process across invalidation and recycles single-p
   }
 });
 
-test("antigravityExtension defers CLI flag reads and adheres to Pi 1.8.0 wrapper/lifecycle hooks", async () => {
+test("antigravityExtension defers CLI flag reads and adheres to Pi 1.9.0 wrapper/lifecycle hooks", async () => {
   const flagValues = new Map<string, unknown>();
   const handlers = new Map<
     string,

@@ -7,12 +7,6 @@ import type { PiToolInfo } from "./server.ts";
 const PI_TOOLS_AGENT_DESCRIPTION =
   "Complete Pi requests using the current Pi session tools through its MCP bridge.";
 
-export const MCP_ADAPTER_UNSUPPORTED_WARNING =
-  "antigravity: pi-mcp-adapter is installed, but its MCP tools are not bridged to agy. " +
-  "It also replaces Pi's built-in MCP support. Remove or disable pi-mcp-adapter, " +
-  'move your servers to ~/.pi/agent/mcp.json (or .pi/mcp.json) with "exposure": "direct", ' +
-  "then run /reload.";
-
 function piToolsAgentPrompt(serverName: string): string {
   return [
     "# System Prompt",
@@ -45,7 +39,6 @@ export interface PiToolsAgentHandle {
 }
 
 const PI_TOOLS_AGENT_PATTERN = /^pi-(?:tools|ephemeral|aux)-(\d+)-/i;
-const MCP_ADAPTER_SOURCE = /(?:^|[:/\\])pi-mcp-adapter(?=$|[@/\\.])/;
 
 function defaultIsPidDead(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
@@ -193,15 +186,6 @@ export async function sweepDeadPiToolsAgents(options?: {
   } catch {
     // Missing or unreadable agents directory is non-fatal.
   }
-}
-
-/** True when any registered Pi tool originates from `pi-mcp-adapter`. */
-export function hasUnsupportedMcpAdapter(
-  resources: readonly Pick<PiToolInfo, "sourceInfo">[],
-): boolean {
-  return resources.some(({ sourceInfo }) =>
-    [sourceInfo?.source, sourceInfo?.path].some((value) => MCP_ADAPTER_SOURCE.test(value ?? "")),
-  );
 }
 
 export const HINDSIGHT_DISABLE_HOOKS_ENV = "HINDSIGHT_DISABLE_HOOKS";

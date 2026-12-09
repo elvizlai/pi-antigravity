@@ -18,7 +18,6 @@ import {
   modelsFromCachedEntries,
   parseAgyModelsOutput,
   resolveAcpExecutionMode,
-  resolveAcpModelCandidate,
   resolveAcpThoughtLevel,
 } from "../src/acp/models.ts";
 import {
@@ -98,13 +97,6 @@ test("model parsing, fallback merge, effort stripping, and config planning", () 
     assert.equal(orch.reasoning, false);
     assert.deepEqual(getSupportedThinkingLevels(orch), ["off"]);
   }
-
-  const candidate = resolveAcpModelCandidate("gemini-4-neon-high", {
-    id: "model",
-    type: "select",
-    options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
-  });
-  assert.deepEqual(candidate, { modelId: "gemini-4-neon", impliedEffort: "high" });
 
   const resolvedEffort = resolveAcpThoughtLevel("max", {
     id: "thought_level",

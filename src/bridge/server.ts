@@ -341,7 +341,7 @@ export class AgyPiBridge {
     this.#pending.clear();
     return new Promise((resolve) => {
       server.close(() => resolve());
-      server.closeIdleConnections?.();
+      server.closeIdleConnections();
     });
   }
 

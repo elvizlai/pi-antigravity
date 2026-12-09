@@ -66,14 +66,14 @@ export function parseAgyUsageJson(text: string): AgyUsageReport {
   const result = asRecord(parsed);
   if (!result) throw new Error("agy-usage: quota response was not an object.");
   const status = asString(result.status);
-  if (status && status !== "SUCCESS" && status !== "OK") {
+  if (status && status !== "SUCCESS") {
     throw new Error(asString(result.error) ?? `agy-usage: quota command failed (${status}).`);
   }
   const command = asRecord(result.command);
   if (command && asString(command.name) && command.name !== "usage") {
     throw new Error(`agy-usage: expected usage command, got "${asString(command.name)}".`);
   }
-  const data = asRecord(command?.data) ?? asRecord(result.data);
+  const data = asRecord(command?.data);
   const groups = Array.isArray(data?.groups)
     ? data.groups.map(parseGroup).filter((group): group is AgyUsageGroup => group !== undefined)
     : [];
@@ -202,8 +202,7 @@ function parseBucket(value: unknown): AgyUsageBucket | undefined {
   if (!rec) return undefined;
   const id = asString(rec.id) ?? asString(rec.name);
   const name = asString(rec.name) ?? asString(rec.id);
-  const remaining =
-    asNumber(rec.remaining_fraction) ?? asNumber(rec.remainingFraction) ?? asNumber(rec.remaining);
+  const remaining = asNumber(rec.remaining_fraction);
   if (!id || !name || remaining === undefined) return undefined;
   return {
     id,
@@ -211,7 +210,7 @@ function parseBucket(value: unknown): AgyUsageBucket | undefined {
     description: asString(rec.description),
     window: asString(rec.window) ?? id,
     remainingFraction: remaining,
-    resetTime: asString(rec.reset_time) ?? asString(rec.resetTime),
+    resetTime: asString(rec.reset_time),
   };
 }
 

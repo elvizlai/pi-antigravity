@@ -387,25 +387,6 @@ export function extractAcpConfigOption(
 }
 
 /**
- * Resolve a requested model id (base id or legacy `-<effort>` id) against live
- * ACP `model` config options.
- */
-export function resolveAcpModelCandidate(
-  requestedModelId: string,
-  modelOption: AgyAcpConfigOption | undefined,
-): { modelId: string; impliedEffort?: AgyEffort } {
-  const optionValues = new Set((modelOption?.options ?? []).map((o) => o.value));
-  if (optionValues.size === 0 || optionValues.has(requestedModelId)) {
-    return { modelId: requestedModelId };
-  }
-  const { base, suffix } = stripEffortSuffix(requestedModelId);
-  if (suffix && optionValues.has(base)) {
-    return { modelId: base, impliedEffort: suffix };
-  }
-  return { modelId: requestedModelId };
-}
-
-/**
  * Resolve Pi `reasoning` / effort into the closest supported ACP `thought_level`.
  * Returns `undefined` when `thought_level` is not offered for the active model.
  */

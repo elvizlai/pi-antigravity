@@ -61,17 +61,15 @@ export function parseAgyToolModeFlag(raw: unknown): AgyToolMode | undefined {
   if (typeof raw !== "string") return undefined;
   const normalized = raw.trim().toLowerCase();
   if (normalized === "pi") return "pi";
-  if (normalized === "agy" || normalized === "native") return "native";
+  if (normalized === "agy") return "native";
   return undefined;
 }
 
 export function parseAgyToolModeArg(raw: string | undefined): AgyToolModeCommandAction {
   const normalized = raw?.trim().toLowerCase() ?? "";
   if (!normalized || normalized === "status") return { kind: "status" };
-  if (normalized === "pi" || normalized === "on") return { kind: "set", mode: "pi" };
-  if (normalized === "agy" || normalized === "native" || normalized === "off") {
-    return { kind: "set", mode: "native" };
-  }
+  if (normalized === "pi") return { kind: "set", mode: "pi" };
+  if (normalized === "agy") return { kind: "set", mode: "native" };
   return { kind: "invalid", raw: raw?.trim() ?? "" };
 }
 
@@ -82,12 +80,8 @@ export function resolveAgyExecutionMode(planEnabled: boolean): AgyExecutionMode 
 export function parseAgyPlanArg(raw: string | undefined): AgyPlanCommandAction {
   const normalized = raw?.trim().toLowerCase() ?? "";
   if (!normalized || normalized === "status") return { kind: "status" };
-  if (normalized === "on" || normalized === "enable" || normalized === "true") {
-    return { kind: "set", enabled: true };
-  }
-  if (normalized === "off" || normalized === "disable" || normalized === "false") {
-    return { kind: "set", enabled: false };
-  }
+  if (normalized === "on") return { kind: "set", enabled: true };
+  if (normalized === "off") return { kind: "set", enabled: false };
   return { kind: "invalid", raw: raw?.trim() ?? "" };
 }
 

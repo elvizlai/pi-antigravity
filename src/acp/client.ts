@@ -53,7 +53,6 @@ export interface AcpPromptResult {
 
 export interface AcpPermissionOption {
   optionId?: string;
-  id?: string;
   kind?: string;
   name?: string;
 }
@@ -138,15 +137,11 @@ function selectPermissionOptionId(
   options: readonly AcpPermissionOption[] | undefined,
 ): string | undefined {
   if (!options || options.length === 0) return undefined;
-  const pick = (predicate: (opt: AcpPermissionOption) => boolean) => {
-    const found = options.find(predicate);
-    return found?.optionId ?? found?.id;
-  };
+  const pick = (predicate: (opt: AcpPermissionOption) => boolean) =>
+    options.find(predicate)?.optionId;
   return (
-    pick(
-      (o) => o.kind === "allow_always" || o.optionId === "allow_always" || o.id === "allow_always",
-    ) ??
-    pick((o) => o.kind === "allow_once" || o.optionId === "allow_once" || o.id === "allow_once") ??
+    pick((o) => o.kind === "allow_always" || o.optionId === "allow_always") ??
+    pick((o) => o.kind === "allow_once" || o.optionId === "allow_once") ??
     pick((o) => (o.kind ?? o.optionId ?? "").startsWith("allow"))
   );
 }

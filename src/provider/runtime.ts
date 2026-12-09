@@ -25,7 +25,6 @@ import {
   type AgyExecutionMode,
   extractAcpConfigOption,
   resolveAcpExecutionMode,
-  resolveAcpModelCandidate,
   resolveAcpThoughtLevel,
 } from "../acp/models.ts";
 import {
@@ -1035,22 +1034,18 @@ export class AgyRuntime {
     }
 
     const modelOption = extractAcpConfigOption(currentOptions, "model");
-    const resolvedModel = resolveAcpModelCandidate(desired.modelId, modelOption);
-    if (modelOption && modelOption.currentValue !== resolvedModel.modelId) {
+    if (modelOption && modelOption.currentValue !== desired.modelId) {
       const updated = await client.setConfigOption(
         sessionId,
         modelOption.id,
-        resolvedModel.modelId,
+        desired.modelId,
         rpcOptions,
       );
       if (updated.configOptions) currentOptions = updated.configOptions;
     }
 
     const thoughtOption = extractAcpConfigOption(currentOptions, "thought_level");
-    const resolvedThought = resolveAcpThoughtLevel(
-      desired.effort ?? resolvedModel.impliedEffort,
-      thoughtOption,
-    );
+    const resolvedThought = resolveAcpThoughtLevel(desired.effort, thoughtOption);
     if (thoughtOption && resolvedThought && thoughtOption.currentValue !== resolvedThought) {
       const updated = await client.setConfigOption(
         sessionId,

@@ -17,12 +17,7 @@ import {
   probeAgyModels,
 } from "./src/acp/models.ts";
 import { type AgyUsageReport, fetchAgyUsage, formatAgyUsageShort } from "./src/acp/usage.ts";
-import {
-  hasHostHindsightTools,
-  hasUnsupportedMcpAdapter,
-  MCP_ADAPTER_UNSUPPORTED_WARNING,
-  sweepDeadPiToolsAgents,
-} from "./src/bridge/agent-files.ts";
+import { hasHostHindsightTools, sweepDeadPiToolsAgents } from "./src/bridge/agent-files.ts";
 import { AgyPiBridge, selectBridgedTools } from "./src/bridge/server.ts";
 import {
   ACTIVATE_SKILL_TOOL_NAME,
@@ -188,7 +183,6 @@ export function createAntigravityExtension(
     let nextUsageFetchAt = 0;
     let privateSkills: SkillLite[] = [];
     let bridgeStartPromise: Promise<boolean> | undefined;
-    let warnedMcpAdapter = false;
     let warnedSkills = false;
 
     const notify = (
@@ -809,10 +803,6 @@ export function createAntigravityExtension(
         return;
       }
       if (toolMode === "pi") {
-        if (!warnedMcpAdapter && hasUnsupportedMcpAdapter(pi.getAllTools())) {
-          warnedMcpAdapter = true;
-          notify(ctx, MCP_ADAPTER_UNSUPPORTED_WARNING, "warning");
-        }
         const ready = await ensureBridgeStarted((msg) => notify(ctx, msg, "warning"));
         if (signal.aborted) return;
         if (!ready && !warnedSkills && privateSkills.length > 0) {

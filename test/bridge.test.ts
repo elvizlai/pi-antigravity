@@ -7,7 +7,6 @@ import {
   createAuxiliaryToolsAgent,
   createPiToolsAgent,
   createToollessAgent,
-  hasUnsupportedMcpAdapter,
   sweepDeadPiToolsAgents,
 } from "../src/bridge/agent-files.ts";
 import { AgyPiBridge, isDeclarableToolSchema, selectBridgedTools } from "../src/bridge/server.ts";
@@ -214,7 +213,7 @@ test("AgyPiBridge enforces token header, exposes tools/list + activate_skill, an
   }
 });
 
-test("pi-tools agent files, adapter guard, and dead agent sweeping stay clean", async () => {
+test("pi-tools agent files and dead agent sweeping stay clean", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-files-"));
   const agentsDir = path.join(tmpDir, "agents");
 
@@ -288,12 +287,6 @@ test("pi-tools agent files, adapter guard, and dead agent sweeping stay clean", 
     await liveAgent.remove();
     await ephemeralAgent.remove();
     await auxAgent.remove();
-
-    assert.equal(
-      hasUnsupportedMcpAdapter([{ sourceInfo: { source: "npm:pi-mcp-adapter" } }]),
-      true,
-    );
-    assert.equal(hasUnsupportedMcpAdapter([{ sourceInfo: { path: "builtin:mcp" } }]), false);
 
     const skills = piPrivateSkills(
       [
