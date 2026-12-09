@@ -158,7 +158,7 @@ export function createAntigravityStreamSimple(
       provider: model.provider,
       model: model.id,
       usage: zeroUsage(),
-      stopReason: "stop",
+      stopReason: "pending",
       timestamp: deps.now?.() ?? Date.now(),
     };
 
@@ -237,7 +237,9 @@ export function createAntigravityStreamSimple(
           (!forceNoTools && contextTools.length > 0 && (hasForeignTools || forceIsolated));
         const isEphemeral = !isAuxiliaryWithTools && (forceNoTools || forceIsolated);
 
-        const systemPromptAppend = extractSystemPromptAppend(context.messages);
+        const systemPromptAppend = extractSystemPromptAppend(context.messages, {
+          omitPiToolSections: !isAuxiliaryWithTools && (isEphemeral || runtime.toolMode !== "pi"),
+        });
         const reservedSysBytes = systemPromptAppend
           ? Buffer.byteLength(systemPromptAppend, "utf8") + 2
           : 0;

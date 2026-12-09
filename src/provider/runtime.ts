@@ -31,6 +31,7 @@ import {
 import {
   type AgyQuotaNotice,
   AgyQuotaTurnTracker,
+  classifyAgyApiError,
   isAgyQuotaError,
   isStaleAgyModelCatalogError,
   isTransientAgyNotFoundError,
@@ -51,6 +52,7 @@ import {
   buildSeededSessionPrompt,
   buildToolMediaContinuationPrompt,
   collectTurnToolResults,
+  extractTrailingSystemPromptUpdate,
   isContinuationAfterToolUse,
   prependSystemContext,
   RETRY_AFTER_TOOL_CONTINUATION_PROMPT,
@@ -411,6 +413,10 @@ export class AgyRuntime {
 
   get isConnected(): boolean {
     return Boolean(this.#client?.isAlive);
+  }
+
+  get toolMode(): AgyToolMode {
+    return this.#deps.getToolMode?.() ?? "pi";
   }
 
   hasPendingBridgeCall(callId: string): boolean {
@@ -1451,7 +1457,7 @@ export class AgyRuntime {
         }
         const error =
           opts.formatApiError?.(errorBanner.message, afterToolActivity) ??
-          new Error(errorBanner.message);
+          new Error(classifyAgyApiError(errorBanner.message).message);
         controller.fail(error);
         opts.onSettled?.();
         return;
@@ -1975,7 +1981,13 @@ export class AgyRuntime {
     const shouldSeedHistory = this.#turns === 0 && !this.#skipHistorySeed && !params.promptReplaced;
     this.#skipHistorySeed = false;
 
-    const customSys = this.#turns === 0 ? params.systemPromptAppend?.trim() : undefined;
+    const toolMode = this.toolMode;
+    const customSys =
+      this.#turns === 0
+        ? params.systemPromptAppend?.trim()
+        : extractTrailingSystemPromptUpdate(params.messages, {
+            omitPiToolSections: toolMode !== "pi",
+          });
     const hasToolContinuationFallback =
       continuationMediaBatches.length === 0 &&
       params.prompt.length === 0 &&
@@ -2047,7 +2059,7 @@ export class AgyRuntime {
         if ((this.#turns > 0 || afterToolActivity) && isTransientAgyNotFoundError(message)) {
           return new Error(`Upstream provider returned an error: ${message}`);
         }
-        return new Error(message);
+        return new Error(classifyAgyApiError(message).message);
       },
       onQuotaError: (message) => {
         this.#lastQuotaError = message;

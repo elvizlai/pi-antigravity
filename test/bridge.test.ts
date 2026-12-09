@@ -10,7 +10,7 @@ import {
   hasUnsupportedMcpAdapter,
   sweepDeadPiToolsAgents,
 } from "../src/bridge/agent-files.ts";
-import { AgyPiBridge, selectBridgedTools } from "../src/bridge/server.ts";
+import { AgyPiBridge, isDeclarableToolSchema, selectBridgedTools } from "../src/bridge/server.ts";
 import {
   activateSkillParameters,
   handleActivateSkill,
@@ -351,6 +351,88 @@ test("AgyPiBridge honors custom callIdPrefix", async () => {
     bridge.resolveCall(seenIds[0]!, { content: "ok", isError: false });
     const res = await pending;
     assert.equal(res.status, 200);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("isDeclarableToolSchema filters undeclarable schema property names from selectBridgedTools and AgyPiBridge", async () => {
+  assert.equal(
+    isDeclarableToolSchema({
+      type: "object",
+      properties: {
+        query_1: { type: "string", enum: ["$badKey", "ok"] },
+        "nested.param-name": { type: "number", default: { $literal: 1 } },
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    isDeclarableToolSchema({
+      type: "object",
+      properties: {
+        $vectorSearch: { type: "object" },
+      },
+    }),
+    false,
+  );
+  assert.equal(
+    isDeclarableToolSchema({
+      type: "object",
+      properties: {
+        filter: {
+          type: "object",
+          properties: {
+            "StartTime<": { type: "string" },
+          },
+        },
+      },
+    }),
+    false,
+  );
+
+  const validTool = {
+    name: "valid_tool",
+    description: "Valid",
+    parameters: {
+      type: "object",
+      properties: {
+        "field.name-1": { type: "string", examples: ["$ignored"] },
+      },
+    },
+  };
+  const invalidTool = {
+    name: "bad_tool",
+    description: "Bad",
+    parameters: {
+      type: "object",
+      properties: {
+        $vectorSearch: { type: "string" },
+      },
+    },
+  };
+
+  assert.deepEqual(
+    selectBridgedTools([validTool, invalidTool], ["valid_tool", "bad_tool"], "pi").map(
+      (t) => t.name,
+    ),
+    ["valid_tool"],
+  );
+
+  const bridge = new AgyPiBridge("pi-schema-guard");
+  bridge.setTools([validTool, invalidTool]);
+  await bridge.start();
+  try {
+    const res = await fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const json = (await res.json()) as { result: { tools: Array<{ name: string }> } };
+    assert.deepEqual(
+      json.result.tools.map((t) => t.name),
+      ["pi__valid_tool"],
+    );
   } finally {
     await bridge.close();
   }

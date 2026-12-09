@@ -82,9 +82,12 @@ function toProviderModelConfigs(models: readonly Model<string>[]): ProviderModel
     reasoning: m.reasoning,
     ...(m.thinkingLevelMap ? { thinkingLevelMap: { ...m.thinkingLevelMap } } : {}),
     input: [...m.input],
+    ...(m.inputLimits ? { inputLimits: m.inputLimits } : {}),
     cost: m.cost,
     contextWindow: m.contextWindow,
     maxTokens: m.maxTokens,
+    ...(m.label ? { label: m.label } : {}),
+    ...(m.rank !== undefined ? { rank: m.rank } : {}),
   }));
 }
 

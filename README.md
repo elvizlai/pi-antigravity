@@ -16,7 +16,7 @@ Communicates over Antigravity CLI's public stdio JSON-RPC Agent Client Protocol 
 ## Requirements
 
 - Node.js `>= 22.18.0`
-- Pi `>= 1.8.0`
+- Pi `>= 1.9.0`
 - Antigravity CLI (`agy`) `>= 1.5.27`
 
 ## Installation

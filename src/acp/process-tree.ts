@@ -222,6 +222,7 @@ export function execAgyCommand(
 
     child.once("close", (code, exitSignal) => {
       if (settled) return;
+      terminateProcessTree(child.pid);
       if (options?.signal?.aborted) {
         fail(makeAbortError(abortMessage));
         return;

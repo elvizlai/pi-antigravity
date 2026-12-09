@@ -445,3 +445,80 @@ test("isAcpSessionNotFoundError, isAcpInvalidParamsError, and AgyAcpClient.forkS
     await client.dispose(100);
   }
 });
+
+test("AgyAcpClient terminates descendant process group when child exits unexpectedly without dispose", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX process-group cleanup test");
+    return;
+  }
+
+  const spawnGrandchildAndCrash = `
+    const { spawn } = require("node:child_process");
+    const readline = require("node:readline");
+    const rl = readline.createInterface({ input: process.stdin });
+    let childPid;
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000)"], { stdio: "ignore" });
+        childPid = helper.pid;
+        process.stderr.write("GRANDCHILD_PID=" + childPid + "\\n");
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.27" } }
+        }) + "\\n");
+        setTimeout(() => process.exit(1), 30);
+      }
+    });
+  `;
+
+  const client = new AgyAcpClient({
+    binary: process.execPath,
+    cwd: process.cwd(),
+    spawnProcess: ((binary: string, args: string[], options: Parameters<typeof spawn>[2]) =>
+      spawnMockAcpProcess(
+        spawnGrandchildAndCrash,
+        binary,
+        args,
+        options,
+      )) as unknown as SpawnProcessFn,
+  });
+
+  let grandchildPid: number | undefined;
+  try {
+    await client.initialize();
+    const match = /GRANDCHILD_PID=(\d+)/.exec(client.stderrTail);
+    grandchildPid = match ? Number(match[1]) : undefined;
+    assert.ok(grandchildPid && Number.isInteger(grandchildPid), "expected grandchild pid");
+
+    const deadline = Date.now() + 2_000;
+    while (client.isAlive && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(client.isAlive, false);
+
+    let alive = true;
+    const reapDeadline = Date.now() + 2_000;
+    while (Date.now() < reapDeadline) {
+      try {
+        process.kill(grandchildPid, 0);
+        await new Promise((r) => setTimeout(r, 20));
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+    assert.equal(alive, false, "expected grandchild process to be terminated after leader crash");
+  } finally {
+    if (grandchildPid) {
+      try {
+        process.kill(grandchildPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+    await client.dispose(50);
+  }
+});

@@ -113,6 +113,56 @@ export function isStaleAgyModelCatalogError(message: string): boolean {
   return STALE_MODEL_CATALOG_ERROR_REGEX.test(message);
 }
 
+export type AgyApiErrorCategory = "transient" | "auth" | "model_unavailable" | "fatal";
+
+export interface ClassifiedAgyApiError {
+  category: AgyApiErrorCategory;
+  message: string;
+}
+
+const TRANSIENT_USER_BANNER_REGEX =
+  /^(?:Our servers are experiencing high traffic right now|There was a network issue connecting to the server)\b/i;
+const AUTH_EXPIRED_BANNER_REGEX = /^Authentication expired\. Please log back in\b/i;
+const MODEL_UNAVAILABLE_BANNER_REGEX =
+  /^The requested model was not found, or your project does not have access to it\b/i;
+const EXECUTOR_TERMINATED_BANNER_REGEX = /^Agent execution terminated due to error\.?$/i;
+
+/**
+ * Classify an `agy` `api_error` banner so transient capacity/network glitches
+ * route reliably into Pi's `autoRetry`, while deterministic auth, model, or
+ * executor-stop failures fail fast with actionable hints.
+ */
+export function classifyAgyApiError(message: string): ClassifiedAgyApiError {
+  const trimmed = message.trim();
+  if (TRANSIENT_USER_BANNER_REGEX.test(trimmed)) {
+    return {
+      category: "transient",
+      message: /^Upstream provider returned an error:/i.test(trimmed)
+        ? trimmed
+        : `Upstream provider returned an error: ${trimmed}`,
+    };
+  }
+  if (AUTH_EXPIRED_BANNER_REGEX.test(trimmed)) {
+    return {
+      category: "auth",
+      message: `${trimmed} Run \`agy auth login\` to sign in again.`,
+    };
+  }
+  if (MODEL_UNAVAILABLE_BANNER_REGEX.test(trimmed)) {
+    return {
+      category: "model_unavailable",
+      message: `${trimmed} Run /agy-models to refresh available models or pick another model with /model.`,
+    };
+  }
+  if (EXECUTOR_TERMINATED_BANNER_REGEX.test(trimmed)) {
+    return {
+      category: "fatal",
+      message: "Antigravity agent execution stopped due to an error.",
+    };
+  }
+  return { category: "fatal", message: trimmed };
+}
+
 /**
  * Per-turn signal tracker that guards against false positives if the model
  * quotes a short warning banner alongside real reasoning or usage updates.

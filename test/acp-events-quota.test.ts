@@ -9,6 +9,7 @@ import {
 } from "../src/acp/events.ts";
 import {
   AgyQuotaTurnTracker,
+  classifyAgyApiError,
   isAgyQuotaError,
   isStaleAgyModelCatalogError,
   isTransientAgyNotFoundError,
@@ -600,4 +601,37 @@ test("rolling 5-hour usage limit, GEMINI_API_KEY 403 ToS, auth-expired, and acco
     usageGuard.detectTurnErrorBanner({ totalTokens: 10_000, outputTokens: 100 }),
     undefined,
   );
+});
+
+test("classifyAgyApiError routes transient banners to autoRetry and keeps auth/model/terminated deterministic", () => {
+  const highTraffic = classifyAgyApiError(
+    "Our servers are experiencing high traffic right now, please try again in a minute.",
+  );
+  assert.equal(highTraffic.category, "transient");
+  assert.match(highTraffic.message, /^Upstream provider returned an error:/);
+  assert.match(highTraffic.message, /experiencing high traffic right now/);
+
+  const networkIssue = classifyAgyApiError(
+    "There was a network issue connecting to the server, please try again.",
+  );
+  assert.equal(networkIssue.category, "transient");
+  assert.match(networkIssue.message, /^Upstream provider returned an error:/);
+
+  const authExpired = classifyAgyApiError("Authentication expired. Please log back in.");
+  assert.equal(authExpired.category, "auth");
+  assert.match(authExpired.message, /agy auth login/);
+
+  const modelUnavailable = classifyAgyApiError(
+    "The requested model was not found, or your project does not have access to it.",
+  );
+  assert.equal(modelUnavailable.category, "model_unavailable");
+  assert.match(modelUnavailable.message, /\/agy-models/);
+
+  const terminated = classifyAgyApiError("Agent execution terminated due to error.");
+  assert.equal(terminated.category, "fatal");
+  assert.equal(terminated.message, "Antigravity agent execution stopped due to an error.");
+
+  const tosUrl =
+    "Your account is blocked due to a Terms of Service violation.\n\nSubmit an appeal: https://support.google.com/accounts/contact/suspended";
+  assert.deepEqual(classifyAgyApiError(tosUrl), { category: "fatal", message: tosUrl });
 });

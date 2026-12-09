@@ -328,3 +328,96 @@ test("parseAgyModelsOutput handles customModels URL/namespaced IDs and max effor
   assert.ok(solitary);
   assert.equal(solitary.name, "My Model");
 });
+
+test("model metadata exposes orchestrator label/rank, inputLimits, minimal effort, and off clamping", async () => {
+  const { resolveCliModel } = await import("@earendil-works/pi-coding-agent");
+
+  const fallback = getFallbackModels();
+  const byId = new Map(fallback.map((m) => [m.id, m]));
+
+  for (const orchId of [
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-argon",
+  ]) {
+    const orch = byId.get(orchId);
+    assert.ok(orch);
+    assert.equal(orch.label, "orchestrator");
+    assert.equal(orch.rank, 1);
+    assert.ok(orch.inputLimits?.maxRequestBytes);
+    assert.ok(orch.inputLimits?.images?.resize);
+  }
+
+  for (const primaryId of ["gemini-4-neon", "gemini-4-hydrogen", "claude-sonnet-5-5"]) {
+    const primary = byId.get(primaryId);
+    assert.ok(primary);
+    assert.equal(primary.rank, undefined);
+    assert.equal(primary.label, undefined);
+    assert.ok(primary.inputLimits?.maxRequestBytes);
+  }
+
+  // `minimal` effort is preserved when advertised and stays null otherwise.
+  assert.deepEqual(buildThinkingLevelMap(["minimal", "low", "high"]), {
+    off: null,
+    minimal: "minimal",
+    low: "low",
+    medium: null,
+    high: "high",
+  });
+
+  assert.equal(
+    resolveAcpThoughtLevel("off", {
+      id: "thought_level",
+      type: "select",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ],
+    }),
+    "low",
+  );
+  assert.equal(
+    resolveAcpThoughtLevel("off", {
+      id: "thought_level",
+      type: "select",
+      options: [
+        { value: "minimal", name: "Minimal" },
+        { value: "low", name: "Low" },
+      ],
+    }),
+    "minimal",
+  );
+  assert.equal(
+    resolveAcpThoughtLevel("minimal", {
+      id: "thought_level",
+      type: "select",
+      options: [
+        { value: "minimal", name: "Minimal" },
+        { value: "low", name: "Low" },
+      ],
+    }),
+    "minimal",
+  );
+  assert.equal(
+    resolveAcpThoughtLevel("minimal", {
+      id: "thought_level",
+      type: "select",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    }),
+    "low",
+  );
+
+  // Fuzzy resolution with Pi 1.9.0 prefers rank-0 primary models over rank-1 orchestrators.
+  const neonResolution = resolveCliModel({
+    cliModel: "neon",
+    modelRuntime: {
+      getModels: () => fallback,
+      hasConfiguredAuth: () => true,
+    } as never,
+  });
+  assert.equal(neonResolution.model?.id, "gemini-4-neon");
+});

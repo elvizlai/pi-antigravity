@@ -46,11 +46,48 @@ export interface PiToolInfo {
   exposure?: string;
 }
 
+const DECLARABLE_PROPERTY_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
+
+/**
+ * Whether every `properties` key in `schema` at any depth satisfies provider
+ * tool-declaration naming rules (`^[a-zA-Z0-9_.-]{1,64}$`). Tools with keys
+ * like `$vectorSearch` or `StartTime<` would cause upstream requests to fail.
+ */
+export function isDeclarableToolSchema(schema: unknown): boolean {
+  if (Array.isArray(schema)) {
+    return schema.every(isDeclarableToolSchema);
+  }
+  if (typeof schema !== "object" || schema === null) {
+    return true;
+  }
+  return Object.entries(schema).every(([key, value]) => {
+    if (
+      key === "properties" &&
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
+      return Object.entries(value).every(
+        ([name, property]) =>
+          DECLARABLE_PROPERTY_NAME.test(name) && isDeclarableToolSchema(property),
+      );
+    }
+    return (
+      key === "const" ||
+      key === "enum" ||
+      key === "default" ||
+      key === "examples" ||
+      isDeclarableToolSchema(value)
+    );
+  });
+}
+
 /**
  * Pi tool mode exposes every active Pi builtin, extension, and MCP tool
  * (with skills bridged separately as `pi__activate_skill`). Inactive and
- * hidden tools and the display-only replay wrapper are never exposed; codemode
- * reaches its own callable tools. Native mode disables the bridge (`[]`).
+ * hidden tools, the display-only replay wrapper, and tools with undeclarable
+ * schema property names are never exposed; codemode reaches its own callable
+ * tools. Native mode disables the bridge (`[]`).
  */
 export function selectBridgedTools(
   tools: PiToolInfo[],
@@ -63,6 +100,7 @@ export function selectBridgedTools(
   for (const tool of tools) {
     if (!active.has(tool.name) || tool.exposure === "hidden") continue;
     if (tool.name === WRAPPER_TOOL_NAME) continue; // display-only replay wrapper
+    if (!isDeclarableToolSchema(tool.parameters)) continue;
     bridged.push({
       name: tool.name,
       description: tool.description ?? "",
@@ -213,7 +251,7 @@ export class AgyPiBridge {
   }> {
     return [
       ...this.#tools
-        .filter((tool) => !this.#dynamic.has(tool.name))
+        .filter((tool) => !this.#dynamic.has(tool.name) && isDeclarableToolSchema(tool.parameters))
         .map((tool) => ({
           name: `${BRIDGE_TOOL_PREFIX}${tool.name}`,
           description:

@@ -2,6 +2,8 @@ import {
   contentText,
   getCurrentSystemMessage,
   type ImageContent,
+  renderSystemMessageUpdate,
+  type SystemMessage,
   type TextContent,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -47,6 +49,18 @@ const SEEDED_HISTORY_HEADER =
 const SEEDED_HISTORY_FOOTER = "\n</conversation_history>";
 
 const OMITTED_SYSTEM_SECTIONS = new Set(["preamble", "tools", "rules", "docs", "skills", "cwd"]);
+const PI_TOOL_SYSTEM_SECTIONS = new Set(["codemode", "mcp_servers"]);
+
+/**
+ * Remove unpaired UTF-16 surrogates so JSON serialization never fails on
+ * boundary-truncated text or malformed upstream inputs.
+ */
+export function sanitizeSurrogates(text: string): string {
+  return text.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    "",
+  );
+}
 
 function omittedImagesPrompt(images: number): string {
   return `(${images} image(s) omitted — this agy request is text-only)`;
@@ -67,6 +81,7 @@ function omittedMediaPrompt(media: readonly BridgedToolMediaItem[]): string {
  */
 export function extractSystemPromptAppend(
   messages: TranscriptContext["messages"],
+  options?: { omitPiToolSections?: boolean },
 ): string | undefined {
   const sys = getCurrentSystemMessage(messages);
   if (!sys) return undefined;
@@ -74,7 +89,7 @@ export function extractSystemPromptAppend(
   const parts: string[] = [];
   const seen = new Set<string>();
   const pushUnique = (raw: string | undefined) => {
-    const trimmed = raw?.trim();
+    const trimmed = raw ? sanitizeSurrogates(raw).trim() : undefined;
     if (!trimmed || seen.has(trimmed)) return;
     seen.add(trimmed);
     parts.push(trimmed);
@@ -84,8 +99,72 @@ export function extractSystemPromptAppend(
   if (sys.sections) {
     for (const [key, value] of Object.entries(sys.sections)) {
       if (OMITTED_SYSTEM_SECTIONS.has(key) || typeof value !== "string") continue;
+      if (options?.omitPiToolSections && PI_TOOL_SYSTEM_SECTIONS.has(key)) continue;
       pushUnique(value);
     }
+  }
+
+  return parts.length > 0 ? parts.join("\n\n") : undefined;
+}
+
+/**
+ * Extract trailing mid-conversation system updates emitted after the most recent
+ * assistant or tool turn (such as Pi 1.9.0 `codemode` / `mcp_servers` section
+ * updates), omitting built-in Pi harness sections and optionally omitting
+ * Pi-only tool sections in `acp:agy` mode.
+ */
+export function extractTrailingSystemPromptUpdate(
+  messages: TranscriptContext["messages"],
+  options?: { omitPiToolSections?: boolean },
+): string | undefined {
+  const trailingSystems: SystemMessage[] = [];
+  let sawPriorTurn = false;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg) continue;
+    if (msg.role === "user") continue;
+    if (msg.role === "system") {
+      trailingSystems.unshift(msg);
+      continue;
+    }
+    sawPriorTurn = true;
+    break;
+  }
+  if (!sawPriorTurn || trailingSystems.length === 0) {
+    return undefined;
+  }
+
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  for (const sys of trailingSystems) {
+    const content = sanitizeSurrogates(contentText(sys.content)).trim();
+    const filteredSections: Record<string, string | null> = {};
+    let sectionCount = 0;
+    if (sys.sections) {
+      for (const [key, value] of Object.entries(sys.sections)) {
+        if (OMITTED_SYSTEM_SECTIONS.has(key)) continue;
+        if (options?.omitPiToolSections && PI_TOOL_SYSTEM_SECTIONS.has(key)) continue;
+        if (value === null) {
+          filteredSections[key] = null;
+          sectionCount += 1;
+        } else if (typeof value === "string") {
+          filteredSections[key] = sanitizeSurrogates(value);
+          sectionCount += 1;
+        }
+      }
+    }
+    if (!content && sectionCount === 0) continue;
+    const rendered = sanitizeSurrogates(
+      renderSystemMessageUpdate({
+        role: "system",
+        content,
+        ...(sectionCount > 0 ? { sections: filteredSections } : {}),
+        timestamp: sys.timestamp,
+      }),
+    ).trim();
+    if (!rendered || seen.has(rendered)) continue;
+    seen.add(rendered);
+    parts.push(rendered);
   }
 
   return parts.length > 0 ? parts.join("\n\n") : undefined;
@@ -94,27 +173,30 @@ export function extractSystemPromptAppend(
 const TRUNCATION_NOTICE = "\n...[truncated]";
 
 function truncateUtf8Head(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const clean = sanitizeSurrogates(text);
+  if (Buffer.byteLength(clean, "utf8") <= maxBytes) return clean;
   const noticeBytes = Buffer.byteLength(TRUNCATION_NOTICE, "utf8");
-  const buf = Buffer.from(text, "utf8");
+  const buf = Buffer.from(clean, "utf8");
   const sliceBytes = maxBytes <= noticeBytes ? Math.max(0, maxBytes) : maxBytes - noticeBytes;
   let slice = buf.subarray(0, sliceBytes).toString("utf8");
   // Trim any trailing replacement char caused by slicing mid-codepoint.
   while (slice.length > 0 && slice.charCodeAt(slice.length - 1) === 0xfffd) {
     slice = slice.slice(0, -1);
   }
+  slice = sanitizeSurrogates(slice);
   return maxBytes <= noticeBytes ? slice : `${slice}${TRUNCATION_NOTICE}`;
 }
 
 function truncateUtf8Tail(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const clean = sanitizeSurrogates(text);
+  if (Buffer.byteLength(clean, "utf8") <= maxBytes) return clean;
   const noticeBytes = Buffer.byteLength(TRUNCATION_NOTICE, "utf8");
   if (maxBytes <= noticeBytes) {
-    return Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8");
+    return sanitizeSurrogates(Buffer.from(clean, "utf8").subarray(0, maxBytes).toString("utf8"));
   }
   const budget = maxBytes - noticeBytes;
   // Walk backwards from char boundary so surrogate pairs / multi-byte UTF-8 stay valid.
-  const buf = Buffer.from(text, "utf8");
+  const buf = Buffer.from(clean, "utf8");
   let end = Math.max(0, buf.length);
   const start = Math.max(0, end - budget);
   let slice = buf.subarray(start, end).toString("utf8");
@@ -123,7 +205,7 @@ function truncateUtf8Tail(text: string, maxBytes: number): string {
     slice = slice.slice(1);
   }
   end = slice.length;
-  return `${TRUNCATION_NOTICE.trimStart()}\n${slice.slice(0, end)}`;
+  return `${TRUNCATION_NOTICE.trimStart()}\n${sanitizeSurrogates(slice.slice(0, end))}`;
 }
 
 /**
@@ -188,9 +270,10 @@ export function extractTrailingUserPrompt(
     : result;
 }
 
-function truncateHeadChars(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}\n...[truncated]`;
+export function truncateHeadChars(text: string, maxChars: number): string {
+  const clean = sanitizeSurrogates(text);
+  if (clean.length <= maxChars) return clean;
+  return `${sanitizeSurrogates(clean.slice(0, maxChars))}\n...[truncated]`;
 }
 
 function extractUserMessageTextAndImages(
@@ -287,17 +370,20 @@ export function prependSystemContext(
   customSystemContext: string | undefined,
   maxBytes = MAX_AGY_PROMPT_BYTES,
 ): AcpContentBlock[] {
-  const customSys = customSystemContext?.trim();
+  const customSys = customSystemContext
+    ? sanitizeSurrogates(customSystemContext).trim()
+    : undefined;
   if (!customSys) return [...blocks];
   const out = [...blocks];
   const firstTextIdx = out.findIndex((block) => block.type === "text");
   if (firstTextIdx >= 0 && out[firstTextIdx]?.type === "text") {
-    const firstText = out[firstTextIdx].text;
+    const firstText = sanitizeSurrogates(out[firstTextIdx].text);
     if (firstText.trimStart().startsWith("/")) {
       const firstBytes = Buffer.byteLength(firstText, "utf8");
       if (firstBytes >= maxBytes) {
         out[firstTextIdx] = { type: "text", text: truncateUtf8Head(firstText, maxBytes) };
       } else {
+        out[firstTextIdx] = { type: "text", text: firstText };
         const trailingText = truncateUtf8Tail(customSys, maxBytes - firstBytes);
         if (trailingText) {
           out.splice(firstTextIdx + 1, 0, { type: "text", text: trailingText });
@@ -413,8 +499,10 @@ export function buildSeededSessionPrompt(
     liveParts.push(omittedImagesPrompt(omittedImages));
   }
 
-  const customSys = options?.customSystemContext?.trim();
-  const liveText = liveParts.join("\n\n");
+  const customSys = options?.customSystemContext
+    ? sanitizeSurrogates(options.customSystemContext).trim()
+    : undefined;
+  const liveText = sanitizeSurrogates(liveParts.join("\n\n"));
   const maxBytes = options?.maxBytes ?? MAX_AGY_PROMPT_BYTES;
   const isSlashPrompt = liveText.trimStart().startsWith("/");
 

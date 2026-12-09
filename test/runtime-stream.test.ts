@@ -7931,3 +7931,201 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
 });
+
+test("streamSimple emits stopReason pending on start and runtime classifies agy banners for Pi autoRetry", async () => {
+  const cases = [
+    {
+      banner:
+        "⚠ Our servers are experiencing high traffic right now, please try again in a minute.",
+      retryable: true,
+      match: /Upstream provider returned an error:.*experiencing high traffic right now/,
+    },
+    {
+      banner: "⚠ There was a network issue connecting to the server, please try again.",
+      retryable: true,
+      match: /Upstream provider returned an error:.*network issue/,
+    },
+    {
+      banner: "⚠ Agent execution terminated due to error.",
+      retryable: false,
+      match: /Antigravity agent execution stopped due to an error\./,
+    },
+    {
+      banner: "⚠ Authentication expired. Please log back in.",
+      retryable: false,
+      match: /agy auth login/,
+    },
+    {
+      banner: "⚠ The requested model was not found, or your project does not have access to it.",
+      retryable: false,
+      match: /\/agy-models/,
+    },
+  ];
+
+  for (const item of cases) {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-classify-"));
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      getToolMode: () => "native",
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          return { sessionId: "sess-classify" };
+        },
+        async resumeSession() {
+          return { sessionId: "sess-classify" };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(_sid, _blocks, opts) {
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: item.banner },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-classify",
+      getBranchEntries: () => [],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      const stream = streamSimple(
+        testModel(),
+        makeTranscript([{ role: "user", content: "hi", timestamp: 1 }]),
+      );
+      let startStopReason: string | undefined;
+      for await (const ev of stream) {
+        if (ev.type === "start") {
+          startStopReason = ev.partial.stopReason;
+        }
+      }
+      assert.equal(startStopReason, "pending");
+      const msg = await stream.result();
+      assert.equal(msg.stopReason, "error");
+      assert.equal(isRetryableAssistantError(msg), item.retryable, item.banner);
+      assert.match(msg.errorMessage ?? "", item.match);
+    } finally {
+      await runtime.dispose();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Turn 2+ forwards mid-conversation codemode section updates only in acp:pi mode without repeating Turn 1 system prompt", async () => {
+  for (const mode of ["pi", "native"] as const) {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-agy-codemode-${mode}-`));
+    const seenPrompts: Array<Array<{ type: string; text?: string }>> = [];
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      getToolMode: () => mode,
+      checkBinary: async () => ({ binary: "agy", version: "1.5.27" }),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          return { sessionId: `sess-${mode}` };
+        },
+        async resumeSession() {
+          return { sessionId: `sess-${mode}` };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {},
+        async prompt(_sid, blocks, opts) {
+          seenPrompts.push(blocks as Array<{ type: string; text?: string }>);
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "ok" },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => `pi-codemode-${mode}`,
+      getBranchEntries: () => [],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      const sysTurn1 = {
+        role: "system",
+        content: "",
+        sections: {
+          customRule: "TURN1_CUSTOM_RULE",
+          codemode: "<codemode>\ninitial tools\n</codemode>",
+        },
+        timestamp: 0,
+      };
+      const user1 = { role: "user", content: "first", timestamp: 1 };
+      const msg1 = await streamSimple(testModel(), makeTranscript([sysTurn1, user1])).result();
+      assert.equal(msg1.stopReason, "stop");
+
+      // Turn 2 without trailing system delta: never repeat Turn 1 system prompt.
+      const user2 = { role: "user", content: "second", timestamp: 2 };
+      const msg2 = await streamSimple(
+        testModel(),
+        makeTranscript([sysTurn1, user1, msg1, user2]),
+      ).result();
+      assert.equal(msg2.stopReason, "stop");
+
+      // Turn 3 with trailing codemode section update after background MCP connect.
+      const sysUpdate = {
+        role: "system",
+        content: "",
+        sections: {
+          mcp_servers: null,
+          codemode: "<codemode>\nconnected: docs\n</codemode>",
+        },
+        timestamp: 3,
+      };
+      const user3 = { role: "user", content: "third", timestamp: 4 };
+      const msg3 = await streamSimple(
+        testModel(),
+        makeTranscript([sysTurn1, user1, msg1, user2, msg2, sysUpdate, user3]),
+      ).result();
+      assert.equal(msg3.stopReason, "stop");
+
+      const p1 = seenPrompts[0]?.[0]?.text ?? "";
+      const p2 = seenPrompts[1]?.[0]?.text ?? "";
+      const p3 = seenPrompts[2]?.[0]?.text ?? "";
+
+      assert.match(p1, /TURN1_CUSTOM_RULE/);
+      assert.equal(p2, "second");
+      assert.equal(p3.includes("TURN1_CUSTOM_RULE"), false);
+      if (mode === "pi") {
+        assert.match(p1, /initial tools/);
+        assert.match(p3, /Updated system prompt section "codemode":/);
+        assert.match(p3, /connected: docs/);
+        assert.match(p3, /Removed system prompt section "mcp_servers"\./);
+      } else {
+        assert.equal(p1.includes("initial tools"), false);
+        assert.equal(p3, "third");
+      }
+    } finally {
+      await runtime.dispose();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+});

@@ -4,9 +4,9 @@ import { execAgyCommand } from "./process-tree.ts";
 
 export type AgyExecutionMode = "default" | "plan";
 
-export type AgyEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export type AgyEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
-const AGY_EFFORT_ORDER: readonly AgyEffort[] = ["low", "medium", "high", "xhigh", "max"];
+const AGY_EFFORT_ORDER: readonly AgyEffort[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 export interface AgyAcpSelectOption {
   value: string;
@@ -30,6 +30,9 @@ export interface AgyModelSpec {
   maxTokens: number;
   reasoning: boolean;
   thinkingLevelMap?: ThinkingLevelMap;
+  label?: string;
+  rank?: number;
+  inputLimits?: Model<string>["inputLimits"];
 }
 
 /** Build a Pi `thinkingLevelMap` from a set of ACP `thought_level` / effort suffixes. */
@@ -39,14 +42,21 @@ export function buildThinkingLevelMap(
   if (!efforts) return undefined;
   const set = new Set<string>();
   for (const raw of efforts) {
-    if (raw === "low" || raw === "medium" || raw === "high" || raw === "xhigh" || raw === "max") {
+    if (
+      raw === "minimal" ||
+      raw === "low" ||
+      raw === "medium" ||
+      raw === "high" ||
+      raw === "xhigh" ||
+      raw === "max"
+    ) {
       set.add(raw);
     }
   }
   if (set.size === 0) return undefined;
   const map: ThinkingLevelMap = {
     off: null,
-    minimal: null,
+    minimal: set.has("minimal") ? "minimal" : null,
     low: set.has("low") ? "low" : null,
     medium: set.has("medium") ? "medium" : null,
     high: set.has("high") ? "high" : null,
@@ -98,6 +108,8 @@ const DEFAULT_FALLBACK_SPECS: readonly AgyModelSpec[] = [
     contextWindow: 1_048_576,
     maxTokens: 65_536,
     reasoning: false,
+    label: "orchestrator",
+    rank: 1,
   },
   {
     id: "gemini-pro-orchestrator",
@@ -105,6 +117,8 @@ const DEFAULT_FALLBACK_SPECS: readonly AgyModelSpec[] = [
     contextWindow: 1_048_576,
     maxTokens: 65_536,
     reasoning: false,
+    label: "orchestrator",
+    rank: 1,
   },
   {
     id: "gemini-pro-orchestrator-argon",
@@ -112,6 +126,8 @@ const DEFAULT_FALLBACK_SPECS: readonly AgyModelSpec[] = [
     contextWindow: 1_048_576,
     maxTokens: 65_536,
     reasoning: false,
+    label: "orchestrator",
+    rank: 1,
   },
   {
     id: "gemini-3.8-flash",
@@ -148,6 +164,18 @@ const DEFAULT_FALLBACK_SPECS: readonly AgyModelSpec[] = [
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
+const ACP_MULTIMODAL_INPUT_LIMITS: NonNullable<Model<string>["inputLimits"]> = {
+  maxRequestBytes: 30 * 1024 * 1024,
+  images: {
+    resize: {
+      maxWidth: 2000,
+      maxHeight: 2000,
+      maxBytes: 4_718_592,
+      jpegQuality: 80,
+    },
+  },
+};
+
 function specToPiModel(spec: AgyModelSpec): Model<string> {
   return {
     id: spec.id,
@@ -158,9 +186,12 @@ function specToPiModel(spec: AgyModelSpec): Model<string> {
     reasoning: spec.reasoning,
     ...(spec.thinkingLevelMap ? { thinkingLevelMap: { ...spec.thinkingLevelMap } } : {}),
     input: ["text", "image"],
+    inputLimits: spec.inputLimits ?? ACP_MULTIMODAL_INPUT_LIMITS,
     cost: ZERO_COST,
     contextWindow: spec.contextWindow,
     maxTokens: spec.maxTokens,
+    ...(spec.label ? { label: spec.label } : {}),
+    ...(spec.rank !== undefined ? { rank: spec.rank } : {}),
   };
 }
 
@@ -193,7 +224,7 @@ export function modelsFromCachedEntries(
 }
 
 const KNOWN_SPECS = new Map(DEFAULT_FALLBACK_SPECS.map((spec) => [spec.id, spec]));
-const SUFFIX_RE = /-(low|medium|high|xhigh|max)$/;
+const SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/;
 
 function stripEffortSuffix(rawId: string): { base: string; suffix?: AgyEffort } {
   const match = SUFFIX_RE.exec(rawId);
@@ -235,6 +266,8 @@ function inferModelSpec(id: string, displayName?: string): AgyModelSpec {
       contextWindow: 1_048_576,
       maxTokens: 65_536,
       reasoning: false,
+      label: "orchestrator",
+      rank: 1,
     };
   }
   return {
@@ -285,7 +318,7 @@ export function parseAgyModelsOutput(stdout: string): Model<string>[] {
     if (byId.has(canonicalId)) continue;
     const cleanLabel = keepFullId
       ? entry.label
-      : entry.label.replace(/\s*\((Low|Medium|High|XHigh|Max)\)\s*$/i, "").trim();
+      : entry.label.replace(/\s*\((Minimal|Low|Medium|High|XHigh|Max)\)\s*$/i, "").trim();
     const spec = inferModelSpec(canonicalId, cleanLabel);
     const thinkingLevelMap =
       !keepFullId && siblings && siblings.size > 0 ? buildThinkingLevelMap(siblings) : undefined;
@@ -384,18 +417,19 @@ export function resolveAcpThoughtLevel(
   const supported = new Set(thoughtOption.options.map((o) => o.value));
   if (!requested) return undefined;
   if (supported.has(requested)) return requested as AgyEffort;
+  if (requested === "off") {
+    return AGY_EFFORT_ORDER.find((level) => supported.has(level));
+  }
 
   const mapped: AgyEffort =
-    requested === "minimal"
-      ? "low"
-      : requested === "max"
-        ? "xhigh"
-        : requested === "low" ||
-            requested === "medium" ||
-            requested === "high" ||
-            requested === "xhigh"
-          ? requested
-          : "medium";
+    requested === "minimal" ||
+    requested === "low" ||
+    requested === "medium" ||
+    requested === "high" ||
+    requested === "xhigh" ||
+    requested === "max"
+      ? requested
+      : "medium";
 
   if (supported.has(mapped)) return mapped;
 

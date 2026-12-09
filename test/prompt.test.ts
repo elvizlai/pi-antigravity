@@ -9,11 +9,14 @@ import {
   buildToolMediaContinuationPrompt,
   collectTurnToolResults,
   extractSystemPromptAppend,
+  extractTrailingSystemPromptUpdate,
   extractTrailingUserPrompt,
   isContinuationAfterToolUse,
   MAX_AGY_PROMPT_BYTES,
   prependSystemContext,
+  sanitizeSurrogates,
   splitToolResultMedia,
+  truncateHeadChars,
 } from "../src/provider/prompt.ts";
 import {
   AGY_STATE_ENTRY_TYPE,
@@ -1217,4 +1220,146 @@ test("prependSystemContext, buildSeededSessionPrompt, and buildToolMediaContinua
     audioBlock,
     pdfResourceBlock,
   ]);
+});
+
+test("extractSystemPromptAppend and extractTrailingSystemPromptUpdate handle Pi 1.9.0 codemode/mcp_servers sections cleanly", () => {
+  const turn1 = asTranscript([
+    {
+      role: "system",
+      content: "",
+      sections: {
+        preamble: "Pi preamble",
+        codemode: "<codemode>\nAvailable tools\n</codemode>",
+        mcp_servers: "<mcp_servers>\n- docs\n</mcp_servers>",
+        hindsight: "Recall active.",
+      },
+      timestamp: 1,
+    },
+    { role: "user", content: "hello", timestamp: 2 },
+  ]);
+
+  assert.equal(
+    extractSystemPromptAppend(turn1, { omitPiToolSections: false }),
+    "<codemode>\nAvailable tools\n</codemode>\n\n<mcp_servers>\n- docs\n</mcp_servers>\n\nRecall active.",
+  );
+  assert.equal(extractSystemPromptAppend(turn1, { omitPiToolSections: true }), "Recall active.");
+  // Turn 1 has no prior assistant/toolResult message, so trailing update must stay undefined.
+  assert.equal(extractTrailingSystemPromptUpdate(turn1), undefined);
+
+  const turn2NoUpdate = asTranscript([
+    ...turn1,
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "hi" }],
+      api: "antigravity-acp",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      usage: {} as never,
+      stopReason: "stop",
+      timestamp: 3,
+    },
+    { role: "user", content: "next", timestamp: 4 },
+  ]);
+  assert.equal(extractTrailingSystemPromptUpdate(turn2NoUpdate), undefined);
+
+  const turn2ToolDeltaOnly = asTranscript([
+    ...turn1,
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "hi" }],
+      api: "antigravity-acp",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      usage: {} as never,
+      stopReason: "stop",
+      timestamp: 3,
+    },
+    {
+      role: "system",
+      content: "",
+      sections: { tools: "<tools>updated</tools>" },
+      toolsAdded: [{ name: "foo", description: "foo", parameters: {} }],
+      timestamp: 4,
+    },
+    { role: "user", content: "next", timestamp: 5 },
+  ]);
+  assert.equal(extractTrailingSystemPromptUpdate(turn2ToolDeltaOnly), undefined);
+
+  const turn2CodemodeUpdate = asTranscript([
+    ...turn1,
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "hi" }],
+      api: "antigravity-acp",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      usage: {} as never,
+      stopReason: "stop",
+      timestamp: 3,
+    },
+    {
+      role: "system",
+      content: "",
+      sections: {
+        mcp_servers: null,
+        codemode: "<codemode>\nUpdated namespaces: docs\n</codemode>",
+      },
+      timestamp: 4,
+    },
+    { role: "user", content: "use docs", timestamp: 5 },
+  ]);
+  const piModeUpdate = extractTrailingSystemPromptUpdate(turn2CodemodeUpdate, {
+    omitPiToolSections: false,
+  });
+  assert.ok(piModeUpdate);
+  assert.match(piModeUpdate, /Removed system prompt section "mcp_servers"\./);
+  assert.match(piModeUpdate, /Updated system prompt section "codemode":/);
+  assert.match(piModeUpdate, /Updated namespaces: docs/);
+  assert.equal(
+    extractTrailingSystemPromptUpdate(turn2CodemodeUpdate, { omitPiToolSections: true }),
+    undefined,
+  );
+});
+
+test("sanitizeSurrogates strips lone UTF-16 surrogates across truncation and prompts while keeping valid emoji", () => {
+  const high = "\uD83D";
+  const low = "\uDE00";
+  const emoji = "😀";
+  assert.equal(sanitizeSurrogates(`ok ${emoji} ${high} mid ${low} end`), `ok ${emoji}  mid  end`);
+
+  // Cutting in the middle of a surrogate pair must not emit an unpaired surrogate.
+  const truncated = truncateHeadChars(`ab${emoji}cd`, 3);
+  assert.equal(truncated, "ab\n...[truncated]");
+
+  const prompt = extractTrailingUserPrompt(
+    asTranscript([{ role: "user", content: `hi ${emoji}${high} there`, timestamp: 1 }]),
+    { allowImages: false },
+  );
+  assert.deepEqual(prompt, [{ type: "text", text: `hi ${emoji} there` }]);
+
+  const seeded = buildSeededSessionPrompt(
+    asTranscript([
+      { role: "user", content: `prior ${low}`, timestamp: 1 },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: `ans ${high}` }],
+        api: "antigravity-acp",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        usage: {} as never,
+        stopReason: "stop",
+        timestamp: 2,
+      },
+      { role: "user", content: `/plan ${emoji}${high}`, timestamp: 3 },
+    ]),
+  );
+  assert.equal(seeded[0]?.type, "text");
+  if (seeded[0]?.type === "text") {
+    assert.equal(seeded[0].text, `/plan ${emoji}`);
+  }
+  assert.equal(seeded[1]?.type, "text");
+  if (seeded[1]?.type === "text") {
+    assert.equal(seeded[1].text.includes(high), false);
+    assert.equal(seeded[1].text.includes(low), false);
+  }
 });

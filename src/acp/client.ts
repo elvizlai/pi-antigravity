@@ -238,6 +238,9 @@ export class AgyAcpClient {
         );
       });
       this.#child.once("close", (code, signal) => {
+        if (!this.#closed) {
+          terminateProcessTree(this.#child.pid);
+        }
         const reason =
           code !== null
             ? `agy acp exited with code ${code}`
