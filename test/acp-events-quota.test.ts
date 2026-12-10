@@ -34,12 +34,36 @@ test("acpUpdateToActivity normalizes thought, text, context usage, locations, an
   assert.deepEqual(
     acpUpdateToActivity(
       {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "pondering" },
+        messageId: "step-1",
+      },
+      tools,
+    ),
+    { type: "thinking_delta", text: "pondering", messageId: "step-1" },
+  );
+
+  assert.deepEqual(
+    acpUpdateToActivity(
+      {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "answer" },
       },
       tools,
     ),
     { type: "text_delta", text: "answer" },
+  );
+
+  assert.deepEqual(
+    acpUpdateToActivity(
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "final" },
+        messageId: "step-2",
+      },
+      tools,
+    ),
+    { type: "text_delta", text: "final", messageId: "step-2" },
   );
 
   assert.deepEqual(
@@ -619,7 +643,7 @@ test("classifyAgyApiError routes transient banners to autoRetry and keeps auth/m
 
   const authExpired = classifyAgyApiError("Authentication expired. Please log back in.");
   assert.equal(authExpired.category, "auth");
-  assert.match(authExpired.message, /agy auth login/);
+  assert.match(authExpired.message, /agy login/);
 
   const modelUnavailable = classifyAgyApiError(
     "The requested model was not found, or your project does not have access to it.",

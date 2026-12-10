@@ -30,9 +30,9 @@ import {
   saveAgySettings,
 } from "../src/provider/settings.ts";
 
-test("parseAgyVersion and checkAgyBinary enforce >= 1.5.27 and cache per binary fingerprint", async () => {
+test("parseAgyVersion and checkAgyBinary enforce >= 1.5.28 and cache per binary fingerprint", async () => {
   resetAgyBinaryCache();
-  assert.equal(parseAgyVersion("agy version v1.5.27"), "1.5.27");
+  assert.equal(parseAgyVersion("agy version v1.5.28"), "1.5.28");
   assert.equal(parseAgyVersion("not-a-version"), undefined);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-bin-"));
@@ -41,22 +41,22 @@ test("parseAgyVersion and checkAgyBinary enforce >= 1.5.27 and cache per binary 
 
   try {
     await assert.rejects(
-      () => checkAgyBinary({ binaryPath: fakeBin, runner: async () => "agy 1.5.26" }),
+      () => checkAgyBinary({ binaryPath: fakeBin, runner: async () => "agy 1.5.27" }),
       (err: unknown) =>
         err instanceof AgyCompatibilityError &&
-        err.detectedVersion === "1.5.26" &&
-        err.minimumVersion === "1.5.27",
+        err.detectedVersion === "1.5.27" &&
+        err.minimumVersion === "1.5.28",
     );
 
     let runs = 0;
     const runner = async () => {
       runs += 1;
-      return "agy 1.5.27";
+      return "agy 1.5.28";
     };
     const info1 = await checkAgyBinary({ binaryPath: fakeBin, runner });
     const info2 = await checkAgyBinary({ binaryPath: fakeBin, runner });
-    assert.equal(info1.version, "1.5.27");
-    assert.equal(info2.version, "1.5.27");
+    assert.equal(info1.version, "1.5.28");
+    assert.equal(info2.version, "1.5.28");
     assert.equal(runs, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

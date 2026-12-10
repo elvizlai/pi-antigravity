@@ -505,15 +505,18 @@ export class AgyAcpClient {
     sessionId: string;
     cwd: string;
     mcpServers?: readonly AcpHttpMcpServer[];
+    messageId?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<AcpSessionResult> {
+    const messageId = options.messageId?.trim();
     const result = await this.#request<AcpSessionResult>(
       "session/fork",
       {
         sessionId: options.sessionId,
         cwd: options.cwd,
         mcpServers: options.mcpServers ?? [],
+        ...(messageId ? { _meta: { jetbrains: { air: { fork: { messageId } } } } } : {}),
       },
       { signal: options.signal, timeoutMs: options.timeoutMs },
     );

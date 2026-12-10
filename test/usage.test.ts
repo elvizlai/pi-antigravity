@@ -278,3 +278,65 @@ test("fetchAgyUsage invokes agy usage, surfaces errors, and honors AbortSignal",
   );
   assert.equal(checkCalled, false);
 });
+
+test("agy 1.5.28 omitted remaining_fraction buckets preserve unavailable status cleanly", () => {
+  const unavailableJson = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Models within this group: Gemini 4 Neon",
+            buckets: [
+              {
+                id: "gemini-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+                reset_time: "2026-11-28T02:49:01Z",
+              },
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remaining_fraction: 0.75,
+                reset_time: "2026-11-21T07:49:01Z",
+              },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            description: "Models within this group: Claude Opus 5.5",
+            buckets: [
+              {
+                id: "3p-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const report = parseAgyUsageJson(unavailableJson);
+  assert.equal(report.groups.length, 2);
+  assert.equal(report.groups[0]?.buckets.length, 2);
+  assert.equal(report.groups[0]?.buckets[0]?.remainingFraction, undefined);
+  assert.equal(report.groups[0]?.buckets[1]?.remainingFraction, 0.75);
+  assert.equal(report.groups[1]?.buckets.length, 1);
+  assert.equal(report.groups[1]?.buckets[0]?.remainingFraction, undefined);
+
+  const now = new Date("2026-11-21T07:24:01Z");
+  const rendered = formatAgyUsageReport(report, now).split("\n");
+  assert.equal(rendered[0], "Gemini Models");
+  assert.match(rendered[1] ?? "", /^ {2}5h limit:\s+\[█+░*\] 75% left · resets /);
+  assert.match(rendered[3] ?? "", /^ {2}Weekly limit:\s+quota info unavailable · resets /);
+  assert.equal(rendered[5], "Claude and GPT models");
+  assert.match(rendered[6] ?? "", /^ {2}5h limit:\s+quota info unavailable$/);
+
+  assert.equal(formatAgyUsageShort(report, "gemini-4-neon", now), "25m:75%");
+  assert.equal(formatAgyUsageShort(report, "claude-opus-5-5", now), "");
+});

@@ -7953,7 +7953,7 @@ test("streamSimple emits stopReason pending on start and runtime classifies agy 
     {
       banner: "⚠ Authentication expired. Please log back in.",
       retryable: false,
-      match: /agy auth login/,
+      match: /agy login/,
     },
     {
       banner: "⚠ The requested model was not found, or your project does not have access to it.",
@@ -8127,5 +8127,457 @@ test("Turn 2+ forwards mid-conversation codemode section updates only in acp:pi 
       await runtime.dispose();
       fs.rmSync(agentsDir, { recursive: true, force: true });
     }
+  }
+});
+
+test("agy 1.5.28 per-turn session/fork supports /fork, /tree rewinds, retry reuse, and -32602 fallback", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-perturn-agents-"));
+  const tmpSessionsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-perturn-jsonl-"));
+
+  try {
+    // 1. Runtime persists lastMessageId on completed turns, omits it on aborted turns,
+    // lazily per-turn forks on /tree rewind (both marker leaf & assistant leaf),
+    // reuses the forked session across transient autoRetry, and falls back to seeded
+    // newSession on -32602 without killing the warm single-process ACP server.
+    const persisted: AgyConversationState[] = [];
+    const forkCalls: Array<{ sessionId: string; messageId?: string }> = [];
+    const newCalls: string[] = [];
+    const prompts: Array<{ sessionId: string; text: string }> = [];
+    let forkSeq = 0;
+    let newSeq = 0;
+    let failNextForkPromptOnce = false;
+    let rejectForkWithInvalidParams = false;
+    let clientCreates = 0;
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      getToolMode: () => "native",
+      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+      onPersistedState: (s) => persisted.push(s),
+      createClient: () => {
+        clientCreates += 1;
+        let alive = true;
+        return {
+          get isAlive() {
+            return alive;
+          },
+          async initialize() {
+            return {
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { fork: {} } },
+            };
+          },
+          async newSession() {
+            newSeq += 1;
+            const id = `agy-new-${newSeq}`;
+            newCalls.push(id);
+            return { sessionId: id };
+          },
+          async resumeSession(opts) {
+            return { sessionId: opts.sessionId };
+          },
+          async forkSession(opts) {
+            forkCalls.push({ sessionId: opts.sessionId, messageId: opts.messageId });
+            if (rejectForkWithInvalidParams) {
+              throw Object.assign(
+                new Error('fork point message "step-2" is not a message of this agent'),
+                { code: ACP_INVALID_PARAMS_CODE },
+              );
+            }
+            forkSeq += 1;
+            return { sessionId: `agy-fork-${forkSeq}` };
+          },
+          async setConfigOption() {
+            return {};
+          },
+          cancelSession() {},
+          async closeSession() {},
+          async prompt(sid, blocks, opts) {
+            const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+            prompts.push({ sessionId: sid, text });
+            if (text === "abort-me") {
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_thought_chunk",
+                content: { type: "text", text: "partial thought" },
+                messageId: "step-aborted",
+              });
+              return { stopReason: "cancelled" };
+            }
+            if (failNextForkPromptOnce && sid.startsWith("agy-fork-")) {
+              failNextForkPromptOnce = false;
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_message_chunk",
+                content: {
+                  type: "text",
+                  text: "⚠ Our servers are experiencing high traffic right now, please try again.",
+                },
+              });
+              return { stopReason: "end_turn" };
+            }
+            const stepNum = prompts.length * 3;
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: "thinking" },
+              messageId: `step-${stepNum - 1}`,
+            });
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `reply:${sid}:${text}` },
+              messageId: `step-${stepNum}`,
+            });
+            return { stopReason: "end_turn" };
+          },
+          async dispose() {
+            alive = false;
+          },
+        };
+      },
+    });
+
+    const allEntries: Array<Record<string, unknown>> = [];
+    let branchEntries: Array<Record<string, unknown>> = [];
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-tree",
+      getBranchEntries: () => branchEntries as never,
+      getAllEntries: () => allEntries as never,
+      requireMatchingSessionId: () => true,
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      // Turn 1 -> persists lastMessageId = "step-3"
+      const u1Entry = { type: "message", id: "u1", parentId: null, message: { role: "user" } };
+      branchEntries = [u1Entry];
+      allEntries.push(u1Entry);
+      const t1 = await streamSimple(
+        testModel(),
+        makeTranscript([{ role: "user", content: "turn-1", timestamp: 1 }]),
+        { sessionId: "pi-tree" },
+      ).result();
+      assert.equal(t1.stopReason, "stop");
+      assert.equal(persisted[0]?.conversationId, "agy-new-1");
+      assert.equal(persisted[0]?.lastMessageId, "step-3");
+      const a1Entry = { type: "message", id: "a1", parentId: "u1", message: { role: "assistant" } };
+      const st1Entry = {
+        type: "custom",
+        id: "st1",
+        parentId: "a1",
+        customType: AGY_STATE_ENTRY_TYPE,
+        data: persisted[0],
+      };
+      allEntries.push(a1Entry, st1Entry);
+      branchEntries = [u1Entry, a1Entry, st1Entry];
+
+      // Turn 2 -> persists lastMessageId = "step-6"
+      const u2Entry = { type: "message", id: "u2", parentId: "st1", message: { role: "user" } };
+      allEntries.push(u2Entry);
+      branchEntries = [...branchEntries, u2Entry];
+      const t2 = await streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "turn-1", timestamp: 1 },
+          t1,
+          { role: "user", content: "turn-2", timestamp: 2 },
+        ]),
+        { sessionId: "pi-tree" },
+      ).result();
+      assert.equal(t2.stopReason, "stop");
+      assert.equal(persisted[1]?.lastMessageId, "step-6");
+      const a2Entry = { type: "message", id: "a2", parentId: "u2", message: { role: "assistant" } };
+      const st2Entry = {
+        type: "custom",
+        id: "st2",
+        parentId: "a2",
+        customType: AGY_STATE_ENTRY_TYPE,
+        data: persisted[1],
+      };
+      allEntries.push(a2Entry, st2Entry);
+      branchEntries = [...branchEntries, a2Entry, st2Entry];
+
+      // Aborted Turn 3 -> does NOT record lastMessageId
+      const t3Aborted = await streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "turn-1", timestamp: 1 },
+          t1,
+          { role: "user", content: "turn-2", timestamp: 2 },
+          t2,
+          { role: "user", content: "abort-me", timestamp: 3 },
+        ]),
+        { sessionId: "pi-tree" },
+      ).result();
+      assert.equal(t3Aborted.stopReason, "aborted");
+      assert.equal(persisted[2]?.turns, 3);
+      assert.equal(persisted[2]?.lastMessageId, undefined);
+
+      // /tree rewind to assistant leaf a1 (does NOT issue RPC during invalidateConversation)
+      await runtime.invalidateConversation();
+      assert.equal(forkCalls.length, 0);
+
+      // Next user message on rewound branch triggers lazy per-turn fork at step-3,
+      // fails transiently once, and Pi autoRetry reuses the SAME forked session (no duplicate fork).
+      const u2Alt = { type: "message", id: "u2-alt", parentId: "a1", message: { role: "user" } };
+      branchEntries = [u1Entry, a1Entry, u2Alt];
+      failNextForkPromptOnce = true;
+
+      const t2AltFail = await streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "turn-1", timestamp: 1 },
+          t1,
+          { role: "user", content: "turn-2-alt", timestamp: 4 },
+        ]),
+        { sessionId: "pi-tree" },
+      ).result();
+      assert.equal(t2AltFail.stopReason, "error");
+      assert.equal(forkCalls.length, 1);
+      assert.deepEqual(forkCalls[0], { sessionId: "agy-new-1", messageId: "step-3" });
+      // Forked prompt must NOT re-seed <conversation_history>.
+      assert.equal(prompts.at(-1)?.sessionId, "agy-fork-1");
+      assert.equal(prompts.at(-1)?.text, "turn-2-alt");
+
+      const t2AltRetry = await streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "turn-1", timestamp: 1 },
+          t1,
+          { role: "user", content: "turn-2-alt", timestamp: 4 },
+        ]),
+        { sessionId: "pi-tree" },
+      ).result();
+      assert.equal(t2AltRetry.stopReason, "stop");
+      assert.equal(forkCalls.length, 1, "transient retry must reuse already-forked session");
+      assert.equal(prompts.at(-1)?.sessionId, "agy-fork-1");
+      assert.equal(prompts.at(-1)?.text, "turn-2-alt");
+      assert.equal(persisted[3]?.conversationId, "agy-fork-1");
+      assert.equal(persisted[3]?.turns, 2);
+
+      // /tree rewind again, now server rejects fork with -32602 -> keep warm client and fall back to seeded newSession.
+      await runtime.invalidateConversation();
+      rejectForkWithInvalidParams = true;
+      branchEntries = [
+        u1Entry,
+        a1Entry,
+        st1Entry,
+        { ...u2Alt, id: "u2-fallback", parentId: "st1" },
+      ];
+      const t2Fallback = await streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "turn-1", timestamp: 1 },
+          t1,
+          { role: "user", content: "turn-2-fallback", timestamp: 5 },
+        ]),
+        { sessionId: "pi-tree" },
+      ).result();
+      assert.equal(t2Fallback.stopReason, "stop");
+      assert.equal(
+        clientCreates,
+        1,
+        "warm single-process client must survive -32602 fork fallback",
+      );
+      assert.equal(newCalls.length, 2);
+      assert.equal(prompts.at(-1)?.sessionId, "agy-new-2");
+      assert.match(prompts.at(-1)?.text ?? "", /<conversation_history>/);
+      assert.match(prompts.at(-1)?.text ?? "", /turn-2-fallback/);
+    } finally {
+      await runtime.dispose();
+    }
+
+    // 2. Cross-session /fork mid-conversation (parent advanced beyond st1) passes messageId through warmupClient
+    // and preserves lastMessageId in the forked session's persisted antigravity-state.
+    const parentSt1: AgyConversationState = {
+      version: 1,
+      kind: "conversation",
+      sessionId: "pi-parent",
+      conversationId: "agy-parent-1",
+      cwd: "/work",
+      turns: 1,
+      lastMessageId: "step-2",
+    };
+    const parentEntries = [
+      { type: "message", id: "u1", parentId: null, message: { role: "user" } },
+      { type: "message", id: "a1", parentId: "u1", message: { role: "assistant" } },
+      {
+        type: "custom",
+        id: "m1",
+        parentId: "a1",
+        customType: AGY_STATE_ENTRY_TYPE,
+        data: parentSt1,
+      },
+      { type: "message", id: "u2", parentId: "m1", message: { role: "user" } },
+      { type: "message", id: "a2", parentId: "u2", message: { role: "assistant" } },
+      {
+        type: "custom",
+        id: "m2",
+        parentId: "a2",
+        customType: AGY_STATE_ENTRY_TYPE,
+        data: { ...parentSt1, turns: 2, lastMessageId: "step-5" },
+      },
+    ];
+    const parentFile = path.join(tmpSessionsDir, "mid-fork-parent.jsonl");
+    fs.writeFileSync(
+      parentFile,
+      [{ type: "session", version: 3, id: "pi-parent", cwd: "/work" }, ...parentEntries]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n"),
+    );
+
+    const handlers = new Map<
+      string,
+      Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
+    >();
+    const childBranch: Array<Record<string, unknown>> = [...parentEntries.slice(0, 3)];
+    const seenForks: Array<{ sessionId: string; messageId?: string }> = [];
+    const seenChildPrompts: Array<{ sessionId: string; text: string }> = [];
+    let registeredProvider:
+      | { streamSimple: ReturnType<typeof createAntigravityStreamSimple> }
+      | undefined;
+
+    const mockPi = {
+      registerFlag() {},
+      getFlag: (name: string) => (name === "agy-tools" ? "agy" : undefined),
+      getAllTools: () => [
+        { name: "antigravity", description: "", parameters: {}, exposure: "model-only" },
+      ],
+      getActiveTools: () => [],
+      setActiveTools() {},
+      getCommands: () => [],
+      registerProvider(
+        _id: string,
+        config: { streamSimple: typeof createAntigravityStreamSimple },
+      ) {
+        registeredProvider = config as unknown as typeof registeredProvider;
+      },
+      registerTool() {},
+      registerEntryRenderer() {},
+      registerCommand() {},
+      on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+      appendEntry(customType: string, data: unknown) {
+        childBranch.push({
+          type: "custom",
+          id: `child-${childBranch.length + 1}`,
+          parentId: "m1",
+          customType,
+          data,
+        });
+      },
+    };
+    const mockCtx = {
+      hasUI: true,
+      cwd: "/work",
+      model: { provider: "antigravity", id: "gemini-4-hydrogen" },
+      sessionManager: {
+        getSessionId: () => "pi-mid-fork-child",
+        getBranch: () => childBranch,
+        getEntries: () => childBranch,
+      },
+      ui: {
+        theme: { fg: (_level: string, text: string) => text },
+        setStatus() {},
+        setWorkingMessage() {},
+        notify() {},
+      },
+    };
+
+    const ext = createAntigravityExtension({
+      fetchUsage: async () => ({ groups: [] }),
+      createRuntime: (deps) =>
+        new AgyRuntime({
+          ...deps,
+          agentsDir,
+          checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+          createClient: () => ({
+            isAlive: true,
+            async initialize() {
+              return {
+                protocolVersion: 1,
+                agentCapabilities: { sessionCapabilities: { fork: {} } },
+              };
+            },
+            async newSession() {
+              return { sessionId: "unexpected-new" };
+            },
+            async resumeSession(opts) {
+              return { sessionId: opts.sessionId };
+            },
+            async forkSession(opts) {
+              seenForks.push({ sessionId: opts.sessionId, messageId: opts.messageId });
+              return { sessionId: "agy-mid-forked-1" };
+            },
+            async setConfigOption() {
+              return {};
+            },
+            cancelSession() {},
+            async prompt(sid, blocks, opts) {
+              seenChildPrompts.push({
+                sessionId: sid,
+                text: blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n"),
+              });
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "child-ok" },
+                messageId: "step-5",
+              });
+              return { stopReason: "end_turn" };
+            },
+            async dispose() {},
+          }),
+        }),
+    });
+    ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+    for (const h of handlers.get("session_start") ?? []) {
+      await h({ type: "session_start", reason: "fork", previousSessionFile: parentFile }, mockCtx);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.deepEqual(seenForks, [{ sessionId: "agy-parent-1", messageId: "step-2" }]);
+    const forkedStateEntry = childBranch.at(-1) as { data?: AgyConversationState } | undefined;
+    assert.deepEqual(forkedStateEntry?.data, {
+      version: 1,
+      kind: "conversation",
+      sessionId: "pi-mid-fork-child",
+      conversationId: "agy-mid-forked-1",
+      cwd: "/work",
+      turns: 1,
+      lastMessageId: "step-2",
+    });
+
+    const childMsg = await registeredProvider!
+      .streamSimple(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "turn-1", timestamp: 1 },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "reply-1" }],
+            api: "antigravity-acp",
+            provider: "antigravity",
+            model: "gemini-4-hydrogen",
+            usage: {} as never,
+            stopReason: "stop",
+            timestamp: 2,
+          },
+          { role: "user", content: "edited turn-2", timestamp: 3 },
+        ]),
+        { sessionId: "pi-mid-fork-child" },
+      )
+      .result();
+    assert.equal(childMsg.stopReason, "stop");
+    assert.deepEqual(seenChildPrompts, [{ sessionId: "agy-mid-forked-1", text: "edited turn-2" }]);
+
+    for (const h of handlers.get("session_shutdown") ?? []) {
+      await h({ type: "session_shutdown" }, mockCtx);
+    }
+  } finally {
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+    fs.rmSync(tmpSessionsDir, { recursive: true, force: true });
   }
 });

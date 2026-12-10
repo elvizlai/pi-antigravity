@@ -193,7 +193,7 @@ test("AgyAcpClient aborts prompt via AbortSignal and kills process tree on dispo
   }
 });
 
-test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.27 is present)", async (t) => {
+test("Live agy acp initialize handshake (non-LLM smoke test when agy CLI >= 1.5.28 is present)", async (t) => {
   let binary: string;
   try {
     binary = getAgyBinary();
@@ -373,12 +373,22 @@ test("isAcpSessionNotFoundError, isAcpInvalidParamsError, and AgyAcpClient.forkS
       }
       if (msg.method === "session/fork") {
         const sid = msg.params?.sessionId;
+        const forkMeta = msg.params?._meta?.jetbrains?.air?.fork;
         if (sid === "src-ok") {
+          const messageId = forkMeta?.messageId;
+          if (messageId === "bogus-step") {
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32602, message: 'fork point message "bogus-step" is not a message of this agent' }
+            }) + "\\n");
+            return;
+          }
           process.stdout.write(JSON.stringify({
             jsonrpc: "2.0",
             id: msg.id,
             result: {
-              sessionId: "forked-1",
+              sessionId: messageId ? "forked-at-" + messageId : "forked-1",
               configOptions: [{ id: "mode", category: "mode", type: "select", currentValue: "default" }]
             }
           }) + "\\n");
@@ -427,6 +437,23 @@ test("isAcpSessionNotFoundError, isAcpInvalidParamsError, and AgyAcpClient.forkS
     const forked = await client.forkSession({ sessionId: "src-ok", cwd: process.cwd() });
     assert.equal(forked.sessionId, "forked-1");
     assert.equal(forked.configOptions?.[0]?.id, "mode");
+
+    const perTurnForked = await client.forkSession({
+      sessionId: "src-ok",
+      cwd: process.cwd(),
+      messageId: "step-2",
+    });
+    assert.equal(perTurnForked.sessionId, "forked-at-step-2");
+
+    await assert.rejects(
+      () =>
+        client.forkSession({
+          sessionId: "src-ok",
+          cwd: process.cwd(),
+          messageId: "bogus-step",
+        }),
+      (err: unknown) => isAcpInvalidParamsError(err),
+    );
 
     await assert.rejects(
       () => client.forkSession({ sessionId: "src-same", cwd: process.cwd() }),

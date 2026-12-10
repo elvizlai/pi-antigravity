@@ -10,6 +10,7 @@ export interface AgyConversationState {
   conversationId: string;
   cwd: string;
   turns: number;
+  lastMessageId?: string;
 }
 
 export interface AgyResetState {
@@ -36,15 +37,18 @@ export interface AgyForkCandidate {
   conversationId: string;
   cwd: string;
   turns: number;
+  lastMessageId?: string;
 }
 
 export interface AgyForkSource {
   conversationId: string;
   turns: number;
+  messageId?: string;
 }
 
 export type AgyBranchResolution =
   | { status: "active"; state: AgyConversationState }
+  | { status: "fork"; source: AgyForkSource }
   | { status: "reset" }
   | { status: "invalidated" }
   | { status: "none" };
@@ -84,6 +88,9 @@ export function parseAgyStateEntry(data: unknown): AgyPersistedState | undefined
   if (record.kind !== "conversation") return undefined;
   if (!isBoundedString(record.conversationId, 256)) return undefined;
   if (!Number.isSafeInteger(record.turns) || (record.turns as number) < 0) return undefined;
+  const lastMessageId = isBoundedString(record.lastMessageId, 256)
+    ? record.lastMessageId
+    : undefined;
 
   return {
     version: 1,
@@ -92,7 +99,81 @@ export function parseAgyStateEntry(data: unknown): AgyPersistedState | undefined
     conversationId: record.conversationId,
     cwd: record.cwd,
     turns: record.turns as number,
+    ...(lastMessageId ? { lastMessageId } : {}),
   };
+}
+
+/**
+ * Locate the unique `antigravity-state` entry written immediately after a
+ * finalized assistant leaf (allowing only non-context entries in between).
+ * Used when Pi `/tree` navigation or `/clone` lands on an assistant message
+ * whose `agent_end` state marker sits as its direct child.
+ */
+type ChildrenIndex = ReadonlyMap<string, readonly SessionEntryLike[]>;
+
+function buildChildrenIndex(entries: readonly SessionEntryLike[]): ChildrenIndex {
+  const childrenByParent = new Map<string, SessionEntryLike[]>();
+  for (const entry of entries) {
+    if (typeof entry.parentId !== "string" || entry.parentId.length === 0) continue;
+    let children = childrenByParent.get(entry.parentId);
+    if (!children) {
+      children = [];
+      childrenByParent.set(entry.parentId, children);
+    }
+    children.push(entry);
+  }
+  return childrenByParent;
+}
+
+/** Lazily build the parent -> children index at most once per resolution pass. */
+function lazyChildrenIndex(entries: readonly SessionEntryLike[]): () => ChildrenIndex {
+  let index: ChildrenIndex | undefined;
+  return () => {
+    index ??= buildChildrenIndex(entries);
+    return index;
+  };
+}
+
+function findTrailingAgyStateForLeaf(
+  leafId: string,
+  childrenByParent: ChildrenIndex,
+): { entry: SessionEntryLike; state: AgyPersistedState } | undefined {
+  let matched: { entry: SessionEntryLike; state: AgyPersistedState } | undefined;
+  const queue: string[] = [leafId];
+  const visited = new Set<string>(queue);
+  for (let i = 0; i < queue.length; i += 1) {
+    const parentId = queue[i];
+    const children = childrenByParent.get(parentId);
+    if (!children) continue;
+    for (const child of children) {
+      if (child.type === "custom" && child.customType === AGY_STATE_ENTRY_TYPE) {
+        const state = parseAgyStateEntry(child.data);
+        if (!state) continue;
+        if (state.kind === "reset") return undefined;
+        if (matched) {
+          const prev = matched.state;
+          if (
+            prev.kind !== "conversation" ||
+            prev.sessionId !== state.sessionId ||
+            prev.conversationId !== state.conversationId ||
+            prev.turns !== state.turns ||
+            prev.lastMessageId !== state.lastMessageId
+          ) {
+            return undefined;
+          }
+          continue;
+        }
+        matched = { entry: child, state };
+        continue;
+      }
+      if (!NON_CONTEXT_ENTRY_TYPES.has(child.type)) continue;
+      if (typeof child.id === "string" && child.id.length > 0 && !visited.has(child.id)) {
+        visited.add(child.id);
+        queue.push(child.id);
+      }
+    }
+  }
+  return matched;
 }
 
 function hasAdvancedConversationTurn(
@@ -132,6 +213,16 @@ function evaluateStateMarker(
     allEntries &&
     hasAdvancedConversationTurn(allEntries, sessionId, state.conversationId, state.turns)
   ) {
+    if (state.lastMessageId && state.turns > 0) {
+      return {
+        status: "fork",
+        source: {
+          conversationId: state.conversationId,
+          turns: state.turns,
+          messageId: state.lastMessageId,
+        },
+      };
+    }
     return { status: "invalidated" };
   }
   return { status: "active", state };
@@ -140,9 +231,10 @@ function evaluateStateMarker(
 /**
  * Resolve the ACP conversation state for the current Pi session branch.
  *
- * Forked sessions get a new `sessionId`, tree rewinds/compactions add
- * context-mutating entries or rewind past an already-advanced ACP turn,
- * and `/agy-reset` appends an explicit `reset` marker.
+ * Forked sessions get a new `sessionId`, tree rewinds past an already-advanced
+ * ACP turn return `fork` when `lastMessageId` is recorded (otherwise
+ * `invalidated`), compactions/foreign entries invalidate, and `/agy-reset`
+ * appends an explicit `reset` marker.
  */
 export function resolveAgyBranchState(
   sessionId: string,
@@ -150,6 +242,7 @@ export function resolveAgyBranchState(
   branchEntries: readonly SessionEntryLike[],
   allEntries?: readonly SessionEntryLike[],
 ): AgyBranchResolution {
+  const childrenIndex = allEntries ? lazyChildrenIndex(allEntries) : undefined;
   for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
     const entry = branchEntries[i];
     if (entry.type === "custom" && entry.customType === AGY_STATE_ENTRY_TYPE) {
@@ -163,6 +256,12 @@ export function resolveAgyBranchState(
       const role = entry.message?.role;
       if (role === "custom" || role === "system" || role === "user" || role === "bashExecution") {
         continue;
+      }
+      if (role === "assistant" && childrenIndex && typeof entry.id === "string" && entry.id) {
+        const trailing = findTrailingAgyStateForLeaf(entry.id, childrenIndex());
+        if (trailing) {
+          return evaluateStateMarker(trailing.state, sessionId, cwd, allEntries);
+        }
       }
       return { status: "invalidated" };
     }
@@ -184,17 +283,45 @@ export function resolveInTurnBranchState(
   cwd: string,
   branchEntries: readonly SessionEntryLike[],
   allEntries?: readonly SessionEntryLike[],
+  activeConversationId?: string,
 ): "ok" | "reset" | "invalidated" {
+  const childrenIndex = allEntries ? lazyChildrenIndex(allEntries) : undefined;
+  const classify = (state: AgyPersistedState): "ok" | "reset" | "invalidated" => {
+    const resolution = evaluateStateMarker(state, sessionId, cwd, allEntries);
+    if (resolution.status === "active") return "ok";
+    if (resolution.status === "fork") {
+      // When the in-flight turn already forked into a fresh ACP session, the
+      // historical marker's advanced turns belong to the parent conversation.
+      return activeConversationId && activeConversationId !== resolution.source.conversationId
+        ? "ok"
+        : "invalidated";
+    }
+    return resolution.status;
+  };
+
   for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
     const entry = branchEntries[i];
     if (entry.type === "custom" && entry.customType === AGY_STATE_ENTRY_TYPE) {
       const state = parseAgyStateEntry(entry.data);
       if (!state) continue;
-      const resolution = evaluateStateMarker(state, sessionId, cwd, allEntries);
-      return resolution.status === "active" ? "ok" : resolution.status;
+      return classify(state);
     }
 
-    if (entry.type === "custom_message" || entry.type === "message") continue;
+    if (entry.type === "custom_message") continue;
+    if (entry.type === "message") {
+      if (
+        entry.message?.role === "assistant" &&
+        childrenIndex &&
+        typeof entry.id === "string" &&
+        entry.id
+      ) {
+        const trailing = findTrailingAgyStateForLeaf(entry.id, childrenIndex());
+        if (trailing) {
+          return classify(trailing.state);
+        }
+      }
+      continue;
+    }
     if (!NON_CONTEXT_ENTRY_TYPES.has(entry.type)) {
       return "invalidated";
     }
@@ -203,9 +330,9 @@ export function resolveInTurnBranchState(
 }
 
 /**
- * Identify a fork candidate when a newly cloned Pi session's branch ends cleanly
- * on a valid parent `antigravity-state` conversation marker (`turns > 0`, same `cwd`)
- * with no trailing context-mutating entries.
+ * Identify a fork candidate when a newly cloned/forked Pi session's branch ends
+ * cleanly on a valid parent `antigravity-state` conversation marker (`turns > 0`,
+ * same `cwd`) with no trailing context-mutating entries.
  */
 export function findAgyForkCandidate(
   sessionId: string,
@@ -233,6 +360,7 @@ export function findAgyForkCandidate(
         conversationId: state.conversationId,
         cwd: state.cwd,
         turns: state.turns,
+        ...(state.lastMessageId ? { lastMessageId: state.lastMessageId } : {}),
       };
     }
 
@@ -323,9 +451,30 @@ export function verifyParentSessionForkable(
   return true;
 }
 
+function findTrailingAssistantLeafId(
+  branchEntries: readonly SessionEntryLike[],
+): string | undefined {
+  for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
+    const entry = branchEntries[i];
+    if (entry.type === "message" && entry.message?.role === "assistant") {
+      return typeof entry.id === "string" && entry.id.length > 0 ? entry.id : undefined;
+    }
+    if (!NON_CONTEXT_ENTRY_TYPES.has(entry.type)) {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Read `previousSessionFile` to confirm the cloned branch matches the
- * exact tip of the parent `agy` conversation before issuing `session/fork`.
+ * Resolve the forkable parent `agy` conversation for a newly cloned or forked
+ * Pi session:
+ * - When the branch ends on a parent `antigravity-state` carrying `lastMessageId`,
+ *   per-turn ACP `session/fork` (`_meta.jetbrains.air.fork`) can branch directly
+ *   after that turn even if the parent conversation later advanced.
+ * - Otherwise, reads `previousSessionFile` to either resolve a direct trailing
+ *   `antigravity-state` child of an assistant leaf (after `/tree` + `/clone`) or
+ *   verify exact parent-tip soundness for legacy markers without `lastMessageId`.
  */
 export async function resolveForkableParentAgyConversation(options: {
   sessionId: string;
@@ -337,8 +486,23 @@ export async function resolveForkableParentAgyConversation(options: {
   if (!options.previousSessionFile || options.signal?.aborted) {
     return undefined;
   }
-  const candidate = findAgyForkCandidate(options.sessionId, options.cwd, options.branchEntries);
-  if (!candidate) {
+  const directCandidate = findAgyForkCandidate(
+    options.sessionId,
+    options.cwd,
+    options.branchEntries,
+  );
+  if (directCandidate?.lastMessageId) {
+    return {
+      conversationId: directCandidate.conversationId,
+      turns: directCandidate.turns,
+      messageId: directCandidate.lastMessageId,
+    };
+  }
+
+  const trailingAssistantLeafId = directCandidate
+    ? undefined
+    : findTrailingAssistantLeafId(options.branchEntries);
+  if (!directCandidate && !trailingAssistantLeafId) {
     return undefined;
   }
 
@@ -385,6 +549,40 @@ export async function resolveForkableParentAgyConversation(options: {
     });
   }
 
+  let candidate = directCandidate;
+  if (!candidate && trailingAssistantLeafId) {
+    const trailing = findTrailingAgyStateForLeaf(
+      trailingAssistantLeafId,
+      buildChildrenIndex(parentEntries),
+    );
+    if (
+      trailing?.state.kind !== "conversation" ||
+      trailing.state.turns <= 0 ||
+      trailing.state.cwd !== options.cwd ||
+      trailing.state.sessionId === options.sessionId ||
+      typeof trailing.entry.id !== "string" ||
+      trailing.entry.id.length === 0
+    ) {
+      return undefined;
+    }
+    candidate = {
+      parentSessionId: trailing.state.sessionId,
+      markerEntryId: trailing.entry.id,
+      conversationId: trailing.state.conversationId,
+      cwd: trailing.state.cwd,
+      turns: trailing.state.turns,
+      ...(trailing.state.lastMessageId ? { lastMessageId: trailing.state.lastMessageId } : {}),
+    };
+    if (candidate.lastMessageId && parentHeaderId === candidate.parentSessionId) {
+      return {
+        conversationId: candidate.conversationId,
+        turns: candidate.turns,
+        messageId: candidate.lastMessageId,
+      };
+    }
+  }
+
+  if (!candidate) return undefined;
   return verifyParentSessionForkable(parentHeaderId, parentEntries, candidate)
     ? { conversationId: candidate.conversationId, turns: candidate.turns }
     : undefined;

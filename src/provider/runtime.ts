@@ -130,6 +130,7 @@ export interface AgyAcpClientLike {
     sessionId: string;
     cwd: string;
     mcpServers?: readonly AcpHttpMcpServer[];
+    messageId?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<AcpSessionResult>;
@@ -388,6 +389,8 @@ export class AgyRuntime {
   #configOptions: AgyAcpConfigOption[] | undefined;
   #turns = 0;
   #failedResumeIds = new Set<string>();
+  #failedForkKeys = new Set<string>();
+  #forkedFromKey: string | undefined;
   #skipHistorySeed = false;
   #lastQuotaError: string | undefined;
   #activeTurn: ActiveTurn | undefined;
@@ -446,6 +449,8 @@ export class AgyRuntime {
     this.#configOptions = undefined;
     this.#turns = 0;
     this.#failedResumeIds.clear();
+    this.#failedForkKeys.clear();
+    this.#forkedFromKey = undefined;
     this.#skipHistorySeed = false;
     this.#lastQuotaError = undefined;
     await this.dispose();
@@ -470,6 +475,8 @@ export class AgyRuntime {
     this.#configOptions = undefined;
     this.#turns = 0;
     this.#failedResumeIds.clear();
+    this.#failedForkKeys.clear();
+    this.#forkedFromKey = undefined;
     this.#skipHistorySeed = false;
   }
 
@@ -584,6 +591,7 @@ export class AgyRuntime {
           sessionId: source.conversationId,
           cwd: this.#deps.cwd,
           mcpServers,
+          ...(source.messageId ? { messageId: source.messageId } : {}),
           signal,
           timeoutMs,
         });
@@ -598,6 +606,8 @@ export class AgyRuntime {
         this.#turns = source.turns;
         this.#skipHistorySeed = false;
         this.#failedResumeIds.clear();
+        this.#failedForkKeys.clear();
+        this.#forkedFromKey = undefined;
         onForked?.({
           version: 1,
           kind: "conversation",
@@ -605,6 +615,7 @@ export class AgyRuntime {
           conversationId: forked.sessionId,
           cwd: this.#deps.cwd,
           turns: source.turns,
+          ...(source.messageId ? { lastMessageId: source.messageId } : {}),
         });
       } catch (err) {
         if (isFatalSessionSetupError(err, signal, client)) {
@@ -826,10 +837,41 @@ export class AgyRuntime {
         this.#piSessionId = params.piSessionId;
         this.#openedOnClient = resumed.sessionId;
         this.#configOptions = resumed.configOptions;
+        this.#forkedFromKey = undefined;
         if (markerTurns !== undefined) {
           this.#turns = samePrevious ? Math.max(this.#turns, markerTurns) : markerTurns;
         }
         return { sessionId: resumed.sessionId, configOptions: resumed.configOptions };
+      } catch (err) {
+        if (isFatalSessionSetupError(err, params.signal, client)) {
+          throw err;
+        }
+        return undefined;
+      }
+    };
+
+    const tryFork = async (
+      source: AgyForkSource,
+      forkKey: string,
+    ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[] } | undefined> => {
+      if (!client.forkSession) return undefined;
+      try {
+        if (params.mcpServers.length > 0) this.#mcpLoadedCatalogRevision = params.catalogRevision;
+        const forked = await client.forkSession({
+          sessionId: source.conversationId,
+          cwd: this.#deps.cwd,
+          mcpServers: params.mcpServers,
+          ...(source.messageId ? { messageId: source.messageId } : {}),
+          signal: params.signal,
+          timeoutMs: params.timeoutMs,
+        });
+        this.#conversationId = forked.sessionId;
+        this.#piSessionId = params.piSessionId;
+        this.#openedOnClient = forked.sessionId;
+        this.#configOptions = forked.configOptions;
+        this.#turns = source.turns;
+        this.#forkedFromKey = forkKey;
+        return { sessionId: forked.sessionId, configOptions: forked.configOptions };
       } catch (err) {
         if (isFatalSessionSetupError(err, params.signal, client)) {
           throw err;
@@ -845,6 +887,7 @@ export class AgyRuntime {
     }> => {
       this.#conversationId = undefined;
       this.#turns = 0;
+      this.#forkedFromKey = undefined;
       if (params.mcpServers.length > 0) this.#mcpLoadedCatalogRevision = params.catalogRevision;
       const created = await client.newSession({
         cwd: this.#deps.cwd,
@@ -870,6 +913,8 @@ export class AgyRuntime {
       this.#turns = 0;
       this.#skipHistorySeed = false;
       this.#failedResumeIds.clear();
+      this.#failedForkKeys.clear();
+      this.#forkedFromKey = undefined;
     }
 
     const inTurn =
@@ -882,6 +927,7 @@ export class AgyRuntime {
         this.#deps.cwd,
         params.branchEntries,
         params.allEntries,
+        inTurn.conversationId,
       );
       if (inTurnBranch === "ok") {
         this.#skipHistorySeed = false;
@@ -952,6 +998,48 @@ export class AgyRuntime {
         this.#failedResumeIds.add(markerId);
         this.#conversationId = undefined;
         this.#turns = 0;
+        break;
+      }
+
+      case "fork": {
+        this.#skipHistorySeed = false;
+        const forkKey = `${branchState.source.conversationId}:${branchState.source.messageId ?? ""}`;
+        if (
+          this.#openedOnClient &&
+          this.#client === client &&
+          this.#piSessionId === params.piSessionId &&
+          this.#forkedFromKey === forkKey
+        ) {
+          return {
+            sessionId: this.#openedOnClient,
+            configOptions: this.#configOptions,
+            reusedExisting: true,
+          };
+        }
+        if (!this.#failedForkKeys.has(forkKey)) {
+          if (this.#openedOnClient) {
+            await closeOpenedOnClient();
+          }
+          const forked = await tryFork(branchState.source, forkKey);
+          if (forked) return { ...forked, reusedExisting: false };
+          this.#failedForkKeys.add(forkKey);
+        }
+        if (
+          this.#openedOnClient &&
+          this.#client === client &&
+          this.#piSessionId === params.piSessionId &&
+          this.#turns === 0
+        ) {
+          return {
+            sessionId: this.#openedOnClient,
+            configOptions: this.#configOptions,
+            reusedExisting: true,
+          };
+        }
+        await closeOpenedOnClient();
+        this.#conversationId = undefined;
+        this.#turns = 0;
+        this.#forkedFromKey = undefined;
         break;
       }
 
@@ -1379,7 +1467,7 @@ export class AgyRuntime {
     formatApiError?: (message: string, afterToolActivity: boolean) => Error;
     onQuotaError?: (message: string) => void;
     onCancelled?: () => void;
-    onCompleted?: () => void;
+    onCompleted?: (lastMessageId?: string) => void;
     onUnhandledError?: (error: Error) => Error | void;
     onSettled?: () => void;
     onFinally?: () => Promise<void> | void;
@@ -1387,6 +1475,7 @@ export class AgyRuntime {
     const { client, sessionId, outboundPrompt, guard } = opts;
     const { controller, acpTools, quotaTracker, promptAbort, noteFirstResponse, isTimedOut } =
       guard;
+    let lastMessageId: string | undefined;
 
     try {
       const promptResult = await client.prompt(sessionId, outboundPrompt, {
@@ -1409,6 +1498,7 @@ export class AgyRuntime {
           noteFirstResponse();
 
           if (activity.type === "thinking_delta") {
+            if (activity.messageId) lastMessageId = activity.messageId;
             quotaTracker.noteThought();
             opts.onThinkingDelta?.(activity);
             controller.pushActivity(activity);
@@ -1416,6 +1506,7 @@ export class AgyRuntime {
           }
 
           if (activity.type === "text_delta") {
+            if (activity.messageId) lastMessageId = activity.messageId;
             opts.onBeforeTextDelta?.();
             quotaTracker.noteText(activity.text);
             opts.onTextDelta?.(activity);
@@ -1472,7 +1563,7 @@ export class AgyRuntime {
         return;
       }
 
-      opts.onCompleted?.();
+      opts.onCompleted?.(lastMessageId);
       controller.finish({
         status: "completed",
         stopReason: promptResult.stopReason,
@@ -1926,7 +2017,7 @@ export class AgyRuntime {
     });
 
     let turnRecorded = false;
-    const recordTurnState = (requireFirstResponse: boolean) => {
+    const recordTurnState = (requireFirstResponse: boolean, lastMessageId?: string) => {
       if (turnRecorded) return;
       if (requireFirstResponse && !isFirstResponseSeen()) return;
       turnRecorded = true;
@@ -1938,6 +2029,7 @@ export class AgyRuntime {
         conversationId: sessionId,
         cwd: this.#deps.cwd,
         turns: this.#turns,
+        ...(lastMessageId ? { lastMessageId } : {}),
       });
     };
 
@@ -2062,11 +2154,11 @@ export class AgyRuntime {
       onCancelled: () => {
         recordTurnState(true);
       },
-      onCompleted: () => {
+      onCompleted: (lastMessageId) => {
         // Materialize background native tool steps before settling so Pi renders their non-error state.
         flushBackgroundNativeTools();
         this.#lastQuotaError = undefined;
-        recordTurnState(false);
+        recordTurnState(false, lastMessageId);
       },
       onUnhandledError: (error) => {
         if (isAcpSessionNotFoundError(error) && !isFirstResponseSeen()) {

@@ -33,8 +33,8 @@ export interface AgyToolView {
 }
 
 export type AgyActivity =
-  | { type: "thinking_delta"; text: string }
-  | { type: "text_delta"; text: string }
+  | { type: "thinking_delta"; text: string; messageId?: string }
+  | { type: "text_delta"; text: string; messageId?: string }
   | { type: "context_usage"; usedTokens: number; sizeTokens: number }
   | {
       type: "tool_start";
@@ -275,12 +275,18 @@ export function acpUpdateToActivity(
     case "agent_message_chunk": {
       const content = asRecord(rec.content);
       const text = typeof content?.text === "string" ? content.text : undefined;
-      return text && text.length > 0 ? { type: "text_delta", text } : undefined;
+      if (!text || text.length === 0) return undefined;
+      const messageId = nonEmptyString(rec.messageId);
+      return messageId ? { type: "text_delta", text, messageId } : { type: "text_delta", text };
     }
     case "agent_thought_chunk": {
       const content = asRecord(rec.content);
       const text = typeof content?.text === "string" ? content.text : undefined;
-      return text && text.length > 0 ? { type: "thinking_delta", text } : undefined;
+      if (!text || text.length === 0) return undefined;
+      const messageId = nonEmptyString(rec.messageId);
+      return messageId
+        ? { type: "thinking_delta", text, messageId }
+        : { type: "thinking_delta", text };
     }
     case "usage_update": {
       const used = rec.used;

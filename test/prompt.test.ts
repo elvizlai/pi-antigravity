@@ -1363,3 +1363,224 @@ test("sanitizeSurrogates strips lone UTF-16 surrogates across truncation and pro
     assert.equal(seeded[1].text.includes(low), false);
   }
 });
+
+test("per-turn lastMessageId enables /fork and /tree rewind resolution while keeping legacy safety", async () => {
+  const parsed = parseAgyStateEntry({
+    version: 1,
+    kind: "conversation",
+    sessionId: "pi-1",
+    conversationId: "agy-1",
+    cwd: "/work",
+    turns: 1,
+    lastMessageId: "step-2",
+  });
+  assert.deepEqual(parsed, {
+    version: 1,
+    kind: "conversation",
+    sessionId: "pi-1",
+    conversationId: "agy-1",
+    cwd: "/work",
+    turns: 1,
+    lastMessageId: "step-2",
+  });
+
+  // Invalid lastMessageId is safely ignored rather than poisoning the state entry.
+  const parsedBadMsgId = parseAgyStateEntry({
+    version: 1,
+    kind: "conversation",
+    sessionId: "pi-1",
+    conversationId: "agy-1",
+    cwd: "/work",
+    turns: 1,
+    lastMessageId: "",
+  });
+  assert.equal(parsedBadMsgId?.kind, "conversation");
+  if (parsedBadMsgId?.kind === "conversation") {
+    assert.equal(parsedBadMsgId.lastMessageId, undefined);
+  }
+
+  const u1 = { type: "message", id: "u1", parentId: null, message: { role: "user" } };
+  const a1 = { type: "message", id: "a1", parentId: "u1", message: { role: "assistant" } };
+  const st1 = {
+    type: "custom",
+    id: "st1",
+    parentId: "a1",
+    customType: AGY_STATE_ENTRY_TYPE,
+    data: {
+      version: 1,
+      kind: "conversation",
+      sessionId: "pi-1",
+      conversationId: "agy-1",
+      cwd: "/work",
+      turns: 1,
+      lastMessageId: "step-2",
+    },
+  };
+  const u2 = { type: "message", id: "u2", parentId: "st1", message: { role: "user" } };
+  const a2 = { type: "message", id: "a2", parentId: "u2", message: { role: "assistant" } };
+  const st2 = {
+    type: "custom",
+    id: "st2",
+    parentId: "a2",
+    customType: AGY_STATE_ENTRY_TYPE,
+    data: {
+      version: 1,
+      kind: "conversation",
+      sessionId: "pi-1",
+      conversationId: "agy-1",
+      cwd: "/work",
+      turns: 2,
+      lastMessageId: "step-5",
+    },
+  };
+  const allEntries = [u1, a1, st1, u2, a2, st2];
+
+  // 1. /tree selecting user message u2 (newLeafId = u2.parentId = st1) + new user prompt u2'.
+  const u2Alt = { type: "message", id: "u2-alt", parentId: "st1", message: { role: "user" } };
+  assert.deepEqual(resolveAgyBranchState("pi-1", "/work", [u1, a1, st1, u2Alt], allEntries), {
+    status: "fork",
+    source: { conversationId: "agy-1", turns: 1, messageId: "step-2" },
+  });
+
+  // 2. /tree selecting assistant message a1 (st1 is a direct child in allEntries) + new user prompt.
+  const u2FromAssistant = {
+    type: "message",
+    id: "u2-from-a1",
+    parentId: "a1",
+    message: { role: "user" },
+  };
+  assert.deepEqual(resolveAgyBranchState("pi-1", "/work", [u1, a1, u2FromAssistant], allEntries), {
+    status: "fork",
+    source: { conversationId: "agy-1", turns: 1, messageId: "step-2" },
+  });
+
+  // 3. /tree selecting assistant message a1 when conversation never advanced beyond turn 1 -> active.
+  assert.deepEqual(
+    resolveAgyBranchState("pi-1", "/work", [u1, a1, u2FromAssistant], [u1, a1, st1]),
+    {
+      status: "active",
+      state: {
+        version: 1,
+        kind: "conversation",
+        sessionId: "pi-1",
+        conversationId: "agy-1",
+        cwd: "/work",
+        turns: 1,
+        lastMessageId: "step-2",
+      },
+    },
+  );
+
+  // 4. /tree selecting an intermediate toolCall assistant message (followed by toolResult, not st1) -> invalidated.
+  const a1Tool = { type: "message", id: "a1-tool", parentId: "u1", message: { role: "assistant" } };
+  const tr1 = { type: "message", id: "tr1", parentId: "a1-tool", message: { role: "toolResult" } };
+  const a1Final = {
+    type: "message",
+    id: "a1-final",
+    parentId: "tr1",
+    message: { role: "assistant" },
+  };
+  const st1AfterTool = { ...st1, parentId: "a1-final" };
+  assert.equal(
+    resolveAgyBranchState(
+      "pi-1",
+      "/work",
+      [u1, a1Tool, u2Alt],
+      [u1, a1Tool, tr1, a1Final, st1AfterTool],
+    ).status,
+    "invalidated",
+  );
+
+  // 5. /tree with branch_summary between a1 and new user message -> invalidated (must seed summary).
+  assert.equal(
+    resolveAgyBranchState(
+      "pi-1",
+      "/work",
+      [u1, a1, { type: "branch_summary", id: "bs1", parentId: "a1" }, u2Alt],
+      allEntries,
+    ).status,
+    "invalidated",
+  );
+
+  // 6. Mid-turn continuation after a /tree fork keeps the newly forked conversation valid,
+  // even if an earlier /agy-reset existed before a1 in the same session.
+  const reset0 = {
+    type: "custom",
+    id: "r0",
+    parentId: null,
+    customType: AGY_STATE_ENTRY_TYPE,
+    data: { version: 1, kind: "reset", sessionId: "pi-1", cwd: "/work" },
+  };
+  const u1AfterReset = { ...u1, parentId: "r0" };
+  const liveAssistant = {
+    type: "message",
+    id: "a2-live",
+    parentId: "u2-from-a1",
+    message: { role: "assistant" },
+  };
+  const liveToolResult = {
+    type: "message",
+    id: "tr2-live",
+    parentId: "a2-live",
+    message: { role: "toolResult" },
+  };
+  assert.equal(
+    resolveInTurnBranchState(
+      "pi-1",
+      "/work",
+      [reset0, u1AfterReset, a1, u2FromAssistant, liveAssistant, liveToolResult],
+      [reset0, u1AfterReset, a1, st1, u2, a2, st2],
+      "agy-forked-2",
+    ),
+    "ok",
+  );
+  // Same branch with the stale parent conversationId is still invalidated.
+  assert.equal(
+    resolveInTurnBranchState(
+      "pi-1",
+      "/work",
+      [reset0, u1AfterReset, a1, u2FromAssistant, liveAssistant, liveToolResult],
+      [reset0, u1AfterReset, a1, st1, u2, a2, st2],
+      "agy-1",
+    ),
+    "invalidated",
+  );
+
+  // 7. Cross-session /fork mid-conversation (parent advanced past st1) succeeds immediately with messageId.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-per-turn-fork-"));
+  try {
+    const parentFile = path.join(tmpDir, "parent.jsonl");
+    const header = { type: "session", version: 3, id: "pi-1", cwd: "/work" };
+    fs.writeFileSync(
+      parentFile,
+      [header, ...allEntries].map((entry) => JSON.stringify(entry)).join("\n"),
+    );
+
+    const forkedAtMarker = await resolveForkableParentAgyConversation({
+      sessionId: "pi-child-fork",
+      cwd: "/work",
+      branchEntries: [u1, a1, st1],
+      previousSessionFile: parentFile,
+    });
+    assert.deepEqual(forkedAtMarker, {
+      conversationId: "agy-1",
+      turns: 1,
+      messageId: "step-2",
+    });
+
+    // Cross-session /clone after /tree landing on assistant leaf a1 also resolves st1 from parentFile.
+    const clonedAtAssistant = await resolveForkableParentAgyConversation({
+      sessionId: "pi-child-clone-a1",
+      cwd: "/work",
+      branchEntries: [u1, a1],
+      previousSessionFile: parentFile,
+    });
+    assert.deepEqual(clonedAtAssistant, {
+      conversationId: "agy-1",
+      turns: 1,
+      messageId: "step-2",
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

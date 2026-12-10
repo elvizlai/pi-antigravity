@@ -21,7 +21,7 @@ export interface AgyUsageBucket {
   name: string;
   description?: string;
   window: string;
-  remainingFraction: number;
+  remainingFraction?: number;
   resetTime?: string;
 }
 
@@ -146,13 +146,14 @@ export function formatAgyUsageShort(
       )
     : [];
   const groups = matched.length > 0 ? matched : report.groups;
-  const byWindow = new Map<number, AgyUsageBucket>();
+  const byWindow = new Map<number, AgyUsageBucket & { remainingFraction: number }>();
   for (const group of groups) {
     for (const bucket of group.buckets) {
+      if (bucket.remainingFraction === undefined) continue;
       const rank = windowRank(bucket);
       const current = byWindow.get(rank);
       if (!current || bucket.remainingFraction < current.remainingFraction) {
-        byWindow.set(rank, bucket);
+        byWindow.set(rank, { ...bucket, remainingFraction: bucket.remainingFraction });
       }
     }
   }
@@ -175,8 +176,12 @@ export function formatAgyUsageShort(
 
 function formatBucket(bucket: AgyUsageBucket, now: Date): string {
   const label = `${usageWindowLabel(bucket)}:`.padEnd(LABEL_COLUMN);
-  const percent = remainingPercent(bucket.remainingFraction);
-  const parts = [`${usageBar(bucket.remainingFraction)} ${percent}% left`];
+  const parts =
+    bucket.remainingFraction === undefined
+      ? ["quota info unavailable"]
+      : [
+          `${usageBar(bucket.remainingFraction)} ${remainingPercent(bucket.remainingFraction)}% left`,
+        ];
   const reset = bucket.resetTime ? formatReset(bucket.resetTime, now) : undefined;
   if (reset) parts.push(`resets ${reset}`);
   return `  ${label}${parts.join(" · ")}`;
@@ -202,14 +207,14 @@ function parseBucket(value: unknown): AgyUsageBucket | undefined {
   if (!rec) return undefined;
   const id = asString(rec.id) ?? asString(rec.name);
   const name = asString(rec.name) ?? asString(rec.id);
+  if (!id || !name) return undefined;
   const remaining = asNumber(rec.remaining_fraction);
-  if (!id || !name || remaining === undefined) return undefined;
   return {
     id,
     name,
     description: asString(rec.description),
     window: asString(rec.window) ?? id,
-    remainingFraction: remaining,
+    ...(remaining !== undefined ? { remainingFraction: remaining } : {}),
     resetTime: asString(rec.reset_time),
   };
 }

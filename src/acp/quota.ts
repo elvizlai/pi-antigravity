@@ -145,7 +145,7 @@ export function classifyAgyApiError(message: string): ClassifiedAgyApiError {
   if (AUTH_EXPIRED_BANNER_REGEX.test(trimmed)) {
     return {
       category: "auth",
-      message: `${trimmed} Run \`agy auth login\` to sign in again.`,
+      message: `${trimmed} Run \`agy login\` to sign in again.`,
     };
   }
   if (MODEL_UNAVAILABLE_BANNER_REGEX.test(trimmed)) {
