@@ -1491,3 +1491,327 @@ test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged 
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
 });
+
+test("createAntigravityExtension dynamically gates native wrapper replay on active tools", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-subagent-gate-"));
+  const handlers = new Map<
+    string,
+    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
+  >();
+  let activeTools: string[] = ["read", "antigravity"];
+  let registeredProvider:
+    | { streamSimple: ReturnType<typeof createAntigravityStreamSimple> }
+    | undefined;
+  let promptSeq = 0;
+
+  const mockPi = {
+    registerFlag() {},
+    getFlag: () => undefined,
+    getAllTools: () => [{ name: "read", description: "Read", parameters: {} }],
+    getActiveTools: () => [...activeTools],
+    setActiveTools(next: string[]) {
+      activeTools = [...next];
+    },
+    getCommands: () => [],
+    registerProvider(_id: string, config: typeof registeredProvider) {
+      registeredProvider = config;
+    },
+    registerTool() {},
+    registerEntryRenderer() {},
+    registerCommand() {},
+    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    appendEntry() {},
+  };
+
+  const mockCtx = {
+    hasUI: false,
+    cwd: os.tmpdir(),
+    model: { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text"] },
+    sessionManager: {
+      getSessionId: () => "pi-subagent-gate",
+      getBranch: () => [],
+      getEntries: () => [],
+    },
+    ui: { theme: { fg: (_l: string, t: string) => t }, setStatus() {}, notify() {} },
+  };
+
+  const ext = createAntigravityExtension({
+    fetchUsage: async () => ({ groups: [] }),
+    createRuntime: (deps) =>
+      new AgyRuntime({
+        ...deps,
+        agentsDir,
+        checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
+        createClient: () => ({
+          isAlive: true,
+          async initialize() {
+            return { protocolVersion: 1 };
+          },
+          async newSession() {
+            return { sessionId: "gate-sess" };
+          },
+          async resumeSession() {
+            return { sessionId: "gate-sess" };
+          },
+          async setConfigOption() {
+            return {};
+          },
+          cancelSession() {},
+          async prompt(_sid, _blocks, opts) {
+            promptSeq += 1;
+            const callId = `native-${promptSeq}`;
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call",
+              toolCallId: callId,
+              title: "hindsight_search_pages",
+              status: "in_progress",
+            });
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call_update",
+              toolCallId: callId,
+              status: "completed",
+              rawOutput: { content: [{ type: "text", text: "page hit" }] },
+            });
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `reply-${promptSeq}` },
+            });
+            return { stopReason: "end_turn" };
+          },
+          async dispose() {},
+        }),
+      }),
+  });
+
+  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+  try {
+    for (const handler of handlers.get("session_start") ?? []) {
+      await handler({ reason: "startup" }, mockCtx);
+    }
+    const streamSimple = registeredProvider?.streamSimple;
+    assert.ok(streamSimple);
+
+    // Simulate pi-subagents restricting active tools and stripping `antigravity`.
+    mockPi.setActiveTools(["read"]);
+    const m1 = await streamSimple(
+      testModel(),
+      makeTranscript([{ role: "user", content: "turn 1", timestamp: 1 }]),
+      { sessionId: "pi-subagent-gate" },
+    ).result();
+    assert.equal(m1.stopReason, "stop");
+    assert.deepEqual(
+      m1.content.filter((b) => b.type === "toolCall"),
+      [],
+    );
+
+    // Re-enabling `antigravity` restores wrapper replay.
+    mockPi.setActiveTools(["read", "antigravity"]);
+    const m2 = await streamSimple(
+      testModel(),
+      makeTranscript([
+        { role: "user", content: "turn 1", timestamp: 1 },
+        m1,
+        { role: "user", content: "turn 2", timestamp: 2 },
+      ]),
+      { sessionId: "pi-subagent-gate" },
+    ).result();
+    assert.equal(m2.stopReason, "toolUse");
+    const calls = m2.content.filter((b) => b.type === "toolCall");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.name, "antigravity");
+  } finally {
+    for (const handler of handlers.get("session_shutdown") ?? []) {
+      await handler({}, mockCtx);
+    }
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("session_shutdown keeps HTTP bridge alive for client DELETE /mcp until runtime dispose finishes", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-shutdown-order-"));
+  const flagValues = new Map<string, unknown>([["agy-tools", "pi"]]);
+  const handlers = new Map<
+    string,
+    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
+  >();
+  let registeredProvider:
+    | { streamSimple: ReturnType<typeof createAntigravityStreamSimple> }
+    | undefined;
+  let capturedBridge: AgyPiBridge | undefined;
+  let capturedToken = "";
+  let releaseDispose: (() => void) | undefined;
+  let releasePrompt: (() => void) | undefined;
+  let enterPrompt: (() => void) | undefined;
+  let enterDispose: (() => void) | undefined;
+  const promptEntered = new Promise<void>((resolve) => {
+    enterPrompt = resolve;
+  });
+  const disposeEntered = new Promise<void>((resolve) => {
+    enterDispose = resolve;
+  });
+
+  const mockPi = {
+    registerFlag() {},
+    getFlag: (name: string) => flagValues.get(name),
+    getAllTools: () => [{ name: "read", description: "Read", parameters: {} }],
+    getActiveTools: () => ["read", "antigravity"],
+    setActiveTools() {},
+    getCommands: () => [],
+    registerProvider(_id: string, config: typeof registeredProvider) {
+      registeredProvider = config;
+    },
+    registerTool() {},
+    registerEntryRenderer() {},
+    registerCommand() {},
+    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+    },
+    appendEntry() {},
+  };
+
+  const mockCtx = {
+    hasUI: false,
+    cwd: os.tmpdir(),
+    model: { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text"] },
+    sessionManager: {
+      getSessionId: () => "pi-shutdown-order",
+      getBranch: () => [],
+      getEntries: () => [],
+    },
+    ui: { theme: { fg: (_l: string, t: string) => t }, setStatus() {}, notify() {} },
+  };
+
+  const ext = createAntigravityExtension({
+    fetchUsage: async () => ({ groups: [] }),
+    createRuntime: (deps) => {
+      capturedBridge = deps.bridge;
+      capturedToken = deps.bridgeToken ?? "";
+      return new AgyRuntime({
+        ...deps,
+        agentsDir,
+        checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
+        createClient: () => ({
+          isAlive: true,
+          async initialize() {
+            return { protocolVersion: 1 };
+          },
+          async newSession() {
+            return { sessionId: "shutdown-order-sess" };
+          },
+          async resumeSession() {
+            return { sessionId: "shutdown-order-sess" };
+          },
+          async setConfigOption() {
+            return {};
+          },
+          cancelSession() {
+            releasePrompt?.();
+          },
+          async prompt(_sid, _blocks, opts) {
+            enterPrompt?.();
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-so-1",
+              name: "pi__read",
+              title: "pi__read",
+              status: "in_progress",
+            });
+            await new Promise<void>((resolve) => {
+              releasePrompt = resolve;
+            });
+            return { stopReason: "cancelled" };
+          },
+          async dispose() {
+            enterDispose?.();
+            await new Promise<void>((resolve) => {
+              releaseDispose = resolve;
+            });
+          },
+        }),
+      });
+    },
+  });
+
+  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+  let shutDownStarted = false;
+  try {
+    for (const handler of handlers.get("before_agent_start") ?? []) {
+      await handler({ systemPromptOptions: { skills: [] } }, mockCtx);
+    }
+    const streamSimple = registeredProvider?.streamSimple;
+    assert.ok(streamSimple);
+
+    // Kick off a turn, wait until runtime owns the bridge handler, then fire an in-flight bridged tool call.
+    const turnPromise = streamSimple(
+      testModel(),
+      makeTranscript([{ role: "user", content: "read", timestamp: 1 }]),
+      { sessionId: "pi-shutdown-order" },
+    ).result();
+
+    await promptEntered;
+    const bridgeUrl = capturedBridge?.url;
+    assert.ok(bridgeUrl);
+
+    const inflightBridgeCall = fetch(bridgeUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-pi-bridge-token": capturedToken,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "pi__read", arguments: { path: "README.md" } },
+      }),
+    });
+
+    while (capturedBridge?.pendingCount !== 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    shutDownStarted = true;
+    const shutdownPromise = Promise.all(
+      (handlers.get("session_shutdown") ?? []).map((handler) => handler({}, mockCtx)),
+    );
+
+    // Bridged HTTP call must unblock immediately with isError: true when shutdown starts.
+    const bridgeCallRes = await inflightBridgeCall;
+    assert.equal(bridgeCallRes.status, 200);
+    const bridgeCallJson = (await bridgeCallRes.json()) as { result?: { isError?: boolean } };
+    assert.equal(bridgeCallJson.result?.isError, true);
+
+    await disposeEntered;
+    assert.equal(capturedBridge?.running, true);
+
+    // Simulated agy ACP shutdown sending DELETE /mcp while client.dispose() is still closing.
+    const deleteRes = await fetch(bridgeUrl, {
+      method: "DELETE",
+      headers: { "x-pi-bridge-token": capturedToken },
+    });
+    assert.equal(deleteRes.status, 204);
+    assert.equal(capturedBridge?.running, true);
+
+    releaseDispose?.();
+    await shutdownPromise;
+    await turnPromise.catch(() => {});
+    assert.equal(capturedBridge?.running, false);
+  } finally {
+    releasePrompt?.();
+    releaseDispose?.();
+    if (!shutDownStarted) {
+      for (const handler of handlers.get("session_shutdown") ?? []) {
+        await handler({}, mockCtx);
+      }
+    }
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});

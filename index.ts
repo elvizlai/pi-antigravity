@@ -340,6 +340,8 @@ export function createAntigravityExtension(
         getExecutionMode: () => executionMode,
         isHostHindsightActive: () =>
           isShutdown() ? false : hasHostHindsightTools(pi.getAllTools()),
+        isWrapperToolActive: () =>
+          isShutdown() ? false : pi.getActiveTools().includes(WRAPPER_TOOL_NAME),
         sandbox,
         extraDirs,
         firstResponseTimeoutMs: savedSettings.firstResponseTimeoutMs,
@@ -938,7 +940,14 @@ export function createAntigravityExtension(
       pendingState = undefined;
       const currentRuntime = runtime;
       runtime = undefined;
-      await Promise.all([trackDispose(currentRuntime), ...pendingDisposals, stopBridge()]);
+      bridge.cancelPendingCalls(
+        "antigravity: pi session shut down while the tool call was pending.",
+      );
+      try {
+        await Promise.all([trackDispose(currentRuntime), ...pendingDisposals]);
+      } finally {
+        await stopBridge();
+      }
     });
   };
 }

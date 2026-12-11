@@ -1521,6 +1521,7 @@ export class AgyRuntime {
     };
 
     const flushBackgroundNativeTools = () => {
+      const canReplay = this.#deps.isWrapperToolActive?.() ?? true;
       for (const [callId, tool] of acpTools.entries()) {
         if (
           tool.status !== "in_progress" ||
@@ -1542,7 +1543,9 @@ export class AgyRuntime {
           output: tool.output ?? BACKGROUND_ACP_TOOL_MESSAGE,
         };
         setWorkingStatus(workingTracker.onActivity(doneActivity));
-        controller.pushActivity(doneActivity);
+        if (canReplay) {
+          controller.pushActivity(doneActivity);
+        }
       }
     };
 
@@ -1600,7 +1603,9 @@ export class AgyRuntime {
         quotaTracker.noteToolActivity();
         if (!isBridgedMcpTool(activity, bridgeServerName)) {
           setWorkingStatus(workingTracker.onActivity(activity));
-          controller.pushActivity(activity);
+          if (activity.type === "tool_start" || (this.#deps.isWrapperToolActive?.() ?? true)) {
+            controller.pushActivity(activity);
+          }
         }
         notifyAckWaiters();
         if (hasActiveAcpTools()) {

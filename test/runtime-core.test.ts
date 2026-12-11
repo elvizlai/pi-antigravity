@@ -2144,3 +2144,209 @@ test("runtime syncs config_option_update without disarming watchdog and re-appli
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
 });
+
+test("AgyRuntime suppresses native tool replay when wrapper tool is inactive while keeping working status", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-nowrapper-"));
+  const workingStatuses: Array<string | undefined> = [];
+  const replayStore = new AgyReplayStore();
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    getToolMode: () => "pi",
+    isWrapperToolActive: () => false,
+    onWorkingStatus: (msg) => workingStatuses.push(msg),
+    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.29" }),
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        return { sessionId: "no-wrapper-sess" };
+      },
+      async resumeSession() {
+        return { sessionId: "no-wrapper-sess" };
+      },
+      async setConfigOption() {
+        return {};
+      },
+      cancelSession() {},
+      async prompt(_sid, _blocks, opts) {
+        // 1. Native completed tool
+        opts?.onUpdate?.({
+          sessionUpdate: "tool_call",
+          toolCallId: "native-ok",
+          title: "hindsight search",
+          kind: "search",
+          status: "in_progress",
+        });
+        opts?.onUpdate?.({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "native-ok",
+          status: "completed",
+          rawOutput: { content: [{ type: "text", text: "memory hit" }] },
+        });
+        // 2. Native failed tool
+        opts?.onUpdate?.({
+          sessionUpdate: "tool_call",
+          toolCallId: "native-err",
+          title: "hindsight read",
+          status: "in_progress",
+        });
+        opts?.onUpdate?.({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "native-err",
+          status: "failed",
+          rawOutput: { content: [{ type: "text", text: "missing page" }] },
+        });
+        // 3. Background in-progress native tool flushed when text arrives
+        opts?.onUpdate?.({
+          sessionUpdate: "tool_call",
+          toolCallId: "native-bg",
+          title: "background task",
+          status: "in_progress",
+        });
+        opts?.onUpdate?.({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "answered without wrapper" },
+        });
+        return { stopReason: "end_turn" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-nowrapper",
+    getBranchEntries: () => [],
+    replayStore,
+  });
+
+  try {
+    const result = await streamSimple(
+      testModel(),
+      makeTranscript([{ role: "user", content: "hi", timestamp: 1 }]),
+      { sessionId: "pi-nowrapper" },
+    ).result();
+
+    assert.equal(result.stopReason, "stop");
+    assert.deepEqual(
+      result.content.filter((b) => b.type === "toolCall"),
+      [],
+    );
+    assert.deepEqual(
+      result.content.filter((b) => b.type === "text").map((b) => b.text),
+      ["answered without wrapper"],
+    );
+    assert.ok(
+      workingStatuses.some(
+        (s) => s?.includes("hindsight search") || s?.includes("background task"),
+      ),
+    );
+    replayStore.clear();
+  } finally {
+    await runtime.dispose();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("AgyRuntime emits only bridged toolCall when wrapper tool is inactive", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-nowrapper-bridge-"));
+  const bridge = new AgyPiBridge("pi-nowrapper-test");
+  bridge.setToolSource(() => [{ name: "read", description: "Read", parameters: {} }]);
+  bridge.refreshTools();
+  await bridge.start();
+  let releasePrompt: (() => void) | undefined;
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    bridge,
+    bridgeToken: "tok-nw",
+    getToolMode: () => "pi",
+    isWrapperToolActive: () => false,
+    checkBinary: async () => ({ binary: "/bin/agy", version: "1.5.29" }),
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        return { sessionId: "nw-bridge-sess" };
+      },
+      async resumeSession() {
+        return { sessionId: "nw-bridge-sess" };
+      },
+      async setConfigOption() {
+        return {};
+      },
+      cancelSession() {
+        releasePrompt?.();
+      },
+      async prompt(_sid, _blocks, opts) {
+        // Native tool completes first
+        opts?.onUpdate?.({
+          sessionUpdate: "tool_call",
+          toolCallId: "native-1",
+          title: "call_mcp_tool(hindsight)",
+          status: "in_progress",
+        });
+        opts?.onUpdate?.({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "native-1",
+          status: "completed",
+          rawOutput: { content: [{ type: "text", text: "ok" }] },
+        });
+        // Then bridged tool call
+        opts?.onUpdate?.({
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-bridged-1",
+          name: "pi__read",
+          title: "pi__read",
+          status: "in_progress",
+        });
+        void fetch(bridge.url!, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-pi-bridge-token": "tok-nw" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "pi__read", arguments: { path: "README.md" } },
+          }),
+        }).catch(() => {});
+        await new Promise<void>((resolve) => {
+          releasePrompt = resolve;
+        });
+        return { stopReason: "cancelled" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-nw-bridge",
+    getBranchEntries: () => [],
+    replayStore: new AgyReplayStore(),
+  });
+
+  try {
+    const wave = await streamSimple(
+      testModel(),
+      makeTranscript([{ role: "user", content: "read", timestamp: 1 }]),
+      { sessionId: "pi-nw-bridge" },
+    ).result();
+    assert.equal(wave.stopReason, "toolUse");
+    const calls = wave.content.filter((b) => b.type === "toolCall");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.name, "read");
+  } finally {
+    releasePrompt?.();
+    await runtime.dispose();
+    await bridge.close();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});

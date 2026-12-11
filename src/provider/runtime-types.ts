@@ -129,6 +129,7 @@ export interface AgyRuntimeDeps {
   getToolMode?: () => AgyToolMode;
   getExecutionMode?: () => AgyExecutionMode;
   isHostHindsightActive?: () => boolean;
+  isWrapperToolActive?: () => boolean;
   sandbox?: boolean;
   extraDirs?: readonly string[];
   binaryPath?: string;
