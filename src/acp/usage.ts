@@ -22,6 +22,7 @@ export interface AgyUsageBucket {
   description?: string;
   window: string;
   remainingFraction?: number;
+  remainingAmount?: number;
   resetTime?: string;
 }
 
@@ -129,6 +130,22 @@ export function formatReset(iso: string, now: Date = new Date()): string | undef
   return `${time} on ${reset.getDate()} ${reset.toLocaleDateString("en-US", { month: "short" })}`;
 }
 
+function isMoreConstrained(candidate: AgyUsageBucket, current: AgyUsageBucket): boolean {
+  if (candidate.remainingFraction !== undefined && current.remainingFraction !== undefined) {
+    return candidate.remainingFraction < current.remainingFraction;
+  }
+  if (candidate.remainingAmount !== undefined && current.remainingAmount !== undefined) {
+    return candidate.remainingAmount < current.remainingAmount;
+  }
+  if (candidate.remainingAmount !== undefined && current.remainingFraction !== undefined) {
+    return candidate.remainingAmount <= 0 && current.remainingFraction > 0;
+  }
+  if (candidate.remainingFraction !== undefined && current.remainingAmount !== undefined) {
+    return !(current.remainingAmount <= 0 && candidate.remainingFraction > 0);
+  }
+  return false;
+}
+
 /**
  * Compact one-line quota summary for the Pi status bar (e.g. `25m:88% · 7d:96%`).
  * Filters by active model group when `modelId` matches, otherwise takes worst per window.
@@ -146,14 +163,14 @@ export function formatAgyUsageShort(
       )
     : [];
   const groups = matched.length > 0 ? matched : report.groups;
-  const byWindow = new Map<number, AgyUsageBucket & { remainingFraction: number }>();
+  const byWindow = new Map<number, AgyUsageBucket>();
   for (const group of groups) {
     for (const bucket of group.buckets) {
-      if (bucket.remainingFraction === undefined) continue;
+      if (bucket.remainingFraction === undefined && bucket.remainingAmount === undefined) continue;
       const rank = windowRank(bucket);
       const current = byWindow.get(rank);
-      if (!current || bucket.remainingFraction < current.remainingFraction) {
-        byWindow.set(rank, { ...bucket, remainingFraction: bucket.remainingFraction });
+      if (!current || isMoreConstrained(bucket, current)) {
+        byWindow.set(rank, bucket);
       }
     }
   }
@@ -161,15 +178,21 @@ export function formatAgyUsageShort(
     .sort((a, b) => a[0] - b[0])
     .slice(0, 2)
     .map(([rank, bucket]) => {
-      const fraction = bucket.remainingFraction;
-      const percent = `${remainingPercent(fraction)}%`;
       const windowHours = WINDOW_HOURS[rank];
       const left = (new Date(bucket.resetTime ?? "").getTime() - now.getTime()) / 3_600_000;
       const timed = windowHours !== undefined && left > 0;
-      const text = timed ? `${formatCountdown(left)}:${percent}` : `${bucket.window} ${percent}`;
-      if (fraction < 0.1) return paint?.("error", text) ?? text;
-      if (timed && fraction < left / windowHours) return paint?.("warning", text) ?? text;
-      return text;
+      if (bucket.remainingFraction !== undefined) {
+        const fraction = bucket.remainingFraction;
+        const percent = `${remainingPercent(fraction)}%`;
+        const text = timed ? `${formatCountdown(left)}:${percent}` : `${bucket.window} ${percent}`;
+        if (fraction < 0.1) return paint?.("error", text) ?? text;
+        if (timed && fraction < left / windowHours) return paint?.("warning", text) ?? text;
+        return text;
+      }
+      const amount = bucket.remainingAmount ?? 0;
+      const label = `${amount} left`;
+      const text = timed ? `${formatCountdown(left)}:${label}` : `${bucket.window} ${label}`;
+      return amount <= 0 ? (paint?.("error", text) ?? text) : text;
     })
     .join(" · ");
 }
@@ -177,11 +200,13 @@ export function formatAgyUsageShort(
 function formatBucket(bucket: AgyUsageBucket, now: Date): string {
   const label = `${usageWindowLabel(bucket)}:`.padEnd(LABEL_COLUMN);
   const parts =
-    bucket.remainingFraction === undefined
-      ? ["quota info unavailable"]
-      : [
+    bucket.remainingFraction !== undefined
+      ? [
           `${usageBar(bucket.remainingFraction)} ${remainingPercent(bucket.remainingFraction)}% left`,
-        ];
+        ]
+      : bucket.remainingAmount !== undefined
+        ? [`${bucket.remainingAmount} remaining`]
+        : ["quota info unavailable"];
   const reset = bucket.resetTime ? formatReset(bucket.resetTime, now) : undefined;
   if (reset) parts.push(`resets ${reset}`);
   return `  ${label}${parts.join(" · ")}`;
@@ -208,15 +233,28 @@ function parseBucket(value: unknown): AgyUsageBucket | undefined {
   const id = asString(rec.id) ?? asString(rec.name);
   const name = asString(rec.name) ?? asString(rec.id);
   if (!id || !name) return undefined;
-  const remaining = asNumber(rec.remaining_fraction);
+  const remainingFraction = asNumber(rec.remaining_fraction);
+  const rawAmount = asNumber(rec.remaining_amount);
+  const remainingAmount =
+    rawAmount !== undefined && rawAmount >= 0 ? Math.trunc(rawAmount) : undefined;
   return {
     id,
     name,
     description: asString(rec.description),
     window: asString(rec.window) ?? id,
-    ...(remaining !== undefined ? { remainingFraction: remaining } : {}),
+    ...(remainingFraction !== undefined ? { remainingFraction } : {}),
+    ...(remainingAmount !== undefined ? { remainingAmount } : {}),
     resetTime: asString(rec.reset_time),
   };
+}
+
+/** Capped exponential backoff delay for consecutive background quota refresh failures. */
+export function computeUsageErrorBackoffMs(
+  failures: number,
+  baseMs = 60_000,
+  maxMs = 15 * 60_000,
+): number {
+  return Math.min(maxMs, baseMs * 2 ** Math.max(0, failures - 1));
 }
 
 function parseGroup(value: unknown): AgyUsageGroup | undefined {

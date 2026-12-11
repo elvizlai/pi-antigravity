@@ -3,8 +3,10 @@ import {
   type AgyActivity,
   type AgyToolView,
   acpUpdateToActivity,
+  extractAcpConfigOptionUpdate,
   normalizeAcpPromptUsage,
 } from "../acp/events.ts";
+import type { AgyAcpConfigOption } from "../acp/models.ts";
 import { AgyQuotaTurnTracker, classifyAgyApiError, isAgyQuotaError } from "../acp/quota.ts";
 import { isAbortError } from "../acp/shared.ts";
 import {
@@ -112,6 +114,7 @@ export async function runWatchedPromptTurn(opts: {
   onBeforeTextDelta?: () => void;
   onTextDelta?: (activity: Extract<AgyActivity, { type: "text_delta" }>) => void;
   onToolActivity?: (activity: AgyToolActivity) => void;
+  onConfigOptionsUpdate?: (configOptions: AgyAcpConfigOption[]) => void;
   onBeforeExit?: () => void;
   onPartialProgress?: () => void;
   formatApiError?: (message: string, afterToolActivity: boolean) => Error;
@@ -131,6 +134,11 @@ export async function runWatchedPromptTurn(opts: {
       signal: promptAbort.signal,
       onUpdate: (update) => {
         if (isTimedOut() || controller.isSettled) return;
+        const configOptions = extractAcpConfigOptionUpdate(update);
+        if (configOptions) {
+          opts.onConfigOptionsUpdate?.(configOptions);
+          return;
+        }
         const activity = acpUpdateToActivity(update, acpTools);
         if (!activity) return;
 

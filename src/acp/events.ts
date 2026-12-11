@@ -1,4 +1,5 @@
 import type { JsonObject } from "@earendil-works/pi-ai";
+import type { AgyAcpConfigOption, AgyAcpSelectOption } from "./models.ts";
 import { asRecord } from "./shared.ts";
 
 export type AcpToolLocation = {
@@ -308,6 +309,46 @@ export function acpUpdateToActivity(
     default:
       return undefined;
   }
+}
+
+/** Parse an ACP `config_option_update` notification payload into validated `AgyAcpConfigOption[]`. */
+export function extractAcpConfigOptionUpdate(update: unknown): AgyAcpConfigOption[] | undefined {
+  const rec = asRecord(update);
+  if (rec?.sessionUpdate !== "config_option_update" || !Array.isArray(rec.configOptions)) {
+    return undefined;
+  }
+  const parsed: AgyAcpConfigOption[] = [];
+  for (const rawOpt of rec.configOptions) {
+    const opt = asRecord(rawOpt);
+    const id = nonEmptyString(opt?.id);
+    const type = nonEmptyString(opt?.type);
+    if (!opt || !id || !type) continue;
+    let selectOptions: AgyAcpSelectOption[] | undefined;
+    if (Array.isArray(opt.options)) {
+      const valid: AgyAcpSelectOption[] = [];
+      for (const rawChoice of opt.options) {
+        const choice = asRecord(rawChoice);
+        const value = nonEmptyString(choice?.value);
+        const name = nonEmptyString(choice?.name);
+        if (!choice || !value || !name) continue;
+        const description = nonEmptyString(choice.description);
+        valid.push(description ? { value, name, description } : { value, name });
+      }
+      if (valid.length > 0) selectOptions = valid;
+    }
+    const category = nonEmptyString(opt.category);
+    const name = nonEmptyString(opt.name);
+    const currentValue = nonEmptyString(opt.currentValue);
+    parsed.push({
+      id,
+      type,
+      ...(category ? { category } : {}),
+      ...(name ? { name } : {}),
+      ...(currentValue ? { currentValue } : {}),
+      ...(selectOptions ? { options: selectOptions } : {}),
+    });
+  }
+  return parsed.length > 0 ? parsed : undefined;
 }
 
 /** Normalize ACP `session/prompt` `usage` payload into `AgyUsage`. */

@@ -330,9 +330,9 @@ export class AgyPiBridge {
   }
 
   /** Fail all pending calls and stop listening. */
-  close(): Promise<void> {
+  async close(): Promise<void> {
     const server = this.#server;
-    if (!server) return Promise.resolve();
+    if (!server) return;
     this.#server = undefined;
     this.#port = 0;
     for (const pending of this.#pending.values()) {
@@ -344,10 +344,24 @@ export class AgyPiBridge {
       });
     }
     this.#pending.clear();
-    return new Promise((resolve) => {
+    const closed = new Promise<void>((resolve) => {
       server.close(() => resolve());
-      server.closeIdleConnections();
     });
+    server.closeIdleConnections();
+    if (this.#flushing.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        this.flushResponses(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 250);
+          timer.unref?.();
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    }
+    server.closeAllConnections();
+    await closed;
   }
 
   /** Hand the executed pi tool result back to the waiting agy MCP call. */
@@ -440,15 +454,17 @@ export class AgyPiBridge {
             markResponseFlushed();
             return;
           }
+          const closingHeader = !this.#server ? { connection: "close" } : undefined;
           if (!response) {
             // Notification: no body per the streamable HTTP spec.
-            res.writeHead(202);
+            res.writeHead(202, closingHeader);
             res.end(markResponseFlushed);
             return;
           }
           res.writeHead(200, {
             "content-type": "application/json",
             "mcp-session-id": sessionId,
+            ...closingHeader,
           });
           res.end(JSON.stringify(response), markResponseFlushed);
         },
@@ -457,7 +473,10 @@ export class AgyPiBridge {
             markResponseFlushed();
             return;
           }
-          res.writeHead(500, { "content-type": "application/json" });
+          res.writeHead(500, {
+            "content-type": "application/json",
+            ...(!this.#server ? { connection: "close" } : undefined),
+          });
           res.end(
             JSON.stringify({ jsonrpc: "2.0", error: { code: -32603, message: "Internal error" } }),
             markResponseFlushed,

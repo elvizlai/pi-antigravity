@@ -161,6 +161,7 @@ function createStaleAwareExtensionHarness() {
     string,
     Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
   >();
+  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
   let activeTools: string[] = ["read", "bash"];
   let invalidated = false;
 
@@ -193,7 +194,9 @@ function createStaleAwareExtensionHarness() {
     registerProvider() {},
     registerTool() {},
     registerEntryRenderer() {},
-    registerCommand() {},
+    registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) {
+      commands.set(name, def);
+    },
     on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
       const list = handlers.get(event) ?? [];
       list.push(handler);
@@ -255,6 +258,7 @@ function createStaleAwareExtensionHarness() {
     mockPi,
     mockCtx,
     emit,
+    commands,
     setInvalidated: (next: boolean) => {
       invalidated = next;
     },
@@ -396,6 +400,53 @@ test("agent_settled refreshUsageSummary tolerates stale ctx even without session
     assert.equal(unhandled.length, 0);
   } finally {
     process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("refreshUsageSummary backs off after failure and resets backoff after /agy-usage success", async () => {
+  const harness = createStaleAwareExtensionHarness();
+  let fetchCalls = 0;
+  let shouldFail = true;
+
+  const ext = createAntigravityExtension({
+    fetchUsage: async () => {
+      fetchCalls += 1;
+      if (shouldFail) {
+        throw new Error("Please sign in to view account usage.");
+      }
+      return { groups: [] };
+    },
+    createRuntime: () =>
+      ({
+        warmupClient: async () => {},
+        dispose: async () => {},
+        invalidateConversation: async () => {},
+        settleAfterAgentEnd: async () => {},
+      }) as unknown as AgyRuntime,
+  });
+
+  ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+  try {
+    await harness.emit("session_start", {});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCalls, 1);
+
+    // Subsequent agent_settled while in error backoff must not immediately re-run fetchUsage.
+    await harness.emit("agent_settled", {});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCalls, 1);
+
+    // Manual /agy-usage (non-tui ctx.mode === undefined -> direct fetch) succeeds and resets backoff + refreshes TTL.
+    shouldFail = false;
+    await harness.commands.get("agy-usage")?.handler("", harness.mockCtx);
+    assert.equal(fetchCalls, 2);
+
+    await harness.emit("agent_settled", {});
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCalls, 2);
+  } finally {
+    await harness.emit("session_shutdown", {});
   }
 });
 

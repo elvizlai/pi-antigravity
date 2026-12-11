@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   type AgyToolView,
   acpUpdateToActivity,
+  extractAcpConfigOptionUpdate,
   extractAcpToolOutput,
   isBridgedMcpTool,
   normalizeAcpPromptUsage,
@@ -172,6 +173,42 @@ test("normalizeAcpPromptUsage and isBridgedMcpTool work across standard ACP shap
   assert.equal(isBridgedMcpTool({ title: "pi-1234/pi__read" }, "pi-1234"), true);
   assert.equal(isBridgedMcpTool({ title: "read pi-1234.txt" }, "pi-1234"), false);
   assert.equal(isBridgedMcpTool({ title: "Run command" }, "pi-1234"), false);
+
+  assert.deepEqual(
+    extractAcpConfigOptionUpdate({
+      sessionUpdate: "config_option_update",
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          type: "select",
+          currentValue: "gemini-4-carbon",
+          options: [
+            { value: "gemini-4-carbon", name: "Gemini 4 Carbon", description: "Default" },
+            { value: "", name: "Invalid" },
+          ],
+        },
+        { id: "", type: "select" },
+      ],
+    }),
+    [
+      {
+        id: "model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-4-carbon",
+        options: [{ value: "gemini-4-carbon", name: "Gemini 4 Carbon", description: "Default" }],
+      },
+    ],
+  );
+  assert.equal(
+    extractAcpConfigOptionUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "hi" } }),
+    undefined,
+  );
+  assert.equal(
+    extractAcpConfigOptionUpdate({ sessionUpdate: "config_option_update", configOptions: [] }),
+    undefined,
+  );
 });
 
 test("quota detection catches fake end_turn quota banners while avoiding prose false positives", () => {

@@ -16,7 +16,12 @@ import {
   probeAgyModels,
 } from "./src/acp/models.ts";
 import { isAbortError } from "./src/acp/shared.ts";
-import { type AgyUsageReport, fetchAgyUsage, formatAgyUsageShort } from "./src/acp/usage.ts";
+import {
+  type AgyUsageReport,
+  computeUsageErrorBackoffMs,
+  fetchAgyUsage,
+  formatAgyUsageShort,
+} from "./src/acp/usage.ts";
 import { hasHostHindsightTools, sweepDeadPiToolsAgents } from "./src/bridge/agent-files.ts";
 import { AgyPiBridge, selectBridgedTools } from "./src/bridge/server.ts";
 import {
@@ -175,6 +180,7 @@ export function createAntigravityExtension(
 
     const USAGE_SUMMARY_TTL_MS = 5 * 60_000;
     const USAGE_ERROR_BACKOFF_MS = 60_000;
+    const USAGE_MAX_ERROR_BACKOFF_MS = 15 * 60_000;
 
     const replayStore = new AgyReplayStore();
     let activeCtx: ExtensionContext | undefined;
@@ -183,6 +189,7 @@ export function createAntigravityExtension(
     let usageReport: AgyUsageReport | undefined;
     let usageFetchInFlight = false;
     let nextUsageFetchAt = 0;
+    let usageFailureCount = 0;
     let privateSkills: SkillLite[] = [];
     let bridgeStartPromise: Promise<boolean> | undefined;
     let warnedSkills = false;
@@ -275,11 +282,19 @@ export function createAntigravityExtension(
       try {
         usageReport = await fetchUsage({ signal });
         if (!signal.aborted) {
+          usageFailureCount = 0;
           nextUsageFetchAt = Date.now() + USAGE_SUMMARY_TTL_MS;
         }
       } catch {
         if (!signal.aborted) {
-          nextUsageFetchAt = Date.now() + USAGE_ERROR_BACKOFF_MS;
+          usageFailureCount += 1;
+          nextUsageFetchAt =
+            Date.now() +
+            computeUsageErrorBackoffMs(
+              usageFailureCount,
+              USAGE_ERROR_BACKOFF_MS,
+              USAGE_MAX_ERROR_BACKOFF_MS,
+            );
         }
       } finally {
         usageFetchInFlight = false;
@@ -667,6 +682,7 @@ export function createAntigravityExtension(
             const report = await fetchUsage({ signal: pickerSignal });
             if (isShutdown() || pickerSignal?.aborted) return report;
             usageReport = report;
+            usageFailureCount = 0;
             nextUsageFetchAt = Date.now() + USAGE_SUMMARY_TTL_MS;
             updateStatus(ctx);
             return report;

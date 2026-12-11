@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
+  computeUsageErrorBackoffMs,
   fetchAgyUsage,
   formatAgyUsageReport,
   formatAgyUsageShort,
@@ -339,4 +340,101 @@ test("agy 1.5.28 omitted remaining_fraction buckets preserve unavailable status 
 
   assert.equal(formatAgyUsageShort(report, "gemini-4-neon", now), "25m:75%");
   assert.equal(formatAgyUsageShort(report, "claude-opus-5-5", now), "");
+});
+
+test("agy 1.5.29 counted remaining_amount buckets render cleanly and computeUsageErrorBackoffMs caps backoff", () => {
+  const countedJson = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Models within this group: Gemini 4 Neon",
+            buckets: [
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remaining_fraction: 0.75,
+                reset_time: "2026-11-21T07:49:01Z",
+              },
+              {
+                id: "gemini-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+                remaining_amount: 12,
+                reset_time: "2026-11-28T02:49:01Z",
+              },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            description: "Models within this group: Claude Opus 5.5",
+            buckets: [
+              {
+                id: "3p-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remaining_amount: 0,
+              },
+              {
+                id: "3p-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+              },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const report = parseAgyUsageJson(countedJson);
+  assert.equal(report.groups[0]?.buckets[1]?.remainingFraction, undefined);
+  assert.equal(report.groups[0]?.buckets[1]?.remainingAmount, 12);
+  assert.equal(report.groups[1]?.buckets[0]?.remainingAmount, 0);
+  assert.equal(report.groups[1]?.buckets[1]?.remainingAmount, undefined);
+
+  const now = new Date("2026-11-21T07:24:01Z");
+  const rendered = formatAgyUsageReport(report, now).split("\n");
+  assert.match(rendered[1] ?? "", /^ {2}5h limit:\s+\[█+░*\] 75% left · resets /);
+  assert.match(rendered[3] ?? "", /^ {2}Weekly limit:\s+12 remaining · resets /);
+  assert.match(rendered[6] ?? "", /^ {2}5h limit:\s+0 remaining$/);
+  assert.match(rendered[8] ?? "", /^ {2}Weekly limit:\s+quota info unavailable$/);
+
+  const paint = (level: string, text: string) => `<${level}>${text}</${level}>`;
+  assert.equal(formatAgyUsageShort(report, "gemini-4-neon", now, paint), "25m:75% · 7d:12 left");
+  assert.equal(
+    formatAgyUsageShort(report, "claude-opus-5-5", now, paint),
+    "<error>5h 0 left</error>",
+  );
+
+  // Mixed buckets in the same window pick the more constrained one (0 remaining beats positive fraction).
+  const mixedZero = formatAgyUsageShort(
+    {
+      groups: [
+        {
+          name: "A",
+          buckets: [{ id: "5h-a", name: "5h", window: "5h", remainingFraction: 0.5 }],
+        },
+        {
+          name: "B",
+          buckets: [{ id: "5h-b", name: "5h", window: "5h", remainingAmount: 0 }],
+        },
+      ],
+    },
+    undefined,
+    now,
+    paint,
+  );
+  assert.equal(mixedZero, "<error>5h 0 left</error>");
+
+  assert.equal(computeUsageErrorBackoffMs(1), 60_000);
+  assert.equal(computeUsageErrorBackoffMs(2), 120_000);
+  assert.equal(computeUsageErrorBackoffMs(3), 240_000);
+  assert.equal(computeUsageErrorBackoffMs(4), 480_000);
+  assert.equal(computeUsageErrorBackoffMs(5), 900_000);
+  assert.equal(computeUsageErrorBackoffMs(10), 900_000);
 });

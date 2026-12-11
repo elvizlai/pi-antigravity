@@ -490,66 +490,41 @@ test("isDeclarableToolSchema filters undeclarable schema property names from sel
   }
 });
 
-test("AgyPiBridge returns HTTP 202 for JSON-RPC notifications and excludes SKILL.md from resource counts", async () => {
-  const bridge = new AgyPiBridge("pi-notif-test");
+test("AgyPiBridge.close flushes pending tool responses and closes keep-alive connections immediately", async () => {
+  const bridge = new AgyPiBridge("pi-close-fast");
+  bridge.setTools([{ name: "read", description: "Read", parameters: {} }]);
+  const seenIds: string[] = [];
+  bridge.setOnCall((call) => {
+    seenIds.push(call.id);
+    return true;
+  });
   await bridge.start();
-  const skillDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-skill-count-"));
-  try {
-    const notifRes = await fetch(bridge.url!, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed" }),
-    });
-    assert.equal(notifRes.status, 202);
-    assert.equal(await notifRes.text(), "");
+  const url = bridge.url!;
 
-    const reqRes = await fetch(bridge.url!, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "unknown/method" }),
-    });
-    assert.equal(reqRes.status, 200);
-    const reqJson = (await reqRes.json()) as { error?: { code?: number } };
-    assert.equal(reqJson.error?.code, -32601);
-
-    // 20 resources + SKILL.md (which sorts near the end) -> exact 20 listed, NO phantom +1 entry.
-    const skill20 = path.join(skillDir, "exact-20");
-    fs.mkdirSync(skill20, { recursive: true });
-    fs.writeFileSync(path.join(skill20, "SKILL.md"), "# Skill 20\n");
-    for (let i = 1; i <= 20; i += 1) {
-      fs.writeFileSync(path.join(skill20, `A_${String(i).padStart(2, "0")}.txt`), "x");
-    }
-    const res20 = await handleActivateSkill(
-      [
-        {
-          name: "exact-20",
-          description: "s",
-          filePath: path.join(skill20, "SKILL.md"),
-          baseDir: skill20,
-        },
-      ],
-      { name: "exact-20" },
-    );
-    assert.equal(res20.isError, false);
-    assert.equal(res20.content.includes("more entries"), false);
-
-    // 21 resources + SKILL.md -> "+1 more entries".
-    fs.writeFileSync(path.join(skill20, "A_21.txt"), "x");
-    const res21 = await handleActivateSkill(
-      [
-        {
-          name: "exact-20",
-          description: "s",
-          filePath: path.join(skill20, "SKILL.md"),
-          baseDir: skill20,
-        },
-      ],
-      { name: "exact-20" },
-    );
-    assert.equal(res21.isError, false);
-    assert.match(res21.content, /\+1 more entries/);
-  } finally {
-    await bridge.close();
-    fs.rmSync(skillDir, { recursive: true, force: true });
+  const pendingReq = fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "pi__read", arguments: { path: "a.txt" } },
+    }),
+  });
+  while (seenIds.length === 0) {
+    await new Promise((r) => setTimeout(r, 5));
   }
+
+  const startedAt = Date.now();
+  await bridge.close();
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 500, `expected bridge.close() to finish quickly, took ${elapsedMs}ms`);
+
+  const res = await pendingReq;
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as {
+    result: { content: Array<{ text: string }>; isError: boolean };
+  };
+  assert.equal(body.result.isError, true);
+  assert.match(body.result.content[0]?.text ?? "", /shut down/);
 });

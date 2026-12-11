@@ -1607,6 +1607,11 @@ export class AgyRuntime {
           notifySiblingWaiters();
         }
       },
+      onConfigOptionsUpdate: (configOptions) => {
+        if (this.#openedOnClient === sessionId && this.#client === client) {
+          this.#configOptions = configOptions;
+        }
+      },
       onBeforeExit: () => {
         clearOwnedInTurnContinuation();
         cleanupActive(false);

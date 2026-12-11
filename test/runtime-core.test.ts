@@ -2023,3 +2023,124 @@ test("main MCP serverName rotation recycles client after maxMainMcpRotations and
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
 });
+
+test("runtime syncs config_option_update without disarming watchdog and re-applies desired model on next turn", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-config-update-"));
+  const setConfigCalls: Array<{ configId: string; value: string }> = [];
+  let turnNumber = 0;
+
+  const runtime = new AgyRuntime({
+    cwd: process.cwd(),
+    agentsDir,
+    getToolMode: () => "native",
+    firstResponseTimeoutMs: 40,
+    checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        return {
+          sessionId: "cfg-sess-1",
+          configOptions: [
+            {
+              id: "model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-hydrogen",
+              options: [
+                { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+                { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+              ],
+            },
+          ],
+        };
+      },
+      async resumeSession() {
+        return { sessionId: "cfg-sess-1" };
+      },
+      async setConfigOption(_sid, configId, value) {
+        setConfigCalls.push({ configId, value });
+        return {
+          configOptions: [
+            {
+              id: "model",
+              category: "model",
+              type: "select",
+              currentValue: value,
+              options: [
+                { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+                { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+              ],
+            },
+          ],
+        };
+      },
+      cancelSession() {},
+      async prompt(_sid, _blocks, opts) {
+        turnNumber += 1;
+        opts?.onUpdate?.({
+          sessionUpdate: "config_option_update",
+          configOptions: [
+            {
+              id: "model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-carbon",
+              options: [
+                { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+                { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+              ],
+            },
+          ],
+        });
+        if (turnNumber === 1) {
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "turn1" },
+          });
+          return { stopReason: "end_turn" };
+        }
+        // Turn 2 emits no text/thought/tool after config_option_update -> watchdog must still fire!
+        await new Promise((r) => setTimeout(r, 120));
+        return { stopReason: "end_turn" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-cfg-update",
+    getBranchEntries: () => [],
+    replayStore: new AgyReplayStore(),
+  });
+
+  try {
+    const t1 = await streamSimple(
+      testModel(),
+      makeTranscript([{ role: "user", content: "hi", timestamp: 1 }]),
+      { sessionId: "pi-cfg-update" },
+    ).result();
+    assert.equal(t1.stopReason, "stop");
+    assert.deepEqual(setConfigCalls, []);
+
+    // Turn 2 should detect cached model drifted to gemini-4-carbon and call setConfigOption back to gemini-4-hydrogen.
+    const t2 = await streamSimple(
+      testModel(),
+      makeTranscript([
+        { role: "user", content: "hi", timestamp: 1 },
+        t1,
+        { role: "user", content: "next", timestamp: 2 },
+      ]),
+      { sessionId: "pi-cfg-update" },
+    ).result();
+    assert.equal(t2.stopReason, "error");
+    assert.match(t2.errorMessage ?? "", /no initial ACP response/);
+    assert.deepEqual(setConfigCalls, [{ configId: "model", value: "gemini-4-hydrogen" }]);
+  } finally {
+    await runtime.dispose();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
