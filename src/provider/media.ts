@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AcpContentBlock } from "../acp/client.ts";
 
-/** Per-attachment decoded byte ceiling enforced by `agy 1.5.27` ACP `session/prompt`. */
+/** Per-attachment decoded byte ceiling enforced by `agy` ACP `session/prompt`. */
 export const MAX_ACP_INLINE_MEDIA_ITEM_BYTES = 20 * 1024 * 1024;
 /** Total inline media decoded byte ceiling per ACP `session/prompt`. */
 export const MAX_ACP_INLINE_MEDIA_TOTAL_BYTES = 30 * 1024 * 1024;
@@ -280,27 +280,66 @@ async function openLocalReadTarget(
   return undefined;
 }
 
-async function readHandleFromStart(handle: FileHandle, size: number): Promise<Buffer> {
+async function readHandleBounded(
+  handle: FileHandle,
+  maxBytes: number,
+): Promise<Buffer | undefined> {
   const chunks: Buffer[] = [];
   let position = 0;
-  const target = Math.max(0, size);
-  while (position < target) {
-    const chunkSize = Math.min(64 * 1024, target - position);
+  const limit = maxBytes + 1;
+  while (position < limit) {
+    const chunkSize = Math.min(64 * 1024, limit - position);
     const chunk = Buffer.allocUnsafe(chunkSize);
     const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
     if (bytesRead <= 0) break;
+    position += bytesRead;
+    if (position > maxBytes) {
+      return undefined;
+    }
     chunks.push(bytesRead === chunkSize ? chunk : chunk.subarray(0, bytesRead));
-    position += bytesRead;
-  }
-  // Read any tail bytes if the file grew between stat and EOF.
-  for (;;) {
-    const tail = Buffer.allocUnsafe(16 * 1024);
-    const { bytesRead } = await handle.read(tail, 0, tail.length, position);
-    if (bytesRead <= 0) break;
-    chunks.push(bytesRead === tail.length ? tail : tail.subarray(0, bytesRead));
-    position += bytesRead;
   }
   return chunks.length === 1 && chunks[0] ? chunks[0] : Buffer.concat(chunks);
+}
+
+/**
+ * Pre-flight check for `tool_call` before Pi's `read` tool executes: rejects
+ * verified PDF/audio/video files above the ACP 20 MB ceiling without streaming
+ * hundreds of megabytes through Pi's UTF-8 text decoder.
+ */
+export async function probeOversizedReadMedia(
+  rawPath: string,
+  cwd: string,
+  options?: { maxItemBytes?: number },
+): Promise<string | undefined> {
+  if (!isCandidateMediaRead(rawPath)) {
+    return undefined;
+  }
+
+  const opened = await openLocalReadTarget(rawPath, cwd);
+  if (!opened) return undefined;
+
+  const { handle, resolvedPath } = opened;
+  try {
+    const stats = await handle.stat();
+    const maxItemBytes = options?.maxItemBytes ?? MAX_ACP_INLINE_MEDIA_ITEM_BYTES;
+    if (!stats.isFile() || stats.size <= maxItemBytes) {
+      return undefined;
+    }
+
+    const header = Buffer.allocUnsafe(Math.min(HEADER_SNIFF_BYTES, stats.size));
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead <= 0) return undefined;
+
+    const detected = detectMediaFromHeader(
+      header.subarray(0, bytesRead),
+      path.extname(resolvedPath).toLowerCase(),
+    );
+    if (!detected) return undefined;
+
+    return formatMediaSummary(detected.kind, detected.mimeType, stats.size, true);
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
 
 /**
@@ -345,14 +384,14 @@ export async function loadReadToolMedia(
       };
     }
 
-    const buf = await readHandleFromStart(handle, stats.size);
-    if (buf.byteLength > maxItemBytes) {
+    const buf = await readHandleBounded(handle, maxItemBytes);
+    if (!buf) {
       return {
         status: "oversized",
         mimeType: detected.mimeType,
-        byteLength: buf.byteLength,
+        byteLength: maxItemBytes + 1,
         kind: detected.kind,
-        summary: formatMediaSummary(detected.kind, detected.mimeType, buf.byteLength, true),
+        summary: formatMediaSummary(detected.kind, detected.mimeType, maxItemBytes + 1, true),
       };
     }
 

@@ -20,12 +20,10 @@ import {
 } from "../src/provider/prompt.ts";
 import {
   AGY_STATE_ENTRY_TYPE,
-  findAgyForkCandidate,
   parseAgyStateEntry,
   resolveAgyBranchState,
   resolveForkableParentAgyConversation,
   resolveInTurnBranchState,
-  verifyParentSessionForkable,
 } from "../src/provider/state.ts";
 
 function asTranscript(messages: TranscriptContext["messages"]): TranscriptContext["messages"] {
@@ -43,6 +41,8 @@ test("extractSystemPromptAppend strips all built-in Pi sections while preserving
         rules: "<rules>\n- Use bash\n</rules>",
         docs: "<docs>\nPi documentation\n</docs>",
         skills: "<available_skills>foo</available_skills>",
+        model:
+          "<model>\nYou are powered by the model Gemini 4 Neon (id: gemini-4-neon, provider: antigravity).\n</model>",
         cwd: "/tmp/work",
         customSection: "# Custom Rule\nFollow strict types.",
       },
@@ -67,6 +67,7 @@ test("extractSystemPromptAppend strips all built-in Pi sections while preserving
   assert.equal(append?.includes("Available tools"), false);
   assert.equal(append?.includes("Pi documentation"), false);
   assert.equal(append?.includes("available_skills"), false);
+  assert.equal(append?.includes("powered by the model"), false);
   assert.equal(append?.includes("/tmp/work"), false);
 });
 
@@ -629,8 +630,7 @@ test("prependSystemContext and buildSeededSessionPrompt budget customSystemConte
   assert.ok(Buffer.byteLength(cappedPrependText, "utf8") <= 80);
   assert.match(cappedPrependText, /KEEP_END$/);
 
-  // Seeded prompt with customSystemContext keeps total bytes <= maxBytes and preserves </conversation_history> + live tail.
-  const largeCustomSys = `CUSTOM_SYS_START ${"S".repeat(600)} CUSTOM_SYS_END`;
+  // Seeded prompt keeps total bytes <= maxBytes and preserves </conversation_history> + live tail.
   const transcriptWithBigHistory = asTranscript([
     { role: "user", content: `OLD_TURN ${"H".repeat(2_000)}`, timestamp: 1 },
     {
@@ -646,19 +646,16 @@ test("prependSystemContext and buildSeededSessionPrompt budget customSystemConte
     { role: "user", content: "LIVE_STEERING_NOTICE_COMPLETE", timestamp: 3 },
   ]);
   const seededBudgeted = buildSeededSessionPrompt(transcriptWithBigHistory, {
-    maxBytes: 1_200,
-    customSystemContext: largeCustomSys,
+    maxBytes: 750,
   });
   const seededBudgetedText = seededBudgeted[0]?.type === "text" ? seededBudgeted[0].text : "";
-  assert.ok(Buffer.byteLength(seededBudgetedText, "utf8") <= 1_200);
-  assert.match(seededBudgetedText, /^CUSTOM_SYS_START/);
-  assert.match(seededBudgetedText, /CUSTOM_SYS_END/);
+  assert.ok(Buffer.byteLength(seededBudgetedText, "utf8") <= 750);
   assert.match(seededBudgetedText, /<\/conversation_history>/);
   assert.match(seededBudgetedText, /RECENT_ASSISTANT_CONTEXT/);
   assert.match(seededBudgetedText, /LIVE_STEERING_NOTICE_COMPLETE$/);
   assert.equal(seededBudgetedText.includes("OLD_TURN"), false);
 
-  // Pure image continuation (no trailing user message) with trailingPrompt + customSystemContext.
+  // Pure image continuation (no trailing user message) with trailingPrompt.
   const imageContinuation = buildToolMediaContinuationPrompt([
     {
       callId: "c1",
@@ -697,22 +694,19 @@ test("prependSystemContext and buildSeededSessionPrompt budget customSystemConte
   ]);
   const seededImg = buildSeededSessionPrompt(imageTranscript, {
     allowImages: true,
-    customSystemContext: "SYS_CTX",
     trailingPrompt: imageContinuation,
   });
   assert.equal(seededImg.length, 2);
   const seededImgText = seededImg[0]?.type === "text" ? seededImg[0].text : "";
-  assert.match(seededImgText, /^SYS_CTX/);
   assert.match(seededImgText, /Implement feature X and inspect shot\.png/);
   assert.match(seededImgText, /<\/conversation_history>/);
   assert.match(seededImgText, /1\. read \("shot\.png"\) — image\/png$/m);
   assert.deepEqual(seededImg[1], { type: "image", data: "aW1n", mimeType: "image/png" });
 
-  // Tight maxBytes fallback (historyBudget <= 64) still preserves trailingPrompt + image + customSystemContext.
+  // Tight maxBytes fallback (historyBudget <= 64) still preserves trailingPrompt + image.
   const tightImg = buildSeededSessionPrompt(imageTranscript, {
     allowImages: true,
     maxBytes: 220,
-    customSystemContext: "SYS",
     trailingPrompt: imageContinuation,
   });
   assert.equal(tightImg.length, 2);
@@ -832,10 +826,12 @@ test("leading slash commands keep block 0 untouched and move custom context/hist
     { type: "image", data: "Zm9v", mimeType: "image/png" },
   ]);
 
-  // 2. extractTrailingUserPrompt (used by Turn 1 fallbackLive) applies the same two-block rule.
-  const turn1Swarm = extractTrailingUserPrompt(
-    asTranscript([{ role: "user", content: "/swarm implement feature X", timestamp: 1 }]),
-    { customSystemContext: "HINDSIGHT_MEMORY" },
+  // 2. prependSystemContext handles trailing slash commands with two-block rule.
+  const turn1Swarm = prependSystemContext(
+    extractTrailingUserPrompt(
+      asTranscript([{ role: "user", content: "/swarm implement feature X", timestamp: 1 }]),
+    ),
+    "HINDSIGHT_MEMORY",
   );
   assert.deepEqual(turn1Swarm, [
     { type: "text", text: "/swarm implement feature X" },
@@ -868,7 +864,7 @@ test("leading slash commands keep block 0 untouched and move custom context/hist
   assert.ok(Buffer.byteLength(hugeCmdText, "utf8") <= 40);
   assert.match(hugeCmdText, /^\/plan /);
 
-  // 4. buildSeededSessionPrompt with prior history emits [command, customSys + history] for slash prompts.
+  // 4. buildSeededSessionPrompt with prior history emits [command, history] for slash prompts.
   const seededSlash = buildSeededSessionPrompt(
     asTranscript([
       { role: "user", content: "earlier question", timestamp: 1 },
@@ -884,19 +880,19 @@ test("leading slash commands keep block 0 untouched and move custom context/hist
       },
       { role: "user", content: "/plan next phase", timestamp: 3 },
     ]),
-    { customSystemContext: "SYS_AFTER_COMPACT" },
   );
   assert.equal(seededSlash.length, 2);
   assert.equal(seededSlash[0]?.type === "text" ? seededSlash[0].text : "", "/plan next phase");
   const ctxText = seededSlash[1]?.type === "text" ? seededSlash[1].text : "";
-  assert.match(ctxText, /^SYS_AFTER_COMPACT/);
   assert.match(ctxText, /<conversation_history>/);
   assert.match(ctxText, /earlier reply/);
 
   // 5. Non-slash prompts remain single-block with prepended customSys.
-  const normal = extractTrailingUserPrompt(
-    asTranscript([{ role: "user", content: "normal question", timestamp: 1 }]),
-    { customSystemContext: "SYS_PREFIX" },
+  const normal = prependSystemContext(
+    extractTrailingUserPrompt(
+      asTranscript([{ role: "user", content: "normal question", timestamp: 1 }]),
+    ),
+    "SYS_PREFIX",
   );
   assert.deepEqual(normal, [{ type: "text", text: "SYS_PREFIX\n\nnormal question" }]);
 });
@@ -940,7 +936,7 @@ test("buildSeededSessionPrompt omits errored assistant messages even when they c
   assert.equal(text.includes("Requested entity was not found"), false);
 });
 
-test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkableParentAgyConversation enforce exact parent-tip soundness", async () => {
+test("resolveForkableParentAgyConversation resolves per-turn lastMessageId forks and rejects missing or mismatched markers", async () => {
   const parentState = {
     version: 1,
     kind: "conversation",
@@ -948,6 +944,7 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
     conversationId: "agy-parent-1",
     cwd: "/work",
     turns: 2,
+    lastMessageId: "step-4",
   };
   const cleanBranch = [
     { type: "message", id: "u1", parentId: null, message: { role: "user" } },
@@ -963,89 +960,85 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
     { type: "usage", id: "u-usage", parentId: "lbl1" },
   ];
 
-  const candidate = findAgyForkCandidate("pi-child", "/work", cleanBranch);
-  assert.deepEqual(candidate, {
-    parentSessionId: "pi-parent",
-    markerEntryId: "m1",
-    conversationId: "agy-parent-1",
-    cwd: "/work",
-    turns: 2,
-  });
-
-  // Trailing message or same sessionId or turns === 0 or missing id are rejected.
-  assert.equal(
-    findAgyForkCandidate("pi-child", "/work", [
-      ...cleanBranch,
-      { type: "message", id: "u2", message: { role: "user" } },
-    ]),
-    undefined,
-  );
-  assert.equal(findAgyForkCandidate("pi-parent", "/work", cleanBranch), undefined);
-  assert.equal(
-    findAgyForkCandidate("pi-child", "/work", [
-      {
-        type: "custom",
-        id: "m0",
-        customType: AGY_STATE_ENTRY_TYPE,
-        data: { ...parentState, turns: 0 },
-      },
-    ]),
-    undefined,
-  );
-  assert.equal(
-    findAgyForkCandidate("pi-child", "/work", [
-      { type: "custom", customType: AGY_STATE_ENTRY_TYPE, data: parentState },
-    ]),
-    undefined,
+  // 1. Direct marker with lastMessageId resolves immediately even without previousSessionFile.
+  assert.deepEqual(
+    await resolveForkableParentAgyConversation({
+      sessionId: "pi-child",
+      cwd: "/work",
+      branchEntries: cleanBranch,
+    }),
+    {
+      conversationId: "agy-parent-1",
+      turns: 2,
+      messageId: "step-4",
+    },
   );
 
-  // Pure verification checks.
-  assert.equal(verifyParentSessionForkable("pi-parent", cleanBranch, candidate), true);
-  assert.equal(verifyParentSessionForkable("other-parent", cleanBranch, candidate), false);
+  // 2. Markers lacking lastMessageId, with turns === 0, same sessionId, wrong cwd, or trailing context entry return undefined.
   assert.equal(
-    verifyParentSessionForkable(
-      "pi-parent",
-      [...cleanBranch, { type: "message", id: "u2", parentId: "m1", message: { role: "user" } }],
-      candidate,
-    ),
-    false,
-  );
-  assert.equal(
-    verifyParentSessionForkable(
-      "pi-parent",
-      [
-        ...cleanBranch,
+    await resolveForkableParentAgyConversation({
+      sessionId: "pi-child",
+      cwd: "/work",
+      branchEntries: [
         {
           type: "custom",
-          id: "m-reset",
-          parentId: "lbl1",
+          id: "m-no-msg",
+          parentId: "a1",
           customType: AGY_STATE_ENTRY_TYPE,
-          data: { version: 1, kind: "reset", sessionId: "pi-parent", cwd: "/work" },
+          data: {
+            version: 1,
+            kind: "conversation",
+            sessionId: "pi-parent",
+            conversationId: "agy-parent-1",
+            cwd: "/work",
+            turns: 2,
+          },
         },
       ],
-      candidate,
-    ),
-    false,
+    }),
+    undefined,
   );
-  // /tree rewind before a sibling branch with turns=3 anywhere in parentEntries fails.
   assert.equal(
-    verifyParentSessionForkable(
-      "pi-parent",
-      [
-        ...cleanBranch,
+    await resolveForkableParentAgyConversation({
+      sessionId: "pi-child",
+      cwd: "/work",
+      branchEntries: [...cleanBranch, { type: "message", id: "u2", message: { role: "user" } }],
+    }),
+    undefined,
+  );
+  assert.equal(
+    await resolveForkableParentAgyConversation({
+      sessionId: "pi-parent",
+      cwd: "/work",
+      branchEntries: cleanBranch,
+    }),
+    undefined,
+  );
+  assert.equal(
+    await resolveForkableParentAgyConversation({
+      sessionId: "pi-child",
+      cwd: "/other",
+      branchEntries: cleanBranch,
+    }),
+    undefined,
+  );
+  assert.equal(
+    await resolveForkableParentAgyConversation({
+      sessionId: "pi-child",
+      cwd: "/work",
+      branchEntries: [
         {
           type: "custom",
-          id: "m-other-branch",
-          parentId: "u1",
+          id: "m0",
           customType: AGY_STATE_ENTRY_TYPE,
-          data: { ...parentState, turns: 3 },
+          data: { ...parentState, turns: 0 },
         },
       ],
-      candidate,
-    ),
-    false,
+    }),
+    undefined,
   );
 
+  // 3. Assistant-leaf lookup via previousSessionFile (e.g. /tree + /clone) resolves trailing marker with lastMessageId.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-fork-state-"));
   try {
     const parentFile = path.join(tmpDir, "parent.jsonl");
@@ -1055,22 +1048,101 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
       [header, ...cleanBranch].map((entry) => JSON.stringify(entry)).join("\n"),
     );
 
-    const resolved = await resolveForkableParentAgyConversation({
-      sessionId: "pi-child",
-      cwd: "/work",
-      branchEntries: cleanBranch,
-      previousSessionFile: parentFile,
-    });
-    assert.deepEqual(resolved, { conversationId: "agy-parent-1", turns: 2 });
+    const assistantLeafBranch = cleanBranch.slice(0, 2);
+    assert.deepEqual(
+      await resolveForkableParentAgyConversation({
+        sessionId: "pi-child",
+        cwd: "/work",
+        branchEntries: assistantLeafBranch,
+        previousSessionFile: parentFile,
+      }),
+      { conversationId: "agy-parent-1", turns: 2, messageId: "step-4" },
+    );
 
-    // Parent /fork rewind: parent file has a child user message after m1.
-    const rewoundParentFile = path.join(tmpDir, "rewound-parent.jsonl");
+    // A branch ending on a reset or lastMessageId-less marker must NOT bypass it to fork an earlier assistant leaf.
+    assert.equal(
+      await resolveForkableParentAgyConversation({
+        sessionId: "pi-child",
+        cwd: "/work",
+        branchEntries: [
+          ...assistantLeafBranch,
+          {
+            type: "custom",
+            id: "r1",
+            parentId: "a1",
+            customType: AGY_STATE_ENTRY_TYPE,
+            data: { version: 1, kind: "reset", sessionId: "pi-parent", cwd: "/work" },
+          },
+        ],
+        previousSessionFile: parentFile,
+      }),
+      undefined,
+    );
+    assert.equal(
+      await resolveForkableParentAgyConversation({
+        sessionId: "pi-child",
+        cwd: "/work",
+        branchEntries: [
+          ...assistantLeafBranch,
+          {
+            type: "custom",
+            id: "m-legacy",
+            parentId: "a1",
+            customType: AGY_STATE_ENTRY_TYPE,
+            data: {
+              version: 1,
+              kind: "conversation",
+              sessionId: "pi-parent",
+              conversationId: "agy-parent-1",
+              cwd: "/work",
+              turns: 2,
+            },
+          },
+        ],
+        previousSessionFile: parentFile,
+      }),
+      undefined,
+    );
+
+    // Mismatched parent session header returns undefined.
+    const mismatchedHeaderFile = path.join(tmpDir, "mismatched-parent.jsonl");
     fs.writeFileSync(
-      rewoundParentFile,
+      mismatchedHeaderFile,
+      [{ type: "session", version: 3, id: "other-parent", cwd: "/work" }, ...cleanBranch]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n"),
+    );
+    assert.equal(
+      await resolveForkableParentAgyConversation({
+        sessionId: "pi-child",
+        cwd: "/work",
+        branchEntries: assistantLeafBranch,
+        previousSessionFile: mismatchedHeaderFile,
+      }),
+      undefined,
+    );
+
+    // Parent marker without lastMessageId returns undefined.
+    const noMsgIdParentFile = path.join(tmpDir, "no-msgid-parent.jsonl");
+    fs.writeFileSync(
+      noMsgIdParentFile,
       [
         header,
-        ...cleanBranch,
-        { type: "message", id: "u-after", parentId: "m1", message: { role: "user" } },
+        ...assistantLeafBranch,
+        {
+          type: "custom",
+          id: "m1",
+          parentId: "a1",
+          customType: AGY_STATE_ENTRY_TYPE,
+          data: {
+            version: 1,
+            kind: "conversation",
+            sessionId: "pi-parent",
+            conversationId: "agy-parent-1",
+            cwd: "/work",
+            turns: 2,
+          },
+        },
       ]
         .map((entry) => JSON.stringify(entry))
         .join("\n"),
@@ -1079,8 +1151,8 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
       await resolveForkableParentAgyConversation({
         sessionId: "pi-child",
         cwd: "/work",
-        branchEntries: cleanBranch,
-        previousSessionFile: rewoundParentFile,
+        branchEntries: assistantLeafBranch,
+        previousSessionFile: noMsgIdParentFile,
       }),
       undefined,
     );
@@ -1092,7 +1164,7 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
       await resolveForkableParentAgyConversation({
         sessionId: "pi-child",
         cwd: "/work",
-        branchEntries: cleanBranch,
+        branchEntries: assistantLeafBranch,
         previousSessionFile: corruptFile,
       }),
       undefined,
@@ -1101,7 +1173,7 @@ test("findAgyForkCandidate, verifyParentSessionForkable, and resolveForkablePare
       await resolveForkableParentAgyConversation({
         sessionId: "pi-child",
         cwd: "/work",
-        branchEntries: cleanBranch,
+        branchEntries: assistantLeafBranch,
         previousSessionFile: path.join(tmpDir, "missing.jsonl"),
       }),
       undefined,
@@ -1178,7 +1250,6 @@ test("prependSystemContext, buildSeededSessionPrompt, and buildToolMediaContinua
       { role: "user", content: "current question", timestamp: 3 },
     ]),
     {
-      customSystemContext: "Extension instruction.",
       trailingPrompt: [
         { type: "text", text: "review audio and pdf" },
         imageBlock,
@@ -1190,7 +1261,6 @@ test("prependSystemContext, buildSeededSessionPrompt, and buildToolMediaContinua
   );
   assert.equal(seeded[0]?.type, "text");
   if (seeded[0]?.type === "text") {
-    assert.match(seeded[0].text, /Extension instruction\./);
     assert.match(seeded[0].text, /earlier answer/);
     assert.match(seeded[0].text, /review audio and pdf/);
   }
@@ -1319,6 +1389,67 @@ test("extractSystemPromptAppend and extractTrailingSystemPromptUpdate handle Pi 
     extractTrailingSystemPromptUpdate(turn2CodemodeUpdate, { omitPiToolSections: true }),
     undefined,
   );
+
+  // Pi 1.9.1 emits a built-in `model` section delta on /model switches; never forward it to agy.
+  const turn2ModelSwitchOnly = asTranscript([
+    ...turn1,
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "hi" }],
+      api: "antigravity-acp",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      usage: {} as never,
+      stopReason: "stop",
+      timestamp: 3,
+    },
+    {
+      role: "system",
+      content: "",
+      sections: {
+        model:
+          "<model>\nYou are powered by the model Claude Opus 5.5 (id: claude-opus-5-5, provider: antigravity).\n</model>",
+      },
+      timestamp: 4,
+    },
+    { role: "user", content: "next", timestamp: 5 },
+  ]);
+  assert.equal(extractTrailingSystemPromptUpdate(turn2ModelSwitchOnly), undefined);
+
+  const turn2ModelAndCodemode = asTranscript([
+    ...turn1,
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "hi" }],
+      api: "antigravity-acp",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      usage: {} as never,
+      stopReason: "stop",
+      timestamp: 3,
+    },
+    {
+      role: "system",
+      content: "",
+      sections: {
+        model:
+          "<model>\nYou are powered by the model Claude Opus 5.5 (id: claude-opus-5-5, provider: antigravity).\n</model>",
+        codemode: "<codemode>\nUpdated namespaces: docs\n</codemode>",
+      },
+      timestamp: 4,
+    },
+    { role: "user", content: "next", timestamp: 5 },
+  ]);
+  const mixedUpdate = extractTrailingSystemPromptUpdate(turn2ModelAndCodemode, {
+    omitPiToolSections: false,
+  });
+  assert.ok(mixedUpdate);
+  assert.equal(mixedUpdate.includes("powered by the model"), false);
+  assert.match(mixedUpdate, /Updated system prompt section "codemode":/);
+  assert.equal(
+    extractTrailingSystemPromptUpdate(turn2ModelAndCodemode, { omitPiToolSections: true }),
+    undefined,
+  );
 });
 
 test("sanitizeSurrogates strips lone UTF-16 surrogates across truncation and prompts while keeping valid emoji", () => {
@@ -1364,7 +1495,7 @@ test("sanitizeSurrogates strips lone UTF-16 surrogates across truncation and pro
   }
 });
 
-test("per-turn lastMessageId enables /fork and /tree rewind resolution while keeping legacy safety", async () => {
+test("per-turn lastMessageId enables /fork and /tree rewind resolution and rejects markers without lastMessageId", async () => {
   const parsed = parseAgyStateEntry({
     version: 1,
     kind: "conversation",

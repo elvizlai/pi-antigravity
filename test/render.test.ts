@@ -10,6 +10,7 @@ import {
 import {
   AgyWorkingStatusTracker,
   formatAgyCall,
+  formatAgyDoctorReport,
   isStaleExtensionContextError,
   openAgyUsagePicker,
   summarizeAgyResult,
@@ -268,4 +269,44 @@ test("openAgyUsagePicker exits cleanly on stale ctx or aborted parentSignal", as
     async () => sampleReport,
   );
   assert.equal(notifications.length, 0);
+});
+
+test("formatAgyDoctorReport includes optional authStatus line cleanly", () => {
+  const signedInReport = formatAgyDoctorReport({
+    binary: "/usr/local/bin/agy",
+    version: "1.5.28",
+    authStatus: { signedIn: true, summary: "Signed in as user@example.com." },
+    toolMode: "acp:pi",
+    executionMode: "default",
+    bridgeStatus: "running (pi-123)",
+    acpConnected: true,
+    bridgedToolCount: 5,
+  });
+  assert.match(signedInReport, /- Binary: \/usr\/local\/bin\/agy \(v1\.5\.28\)/);
+  assert.match(signedInReport, /- Auth: Signed in as user@example\.com\./);
+  assert.match(signedInReport, /- Tool mode: acp:pi/);
+
+  const signedOutReport = formatAgyDoctorReport({
+    binary: "/usr/local/bin/agy",
+    version: "1.5.28",
+    authStatus: { signedIn: false, summary: "Not signed in (run `agy login`)" },
+    toolMode: "acp:agy",
+    executionMode: "default",
+    bridgeStatus: "idle",
+    acpConnected: false,
+    bridgedToolCount: 0,
+  });
+  assert.match(signedOutReport, /- Auth: ERROR — Not signed in \(run `agy login`\)/);
+  assert.match(signedOutReport, /- Tool mode: acp:agy/);
+
+  const omittedReport = formatAgyDoctorReport({
+    binaryError: "agy missing",
+    toolMode: "acp:agy",
+    executionMode: "plan",
+    bridgeStatus: "idle",
+    acpConnected: false,
+    bridgedToolCount: 0,
+  });
+  assert.equal(omittedReport.includes("- Auth:"), false);
+  assert.match(omittedReport, /- Binary: ERROR — agy missing/);
 });

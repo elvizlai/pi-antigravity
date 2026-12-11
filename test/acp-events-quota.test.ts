@@ -612,6 +612,32 @@ test("rolling 5-hour usage limit, GEMINI_API_KEY 403 ToS, auth-expired, and acco
   assert.equal(parseAgyQuotaNotice("⚠ rate limit reached"), undefined);
   assert.equal(isAgyQuotaError("rate limit reached"), false);
 
+  // agy 1.5.28 NON_RETRYABLE_QUOTA_EXCEEDED errors must route as non-retryable quota errors.
+  assert.deepEqual(
+    parseAgyErrorBanner(
+      "⚠ NON_RETRYABLE_QUOTA_EXCEEDED (code 429): Request denied due to account limit.",
+    ),
+    {
+      kind: "quota",
+      message: "NON_RETRYABLE_QUOTA_EXCEEDED (code 429): Request denied due to account limit.",
+      resetsIn: undefined,
+    },
+  );
+  assert.deepEqual(parseAgyQuotaNotice("NON_RETRYABLE_QUOTA_EXCEEDED: Daily limit reached."), {
+    message: "NON_RETRYABLE_QUOTA_EXCEEDED: Daily limit reached.",
+    resetsIn: undefined,
+  });
+  assert.equal(isAgyQuotaError("NON_RETRYABLE_QUOTA_EXCEEDED (code 429): Request denied."), true);
+  assert.equal(isAgyQuotaError("quota_exceeded"), true);
+  assert.equal(
+    parseAgyQuotaNotice("The quota exceeded error happens when a limit is hit."),
+    undefined,
+  );
+  assert.equal(
+    parseAgyErrorBanner("The quota exceeded error happens when a limit is hit."),
+    undefined,
+  );
+
   const thoughtGuard = new AgyQuotaTurnTracker();
   thoughtGuard.noteThought();
   thoughtGuard.noteText("⚠ 5-hour usage limit reached");

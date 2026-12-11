@@ -1,11 +1,14 @@
+import type { spawn } from "node:child_process";
 import { promises as fs, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { gte, valid } from "semver";
 import which from "which";
 import { execAgyCommand } from "./process-tree.ts";
+import { makeAbortError } from "./shared.ts";
 
-/** Minimum `agy` CLI version required (per-turn `session/fork` via `messageId`, `agy login`, usage unavailable omission, multimodal `audio`/embedded prompts, `-32602` validation, single-process HTTP MCP, `forceAllToolsEager`, `agy usage`, `-32002`, native `~/.agents/skills`). */
+/** Minimum `agy` CLI version required. */
 const MIN_AGY_VERSION = "1.5.28";
 
 const AGY_INSTALL_HINT =
@@ -82,9 +85,17 @@ export interface AgyBinaryInfo {
 type VersionRunner = (binary: string, signal?: AbortSignal) => Promise<string>;
 
 const verifiedCache = new Map<string, { fingerprint: string; info: AgyBinaryInfo }>();
+const inFlightChecks = new Map<
+  string,
+  { promise: Promise<AgyBinaryInfo>; waiters: number; abort: AbortController }
+>();
 
 export function resetAgyBinaryCache(): void {
   verifiedCache.clear();
+  for (const entry of inFlightChecks.values()) {
+    entry.abort.abort();
+  }
+  inFlightChecks.clear();
 }
 
 async function defaultVersionRunner(binary: string, signal?: AbortSignal): Promise<string> {
@@ -124,23 +135,134 @@ export async function checkAgyBinary(options?: {
     return cached.info;
   }
 
-  const runVersion = options?.runner ?? defaultVersionRunner;
-  const output = await runVersion(binary, options?.signal);
-  const version = parseAgyVersion(output);
-  if (!version) {
-    throw new AgyCompatibilityError(
-      `Could not determine Antigravity CLI version from \`${binary} --version\` output: ${JSON.stringify(output)}. ${AGY_INSTALL_HINT}`,
-      { binaryPath: binary },
-    );
+  const runProbe = async (probeSignal?: AbortSignal): Promise<AgyBinaryInfo> => {
+    const runVersion = options?.runner ?? defaultVersionRunner;
+    const output = await runVersion(binary, probeSignal);
+    const version = parseAgyVersion(output);
+    if (!version) {
+      throw new AgyCompatibilityError(
+        `Could not determine Antigravity CLI version from \`${binary} --version\` output: ${JSON.stringify(output)}. ${AGY_INSTALL_HINT}`,
+        { binaryPath: binary },
+      );
+    }
+    if (!gte(version, MIN_AGY_VERSION)) {
+      throw new AgyCompatibilityError(
+        `Antigravity CLI v${version} is too old for \`agy acp\`. Upgrade to >= v${MIN_AGY_VERSION}. ${AGY_INSTALL_HINT}`,
+        { detectedVersion: version, binaryPath: binary },
+      );
+    }
+
+    const info: AgyBinaryInfo = { binary, version };
+    verifiedCache.set(binary, { fingerprint, info });
+    return info;
+  };
+
+  if (options?.runner) {
+    return runProbe(options.signal);
   }
-  if (!gte(version, MIN_AGY_VERSION)) {
-    throw new AgyCompatibilityError(
-      `Antigravity CLI v${version} is too old for \`agy acp\`. Upgrade to >= v${MIN_AGY_VERSION}. ${AGY_INSTALL_HINT}`,
-      { detectedVersion: version, binaryPath: binary },
-    );
+  if (options?.signal?.aborted) {
+    throw makeAbortError("Antigravity version probe aborted.");
   }
 
-  const info: AgyBinaryInfo = { binary, version };
-  verifiedCache.set(binary, { fingerprint, info });
-  return info;
+  let entry = inFlightChecks.get(binary);
+  if (!entry) {
+    const abort = new AbortController();
+    const promise = runProbe(abort.signal).finally(() => {
+      if (inFlightChecks.get(binary) === entry) {
+        inFlightChecks.delete(binary);
+      }
+    });
+    entry = { promise, waiters: 0, abort };
+    inFlightChecks.set(binary, entry);
+  }
+
+  entry.waiters += 1;
+  const releaseWaiter = () => {
+    entry.waiters -= 1;
+    if (entry.waiters <= 0) {
+      if (inFlightChecks.get(binary) === entry) {
+        inFlightChecks.delete(binary);
+      }
+      entry.abort.abort();
+    }
+  };
+  const signal = options?.signal;
+  if (!signal) {
+    try {
+      return await entry.promise;
+    } finally {
+      releaseWaiter();
+    }
+  }
+
+  return new Promise<AgyBinaryInfo>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      signal.removeEventListener("abort", onCallerAbort);
+    };
+    const onCallerAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      releaseWaiter();
+      reject(makeAbortError("Antigravity version probe aborted."));
+    };
+    signal.addEventListener("abort", onCallerAbort, { once: true });
+    entry.promise.then(
+      (info) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        releaseWaiter();
+        resolve(info);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        releaseWaiter();
+        reject(err);
+      },
+    );
+  });
+}
+
+export interface AgyAuthStatus {
+  signedIn: boolean;
+  summary: string;
+}
+
+/** Check `agy login --status` (added in agy 1.5.28) without starting an ACP session. */
+export async function checkAgyAuthStatus(options?: {
+  binary?: string;
+  binaryPath?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  spawnProcess?: typeof spawn;
+}): Promise<AgyAuthStatus> {
+  const binary = options?.binary ?? getAgyBinary(options?.binaryPath);
+  const timeoutMs = options?.timeoutMs ?? AGY_PROBE_TIMEOUT_MS;
+  const res = await execAgyCommand(binary, ["login", "--status"], {
+    signal: options?.signal,
+    timeoutMs,
+    spawnProcess: options?.spawnProcess,
+    abortMessage: "Antigravity auth status check aborted.",
+    timeoutMessage: `Timed out waiting for \`${binary} login --status\` after ${timeoutMs}ms.`,
+  });
+  const firstLine = stripVTControlCharacters(`${res.stdout}\n${res.stderr}`)
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .find(Boolean);
+
+  if (res.code === 0) {
+    return { signedIn: true, summary: firstLine || "Signed in" };
+  }
+  if (!firstLine) {
+    return { signedIn: false, summary: "Not signed in (run `agy login`)" };
+  }
+  return {
+    signedIn: false,
+    summary: /\bagy login\b/i.test(firstLine) ? firstLine : `${firstLine} (run \`agy login\`)`,
+  };
 }

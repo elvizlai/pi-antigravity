@@ -100,10 +100,6 @@ export interface AgyAcpClientOptions {
       windowsHide?: boolean;
     },
   ) => ChildProcessWithoutNullStreams;
-  onPermissionRequest?: (
-    request: AcpPermissionRequest,
-  ) => Promise<{ outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" } }>;
-  onStderr?: (chunk: string) => void;
 }
 
 interface PendingRpc {
@@ -114,6 +110,15 @@ interface PendingRpc {
 
 const MAX_STDERR_BYTES = 8_192;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
+
+export const ACP_AUTH_REQUIRED_CODE = -32000;
+
+/** True when `err` is an ACP JSON-RPC `-32000` (authentication required) error. */
+export function isAcpAuthRequiredError(err: unknown): boolean {
+  return (
+    err instanceof Error && (err as Error & { code?: unknown }).code === ACP_AUTH_REQUIRED_CODE
+  );
+}
 
 export const ACP_SESSION_NOT_FOUND_CODE = -32002;
 
@@ -158,8 +163,6 @@ export class AgyAcpClient {
   readonly #child: ChildProcessWithoutNullStreams;
   readonly #pending = new Map<number, PendingRpc>();
   readonly #sessionListeners = new Map<string, Set<(update: Record<string, unknown>) => void>>();
-  readonly #onPermissionRequest?: AgyAcpClientOptions["onPermissionRequest"];
-  readonly #onStderr?: AgyAcpClientOptions["onStderr"];
   readonly #cancelGraceMs: number;
   #nextId = 1;
   #stderrTail = "";
@@ -170,8 +173,6 @@ export class AgyAcpClient {
   #forceTerminate?: (err: Error) => void;
 
   constructor(options: AgyAcpClientOptions) {
-    this.#onPermissionRequest = options.onPermissionRequest;
-    this.#onStderr = options.onStderr;
     this.#cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
 
     const args = ["acp", "--dangerously-skip-permissions"];
@@ -197,6 +198,10 @@ export class AgyAcpClient {
     });
     registerProcessGroupDeathHooks();
     trackProcessGroup(this.#child.pid);
+    if (process.platform === "win32") {
+      // Untrack on exit so host shutdown never taskkills a PID Windows later reuses.
+      this.#child.once("exit", () => untrackProcessGroup(this.#child.pid));
+    }
 
     // Guard against unhandled EPIPE if agy closes stdin right as we write.
     this.#child.stdin.on("error", () => {});
@@ -204,7 +209,6 @@ export class AgyAcpClient {
     this.#child.stderr.on("data", (chunk) => {
       const text = String(chunk);
       this.#stderrTail = (this.#stderrTail + text).slice(-MAX_STDERR_BYTES);
-      this.#onStderr?.(text);
     });
 
     const rl = createInterface({ input: this.#child.stdout, crlfDelay: Number.POSITIVE_INFINITY });
@@ -386,17 +390,10 @@ export class AgyAcpClient {
             ? (params.options as AcpPermissionOption[])
             : undefined,
         };
-        let result: {
-          outcome: { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
-        };
-        if (this.#onPermissionRequest) {
-          result = await this.#onPermissionRequest(req);
-        } else {
-          const optionId = selectPermissionOptionId(req.options);
-          result = optionId
-            ? { outcome: { outcome: "selected", optionId } }
-            : { outcome: { outcome: "cancelled" } };
-        }
+        const optionId = selectPermissionOptionId(req.options);
+        const result = optionId
+          ? { outcome: { outcome: "selected", optionId } }
+          : { outcome: { outcome: "cancelled" } };
         this.#writeMessage({ jsonrpc: "2.0", id, result });
       } catch (err) {
         try {
@@ -456,17 +453,39 @@ export class AgyAcpClient {
     );
   }
 
+  async listSessions(options?: AcpRpcCallOptions): Promise<unknown> {
+    return this.#request("session/list", {}, options);
+  }
+
+  #buildSessionMeta(options: {
+    messageId?: string;
+    systemPromptAppend?: string;
+  }): Record<string, unknown> | undefined {
+    const meta: Record<string, unknown> = {};
+    const messageId = options.messageId?.trim();
+    if (messageId) {
+      meta.jetbrains = { air: { fork: { messageId } } };
+    }
+    if (options.systemPromptAppend !== undefined) {
+      meta.antigravity = { systemPrompt: { append: options.systemPromptAppend } };
+    }
+    return Object.keys(meta).length > 0 ? meta : undefined;
+  }
+
   async newSession(options: {
     cwd: string;
     mcpServers?: readonly AcpHttpMcpServer[];
+    systemPromptAppend?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<AcpSessionResult> {
+    const meta = this.#buildSessionMeta({ systemPromptAppend: options.systemPromptAppend });
     return this.#request<AcpSessionResult>(
       "session/new",
       {
         cwd: options.cwd,
         mcpServers: options.mcpServers ?? [],
+        ...(meta ? { _meta: meta } : {}),
       },
       { signal: options.signal, timeoutMs: options.timeoutMs },
     );
@@ -476,15 +495,18 @@ export class AgyAcpClient {
     sessionId: string;
     cwd: string;
     mcpServers?: readonly AcpHttpMcpServer[];
+    systemPromptAppend?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<AcpSessionResult> {
+    const meta = this.#buildSessionMeta({ systemPromptAppend: options.systemPromptAppend });
     const result = await this.#request<AcpSessionResult>(
       "session/resume",
       {
         sessionId: options.sessionId,
         cwd: options.cwd,
         mcpServers: options.mcpServers ?? [],
+        ...(meta ? { _meta: meta } : {}),
       },
       { signal: options.signal, timeoutMs: options.timeoutMs },
     );
@@ -506,17 +528,21 @@ export class AgyAcpClient {
     cwd: string;
     mcpServers?: readonly AcpHttpMcpServer[];
     messageId?: string;
+    systemPromptAppend?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<AcpSessionResult> {
-    const messageId = options.messageId?.trim();
+    const meta = this.#buildSessionMeta({
+      messageId: options.messageId,
+      systemPromptAppend: options.systemPromptAppend,
+    });
     const result = await this.#request<AcpSessionResult>(
       "session/fork",
       {
         sessionId: options.sessionId,
         cwd: options.cwd,
         mcpServers: options.mcpServers ?? [],
-        ...(messageId ? { _meta: { jetbrains: { air: { fork: { messageId } } } } } : {}),
+        ...(meta ? { _meta: meta } : {}),
       },
       { signal: options.signal, timeoutMs: options.timeoutMs },
     );
@@ -627,13 +653,16 @@ export class AgyAcpClient {
 
   #waitForExitWithin(ms: number): Promise<boolean> {
     if (this.#exited) return Promise.resolve(true);
+    let t: ReturnType<typeof setTimeout> | undefined;
     return Promise.race([
       this.#exitPromise.then(() => true),
       new Promise<boolean>((resolve) => {
-        const t = setTimeout(() => resolve(false), ms);
+        t = setTimeout(() => resolve(false), ms);
         t.unref?.();
       }),
-    ]);
+    ]).finally(() => {
+      if (t) clearTimeout(t);
+    });
   }
 
   async dispose(graceMs = 2_500): Promise<void> {

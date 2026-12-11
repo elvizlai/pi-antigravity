@@ -226,6 +226,11 @@ export class AgyPiBridge {
     return this.#catalogRevision;
   }
 
+  /** Revision-tagged MCP server name so `agy` re-fetches `tools/list` on warm `session/resume` without respawning. */
+  get mcpServerName(): string {
+    return `${this.serverName}-r${this.#catalogRevision}`;
+  }
+
   /**
    * Replace the dynamic tool set (used for `pi__activate_skill`, handled
    * in-process without a pi toolUse round-trip). The whole set is swapped
@@ -540,6 +545,9 @@ export class AgyPiBridge {
         };
       }
       default:
+        if (rpc.id === undefined) {
+          return { sessionId }; // JSON-RPC 2.0 notifications (e.g. notifications/roots/list_changed)
+        }
         return {
           sessionId,
           response: {

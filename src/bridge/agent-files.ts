@@ -4,12 +4,12 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { PiToolInfo } from "./server.ts";
 
-const PI_TOOLS_AGENT_DESCRIPTION =
-  "Complete Pi requests using the current Pi session tools through its MCP bridge.";
+const TOOLLESS_AGENT_DESCRIPTION =
+  "Run Pi ACP sessions with agy built-in tools disabled (`tools: []`); per-session instructions come via `_meta.antigravity.systemPrompt.append`.";
+const TOOLLESS_AGENT_BODY = "# System Prompt\n\nFollow the session system prompt and instructions.";
 
-function piToolsAgentPrompt(serverName: string): string {
+export function piToolsSystemPrompt(serverName: string): string {
   return [
-    "# System Prompt",
     "You are the agent for the current Pi coding session. Complete the user request using Pi tools.",
     `Your tools are provided by the MCP server ${serverName}. Use the exact MCP tool names and schemas it exposes.`,
     "Relayed Pi instructions refer to tools by their Pi names; match them to the tools exposed by this bridge.",
@@ -19,9 +19,17 @@ function piToolsAgentPrompt(serverName: string): string {
   ].join("\n\n");
 }
 
-export interface PiToolsAgentBridge {
-  serverName: string;
+export function auxToolsSystemPrompt(serverName: string): string {
+  return [
+    "You are completing a standalone auxiliary Pi task (such as a read-only review, arbiter decision, or scoped subagent request).",
+    `Your only tools are provided by the MCP server ${serverName}. Use the exact MCP tool names and schemas it exposes.`,
+    "Instructions in the prompt may refer to tools by their Pi names; match them to the corresponding bridged tools exposed by this server.",
+    "Do not attempt to invoke any tools outside this MCP server.",
+  ].join("\n\n");
 }
+
+export const TOOLLESS_SYSTEM_PROMPT =
+  "Follow the instructions in the prompt directly. Do not attempt to invoke tools.";
 
 export interface PiToolsAgentOptions {
   /** Override the agent file directory (defaults to `~/.gemini/config/agents`). */
@@ -51,31 +59,23 @@ function defaultIsPidDead(pid: number): boolean {
 }
 
 /**
- * Format an `agy --agent` definition (`~/.gemini/config/agents/<name>/agent.md`).
- *
- * Uses strictly documented agent frontmatter fields (`name`, `description`,
- * `mainAgent`, `subagent`, `tools`) to restrict built-in tools while the loopback
- * HTTP MCP server is attached via standard ACP `session/new` and `session/resume`.
+ * Create a static toolless `agy --agent` definition (`~/.gemini/config/agents/<name>/agent.md`)
+ * disabling `agy` built-in tools (`tools: []`). Role and MCP bridge instructions are supplied
+ * per-session via ACP `_meta.antigravity.systemPrompt.append`.
  */
-function formatPiToolsAgentFile(agentName: string, bridge: PiToolsAgentBridge): string {
+export function createToollessAgent(options?: PiToolsAgentOptions): PiToolsAgentHandle {
+  const agentName = options?.agentName ?? `pi-tools-${process.pid}-${randomUUID()}`;
+  const agentsDir = options?.agentsDir ?? path.join(homedir(), ".gemini", "config", "agents");
+  const agentDir = path.join(agentsDir, agentName);
+  const agentFile = path.join(agentDir, "agent.md");
   const definition = {
     name: agentName,
-    description: PI_TOOLS_AGENT_DESCRIPTION,
+    description: TOOLLESS_AGENT_DESCRIPTION,
     mainAgent: true,
     subagent: false,
     tools: [],
   };
-
-  return `---\n${JSON.stringify(definition, null, 2)}\n---\n\n${piToolsAgentPrompt(bridge.serverName)}\n`;
-}
-
-function createStaticAgentHandle(
-  agentName: string,
-  content: string,
-  agentsDir: string = path.join(homedir(), ".gemini", "config", "agents"),
-): PiToolsAgentHandle {
-  const agentDir = path.join(agentsDir, agentName);
-  const agentFile = path.join(agentDir, "agent.md");
+  const content = `---\n${JSON.stringify(definition, null, 2)}\n---\n\n${TOOLLESS_AGENT_BODY}\n`;
 
   return {
     agentName,
@@ -89,78 +89,6 @@ function createStaticAgentHandle(
       await rm(agentDir, { recursive: true, force: true });
     },
   };
-}
-
-/**
- * Create a static agy agent markdown definition (`~/.gemini/config/agents/<name>/agent.md`)
- * that scopes `agy` built-in tools and points prompts at this Pi process's ACP MCP bridge.
- */
-export function createPiToolsAgent(
-  bridge: PiToolsAgentBridge,
-  options?: PiToolsAgentOptions,
-): PiToolsAgentHandle {
-  const agentName = options?.agentName ?? `pi-tools-${process.pid}-${randomUUID()}`;
-  return createStaticAgentHandle(
-    agentName,
-    formatPiToolsAgentFile(agentName, bridge),
-    options?.agentsDir,
-  );
-}
-
-const AUX_TOOLS_AGENT_DESCRIPTION =
-  "Complete standalone auxiliary Pi tasks using only the scoped MCP bridge tools.";
-
-function auxToolsAgentPrompt(serverName: string): string {
-  return [
-    "# System Prompt",
-    "You are completing a standalone auxiliary Pi task (such as a read-only review, arbiter decision, or scoped subagent request).",
-    `Your only tools are provided by the MCP server ${serverName}. Use the exact MCP tool names and schemas it exposes.`,
-    "Instructions in the prompt may refer to tools by their Pi names; match them to the corresponding bridged tools exposed by this server.",
-    "Do not attempt to invoke any tools outside this MCP server.",
-  ].join("\n\n");
-}
-
-/**
- * Create a static agy agent markdown definition (`~/.gemini/config/agents/<name>/agent.md`)
- * with all built-in tools disabled, scoped strictly to an isolated auxiliary MCP bridge.
- */
-export function createAuxiliaryToolsAgent(
-  bridge: PiToolsAgentBridge,
-  options?: PiToolsAgentOptions,
-): PiToolsAgentHandle {
-  const agentName = options?.agentName ?? `pi-aux-${process.pid}-${randomUUID()}`;
-  const definition = {
-    name: agentName,
-    description: AUX_TOOLS_AGENT_DESCRIPTION,
-    mainAgent: true,
-    subagent: false,
-    tools: [],
-  };
-  const content = `---\n${JSON.stringify(definition, null, 2)}\n---\n\n${auxToolsAgentPrompt(bridge.serverName)}\n`;
-  return createStaticAgentHandle(agentName, content, options?.agentsDir);
-}
-
-const TOOLLESS_AGENT_DESCRIPTION = "Complete standalone Pi requests without tools.";
-const TOOLLESS_AGENT_PROMPT = [
-  "# System Prompt",
-  "Follow the instructions in the prompt directly. Do not attempt to invoke tools.",
-].join("\n\n");
-
-/**
- * Create a static agy agent markdown definition (`~/.gemini/config/agents/<name>/agent.md`)
- * with all built-in tools disabled and no MCP bridge, for isolated one-off requests.
- */
-export function createToollessAgent(options?: PiToolsAgentOptions): PiToolsAgentHandle {
-  const agentName = options?.agentName ?? `pi-ephemeral-${process.pid}-${randomUUID()}`;
-  const definition = {
-    name: agentName,
-    description: TOOLLESS_AGENT_DESCRIPTION,
-    mainAgent: true,
-    subagent: false,
-    tools: [],
-  };
-  const content = `---\n${JSON.stringify(definition, null, 2)}\n---\n\n${TOOLLESS_AGENT_PROMPT}\n`;
-  return createStaticAgentHandle(agentName, content, options?.agentsDir);
 }
 
 /**

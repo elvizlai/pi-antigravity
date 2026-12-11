@@ -23,7 +23,6 @@ import {
   buildSeededSessionPrompt,
   extractSystemPromptAppend,
   extractTrailingUserPrompt,
-  MAX_AGY_PROMPT_BYTES,
 } from "./prompt.ts";
 import type { AgyRuntime } from "./runtime.ts";
 import type { SessionEntryLike } from "./state.ts";
@@ -240,9 +239,6 @@ export function createAntigravityStreamSimple(
         const systemPromptAppend = extractSystemPromptAppend(context.messages, {
           omitPiToolSections: !isAuxiliaryWithTools && (isEphemeral || runtime.toolMode !== "pi"),
         });
-        const reservedSysBytes = systemPromptAppend
-          ? Buffer.byteLength(systemPromptAppend, "utf8") + 2
-          : 0;
         const initialPayload: AgyStreamPayload = {
           modelId: model.id,
           effort: options?.reasoning,
@@ -251,10 +247,7 @@ export function createAntigravityStreamSimple(
           prompt: isAuxContinuation
             ? []
             : isEphemeral || isAuxiliaryWithTools
-              ? buildSeededSessionPrompt(context.messages, {
-                  allowImages,
-                  maxBytes: Math.max(1_024, MAX_AGY_PROMPT_BYTES - reservedSysBytes),
-                })
+              ? buildSeededSessionPrompt(context.messages, { allowImages })
               : extractTrailingUserPrompt(context.messages, { allowImages }),
           systemPromptAppend,
         };

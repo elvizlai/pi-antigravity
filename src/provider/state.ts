@@ -31,19 +31,10 @@ export interface SessionEntryLike {
   message?: { role?: string };
 }
 
-export interface AgyForkCandidate {
-  parentSessionId: string;
-  markerEntryId: string;
-  conversationId: string;
-  cwd: string;
-  turns: number;
-  lastMessageId?: string;
-}
-
 export interface AgyForkSource {
   conversationId: string;
   turns: number;
-  messageId?: string;
+  messageId: string;
 }
 
 export type AgyBranchResolution =
@@ -329,16 +320,11 @@ export function resolveInTurnBranchState(
   return "ok";
 }
 
-/**
- * Identify a fork candidate when a newly cloned/forked Pi session's branch ends
- * cleanly on a valid parent `antigravity-state` conversation marker (`turns > 0`,
- * same `cwd`) with no trailing context-mutating entries.
- */
-export function findAgyForkCandidate(
+function findDirectForkSource(
   sessionId: string,
   cwd: string,
   branchEntries: readonly SessionEntryLike[],
-): AgyForkCandidate | undefined {
+): AgyForkSource | undefined {
   for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
     const entry = branchEntries[i];
     if (entry.type === "custom" && entry.customType === AGY_STATE_ENTRY_TYPE) {
@@ -349,18 +335,14 @@ export function findAgyForkCandidate(
         state.turns <= 0 ||
         state.cwd !== cwd ||
         state.sessionId === sessionId ||
-        typeof entry.id !== "string" ||
-        entry.id.length === 0
+        !state.lastMessageId
       ) {
         return undefined;
       }
       return {
-        parentSessionId: state.sessionId,
-        markerEntryId: entry.id,
         conversationId: state.conversationId,
-        cwd: state.cwd,
         turns: state.turns,
-        ...(state.lastMessageId ? { lastMessageId: state.lastMessageId } : {}),
+        messageId: state.lastMessageId,
       };
     }
 
@@ -371,91 +353,17 @@ export function findAgyForkCandidate(
   return undefined;
 }
 
-/**
- * Verify that `candidate.markerEntryId` sits at the exact context tip of its
- * parent Pi session: no later turn markers for that conversation anywhere in the
- * parent file, and no descendant context-mutating or `antigravity-state` entries
- * beneath `markerEntryId`.
- */
-export function verifyParentSessionForkable(
-  parentHeaderId: string | undefined,
-  parentEntries: readonly SessionEntryLike[],
-  candidate: AgyForkCandidate,
-): boolean {
-  if (!parentHeaderId || parentHeaderId !== candidate.parentSessionId) {
-    return false;
-  }
-
-  let foundMarker = false;
-  const childrenByParent = new Map<string, SessionEntryLike[]>();
-
-  for (const entry of parentEntries) {
-    if (typeof entry.parentId === "string" && entry.parentId.length > 0) {
-      let children = childrenByParent.get(entry.parentId);
-      if (!children) {
-        children = [];
-        childrenByParent.set(entry.parentId, children);
-      }
-      children.push(entry);
-    }
-
-    if (entry.type === "custom" && entry.customType === AGY_STATE_ENTRY_TYPE) {
-      const state = parseAgyStateEntry(entry.data);
-      if (!state) continue;
-      if (
-        entry.id === candidate.markerEntryId &&
-        state.kind === "conversation" &&
-        state.sessionId === candidate.parentSessionId &&
-        state.conversationId === candidate.conversationId &&
-        state.cwd === candidate.cwd &&
-        state.turns === candidate.turns
-      ) {
-        foundMarker = true;
-      }
-    }
-  }
-
-  if (
-    !foundMarker ||
-    hasAdvancedConversationTurn(
-      parentEntries,
-      candidate.parentSessionId,
-      candidate.conversationId,
-      candidate.turns,
-    )
-  ) {
-    return false;
-  }
-
-  const queue: string[] = [candidate.markerEntryId];
-  const visited = new Set<string>(queue);
-  for (let i = 0; i < queue.length; i += 1) {
-    const parentId = queue[i];
-    const children = childrenByParent.get(parentId);
-    if (!children) continue;
-    for (const child of children) {
-      if (child.type === "custom" && child.customType === AGY_STATE_ENTRY_TYPE) {
-        if (parseAgyStateEntry(child.data)) {
-          return false;
-        }
-      } else if (!NON_CONTEXT_ENTRY_TYPES.has(child.type)) {
-        return false;
-      }
-      if (typeof child.id === "string" && child.id.length > 0 && !visited.has(child.id)) {
-        visited.add(child.id);
-        queue.push(child.id);
-      }
-    }
-  }
-
-  return true;
-}
-
 function findTrailingAssistantLeafId(
   branchEntries: readonly SessionEntryLike[],
 ): string | undefined {
   for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
     const entry = branchEntries[i];
+    if (entry.type === "custom" && entry.customType === AGY_STATE_ENTRY_TYPE) {
+      if (parseAgyStateEntry(entry.data)) {
+        return undefined;
+      }
+      continue;
+    }
     if (entry.type === "message" && entry.message?.role === "assistant") {
       return typeof entry.id === "string" && entry.id.length > 0 ? entry.id : undefined;
     }
@@ -470,39 +378,32 @@ function findTrailingAssistantLeafId(
  * Resolve the forkable parent `agy` conversation for a newly cloned or forked
  * Pi session:
  * - When the branch ends on a parent `antigravity-state` carrying `lastMessageId`,
- *   per-turn ACP `session/fork` (`_meta.jetbrains.air.fork`) can branch directly
- *   after that turn even if the parent conversation later advanced.
- * - Otherwise, reads `previousSessionFile` to either resolve a direct trailing
- *   `antigravity-state` child of an assistant leaf (after `/tree` + `/clone`) or
- *   verify exact parent-tip soundness for legacy markers without `lastMessageId`.
+ *   per-turn ACP `session/fork` (`_meta.jetbrains.air.fork`) branches directly
+ *   after that turn without reading `previousSessionFile`.
+ * - Otherwise, when the branch ends on an assistant leaf (e.g. after `/tree` +
+ *   `/clone`), reads `previousSessionFile` to resolve its direct trailing
+ *   `antigravity-state` marker carrying `lastMessageId`.
  */
 export async function resolveForkableParentAgyConversation(options: {
   sessionId: string;
   cwd: string;
   branchEntries: readonly SessionEntryLike[];
-  previousSessionFile: string | undefined;
+  previousSessionFile?: string;
   signal?: AbortSignal;
 }): Promise<AgyForkSource | undefined> {
-  if (!options.previousSessionFile || options.signal?.aborted) {
+  if (options.signal?.aborted) {
     return undefined;
   }
-  const directCandidate = findAgyForkCandidate(
-    options.sessionId,
-    options.cwd,
-    options.branchEntries,
-  );
-  if (directCandidate?.lastMessageId) {
-    return {
-      conversationId: directCandidate.conversationId,
-      turns: directCandidate.turns,
-      messageId: directCandidate.lastMessageId,
-    };
+  const directSource = findDirectForkSource(options.sessionId, options.cwd, options.branchEntries);
+  if (directSource) {
+    return directSource;
   }
 
-  const trailingAssistantLeafId = directCandidate
-    ? undefined
-    : findTrailingAssistantLeafId(options.branchEntries);
-  if (!directCandidate && !trailingAssistantLeafId) {
+  if (!options.previousSessionFile) {
+    return undefined;
+  }
+  const trailingAssistantLeafId = findTrailingAssistantLeafId(options.branchEntries);
+  if (!trailingAssistantLeafId) {
     return undefined;
   }
 
@@ -549,41 +450,23 @@ export async function resolveForkableParentAgyConversation(options: {
     });
   }
 
-  let candidate = directCandidate;
-  if (!candidate && trailingAssistantLeafId) {
-    const trailing = findTrailingAgyStateForLeaf(
-      trailingAssistantLeafId,
-      buildChildrenIndex(parentEntries),
-    );
-    if (
-      trailing?.state.kind !== "conversation" ||
-      trailing.state.turns <= 0 ||
-      trailing.state.cwd !== options.cwd ||
-      trailing.state.sessionId === options.sessionId ||
-      typeof trailing.entry.id !== "string" ||
-      trailing.entry.id.length === 0
-    ) {
-      return undefined;
-    }
-    candidate = {
-      parentSessionId: trailing.state.sessionId,
-      markerEntryId: trailing.entry.id,
-      conversationId: trailing.state.conversationId,
-      cwd: trailing.state.cwd,
-      turns: trailing.state.turns,
-      ...(trailing.state.lastMessageId ? { lastMessageId: trailing.state.lastMessageId } : {}),
-    };
-    if (candidate.lastMessageId && parentHeaderId === candidate.parentSessionId) {
-      return {
-        conversationId: candidate.conversationId,
-        turns: candidate.turns,
-        messageId: candidate.lastMessageId,
-      };
-    }
+  const trailing = findTrailingAgyStateForLeaf(
+    trailingAssistantLeafId,
+    buildChildrenIndex(parentEntries),
+  );
+  if (
+    trailing?.state.kind !== "conversation" ||
+    trailing.state.turns <= 0 ||
+    trailing.state.cwd !== options.cwd ||
+    trailing.state.sessionId === options.sessionId ||
+    !trailing.state.lastMessageId ||
+    parentHeaderId !== trailing.state.sessionId
+  ) {
+    return undefined;
   }
-
-  if (!candidate) return undefined;
-  return verifyParentSessionForkable(parentHeaderId, parentEntries, candidate)
-    ? { conversationId: candidate.conversationId, turns: candidate.turns }
-    : undefined;
+  return {
+    conversationId: trailing.state.conversationId,
+    turns: trailing.state.turns,
+    messageId: trailing.state.lastMessageId,
+  };
 }

@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import path from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
@@ -8,7 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { checkAgyBinary } from "./src/acp/binary.ts";
+import { type AgyAuthStatus, checkAgyAuthStatus, checkAgyBinary } from "./src/acp/binary.ts";
 import {
   getFallbackModels,
   mergeModelLists,
@@ -16,6 +15,7 @@ import {
   modelsFromCachedEntries,
   probeAgyModels,
 } from "./src/acp/models.ts";
+import { isAbortError } from "./src/acp/shared.ts";
 import { type AgyUsageReport, fetchAgyUsage, formatAgyUsageShort } from "./src/acp/usage.ts";
 import { hasHostHindsightTools, sweepDeadPiToolsAgents } from "./src/bridge/agent-files.ts";
 import { AgyPiBridge, selectBridgedTools } from "./src/bridge/server.ts";
@@ -27,7 +27,7 @@ import {
   piPrivateSkills,
   type SkillLite,
 } from "./src/bridge/skills.ts";
-import { loadReadToolMedia } from "./src/provider/media.ts";
+import { loadReadToolMedia, probeOversizedReadMedia } from "./src/provider/media.ts";
 import {
   BRIDGE_PENDING_TOOL_MESSAGE,
   WRAPPER_TOOL_DESCRIPTION,
@@ -97,6 +97,7 @@ function parseExtraDirs(raw: unknown): string[] {
 export interface AntigravityExtensionDeps {
   fetchUsage?: typeof fetchAgyUsage;
   probeModels?: typeof probeAgyModels;
+  checkAuthStatus?: typeof checkAgyAuthStatus;
   createRuntime?: (deps: AgyRuntimeDeps) => AgyRuntime;
 }
 
@@ -105,6 +106,7 @@ export function createAntigravityExtension(
 ): (pi: ExtensionAPI) => void {
   const fetchUsage = deps.fetchUsage ?? fetchAgyUsage;
   const probeModels = deps.probeModels ?? probeAgyModels;
+  const checkAuthStatus = deps.checkAuthStatus ?? checkAgyAuthStatus;
   const buildRuntime = deps.createRuntime ?? ((runtimeDeps) => new AgyRuntime(runtimeDeps));
 
   return function antigravityExtension(pi: ExtensionAPI): void {
@@ -314,21 +316,6 @@ export function createAntigravityExtension(
       ]);
     };
 
-    const seedSkillsFromCommands = (ctx: ExtensionContext) => {
-      const skillCommands = pi
-        .getCommands()
-        .filter((cmd) => cmd.source === "skill" && Boolean(cmd.sourceInfo.path));
-      applyPrivateSkills(
-        skillCommands.map((cmd) => ({
-          name: cmd.name.replace(/^skill:/, ""),
-          description: cmd.description ?? "",
-          filePath: cmd.sourceInfo.path,
-          baseDir: path.dirname(cmd.sourceInfo.path),
-        })),
-        ctx.cwd,
-      );
-    };
-
     const createRuntimeForCwd = (cwd: string): AgyRuntime =>
       buildRuntime({
         cwd,
@@ -530,6 +517,7 @@ export function createAntigravityExtension(
           return;
         }
         toolMode = action.mode;
+        runtime?.abortWarmup();
         saveAgySettings({ toolMode });
         bridge.refreshTools();
         if (toolMode !== "pi") {
@@ -590,7 +578,8 @@ export function createAntigravityExtension(
     });
 
     pi.registerCommand("agy-doctor", {
-      description: "Verify agy CLI version, ACP transport, bridge state, and quota status",
+      description:
+        "Verify agy CLI version, auth status, ACP transport, bridge state, and quota status",
       async handler(_args, ctx) {
         const signal = lifecycleAbort.signal;
         applyCliFlagsOnce();
@@ -598,11 +587,26 @@ export function createAntigravityExtension(
         let version: string | undefined;
         let binaryError: string | undefined;
         try {
-          const info = await checkAgyBinary();
+          const info = await checkAgyBinary({ signal });
           binary = info.binary;
           version = info.version;
         } catch (err) {
+          if (signal.aborted || isAbortError(err)) return;
           binaryError = err instanceof Error ? err.message : String(err);
+        }
+        if (signal.aborted) return;
+
+        let authStatus: AgyAuthStatus | undefined;
+        if (!binaryError && binary) {
+          try {
+            authStatus = await checkAuthStatus({ binary, signal });
+          } catch (err) {
+            if (signal.aborted || isAbortError(err)) return;
+            authStatus = {
+              signedIn: false,
+              summary: err instanceof Error ? err.message : String(err),
+            };
+          }
         }
         if (signal.aborted) return;
 
@@ -615,15 +619,20 @@ export function createAntigravityExtension(
           binary,
           version,
           binaryError,
-          toolMode,
+          authStatus,
+          toolMode: formatAgyToolModeStatus(toolMode),
           executionMode,
           conversationId: runtime?.conversationId,
           bridgeStatus: bridge.running ? `running (${bridge.serverName})` : "idle",
           acpConnected: runtime?.isConnected ?? false,
-          mcpServerCount: bridgedCount,
+          bridgedToolCount: bridgedCount,
           quotaError: runtime?.lastQuotaError,
         });
-        notify(ctx, report, binaryError ? "error" : "info");
+        notify(
+          ctx,
+          report,
+          binaryError ? "error" : authStatus?.signedIn === false ? "warning" : "info",
+        );
       },
     });
 
@@ -733,13 +742,12 @@ export function createAntigravityExtension(
         if (signal.aborted) return;
       }
       syncWrapperTool(ctx);
-      seedSkillsFromCommands(ctx);
       bridge.refreshTools();
       updateStatus(ctx);
       if (ctx.model?.provider === PROVIDER_ID) {
         void refreshUsageSummary(ctx).catch(() => {});
         let forkInfo: { piSessionId: string; source: AgyForkSource } | undefined;
-        if (event.reason === "fork" && event.previousSessionFile) {
+        if (event.reason === "fork") {
           const piSessionId = ctx.sessionManager.getSessionId();
           const source = await resolveForkableParentAgyConversation({
             sessionId: piSessionId,
@@ -814,6 +822,31 @@ export function createAntigravityExtension(
           );
         }
       }
+    });
+
+    pi.on("tool_call", async (event, ctx) => {
+      if (
+        isShutdown() ||
+        toolMode !== "pi" ||
+        ctx.model?.provider !== PROVIDER_ID ||
+        !ctx.model.input.includes("image") ||
+        event.toolName !== "read" ||
+        event.parentToolCallId !== undefined ||
+        event.input.offset !== undefined ||
+        event.input.limit !== undefined ||
+        !runtime?.hasPendingBridgeCall(event.toolCallId)
+      ) {
+        return undefined;
+      }
+      const rawPath = event.input.path;
+      if (typeof rawPath !== "string" || !rawPath.trim()) {
+        return undefined;
+      }
+      const oversizedSummary = await probeOversizedReadMedia(rawPath, ctx.cwd);
+      if (!oversizedSummary) {
+        return undefined;
+      }
+      return { block: true, reason: oversizedSummary };
     });
 
     pi.on("tool_result", async (event, ctx) => {

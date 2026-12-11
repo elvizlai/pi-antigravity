@@ -187,12 +187,13 @@ export function formatAgyDoctorReport(input: {
   binary?: string;
   version?: string;
   binaryError?: string;
+  authStatus?: { signedIn: boolean; summary: string };
   toolMode: string;
   executionMode: string;
   conversationId?: string;
   bridgeStatus: string;
   acpConnected: boolean;
-  mcpServerCount: number;
+  bridgedToolCount: number;
   quotaError?: string;
 }): string {
   const lines = ["Antigravity ACP Diagnostics (/agy-doctor)"];
@@ -201,12 +202,19 @@ export function formatAgyDoctorReport(input: {
   } else {
     lines.push(`- Binary: ${input.binary ?? "unknown"} (v${input.version ?? "?"})`);
   }
+  if (input.authStatus) {
+    lines.push(
+      input.authStatus.signedIn
+        ? `- Auth: ${input.authStatus.summary}`
+        : `- Auth: ERROR — ${input.authStatus.summary}`,
+    );
+  }
   lines.push(`- Transport: agy acp (${input.acpConnected ? "connected" : "idle"})`);
   lines.push(`- Tool mode: ${input.toolMode}`);
   lines.push(`- Execution mode: ${input.executionMode}`);
   lines.push(`- Conversation: ${input.conversationId ?? "(new on next turn)"}`);
   lines.push(`- Pi tool bridge: ${input.bridgeStatus}`);
-  lines.push(`- Active bridged Pi tools: ${input.mcpServerCount}`);
+  lines.push(`- Active bridged Pi tools: ${input.bridgedToolCount}`);
   if (input.quotaError) {
     lines.push(`- Quota warning: ${input.quotaError}`);
   }

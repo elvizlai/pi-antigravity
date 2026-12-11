@@ -30,7 +30,6 @@
         "noNonNullAssertion": "warn"
       },
       "suspicious": {
-        "noControlCharactersInRegex": "off",
         "noConfusingVoidType": "off"
       }
     }

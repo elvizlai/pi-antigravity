@@ -23,7 +23,7 @@ const MAX_API_ERROR_BANNER_LENGTH = 1_500;
 const MAX_BANNER_NON_EMPTY_LINES = 5;
 
 const QUOTA_CORE_REGEX =
-  /(?:Individual quota reached|quota(?:\s+limit)?\s+reached|(?:5-hour(?:\s+third-party)?\s+)?usage\s+limit\s+reached|You have exhausted your (?:capacity|quota)|prepaid balance is insufficient|AI credits balance is too low)/i;
+  /(?:Individual quota reached|quota(?:\s+limit)?\s+reached|(?:5-hour(?:\s+third-party)?\s+)?usage\s+limit\s+reached|You have exhausted your (?:capacity|quota)|prepaid balance is insufficient|AI credits balance is too low|\bNON_RETRYABLE_QUOTA_EXCEEDED\b|\bquota[_\s]+exceeded\b)/i;
 const RESETS_IN_REGEX = /Resets in\s+([^\n.]+)/i;
 const API_ERROR_BANNER_REGEX =
   /^(?:[A-Z][A-Z0-9_]{2,}(?:\s*\(code\s*\d+\))?:\s+\S+|(?:API|RPC|Authentication|Network|Internal)\s+error\b.*|Error(?:\s*\(code\s*\d+\))?:\s+\S+|(?:agent executor error|failed to construct executor):\s+\S+)/;
@@ -43,7 +43,7 @@ export function parseAgyQuotaNotice(text: string): AgyQuotaNotice | undefined {
   const firstLine = trimmed.split("\n", 1)[0]?.trim() ?? "";
   const looksLikeBanner =
     firstLine.startsWith(QUOTA_PREFIX) ||
-    /^(?:Error:\s*)?(?:Individual quota reached|5-hour(?:\s+third-party)?\s+usage\s+limit\s+reached|Your organization's prepaid balance|Your AI credits balance)\b/i.test(
+    /^(?:Error:\s*)?(?:Individual quota reached|5-hour(?:\s+third-party)?\s+usage\s+limit\s+reached|Your organization's prepaid balance|Your AI credits balance|NON_RETRYABLE_QUOTA_EXCEEDED)\b/i.test(
       firstLine,
     );
   if (!looksLikeBanner || !QUOTA_CORE_REGEX.test(trimmed)) return undefined;
@@ -137,9 +137,7 @@ export function classifyAgyApiError(message: string): ClassifiedAgyApiError {
   if (TRANSIENT_USER_BANNER_REGEX.test(trimmed)) {
     return {
       category: "transient",
-      message: /^Upstream provider returned an error:/i.test(trimmed)
-        ? trimmed
-        : `Upstream provider returned an error: ${trimmed}`,
+      message: `Upstream provider returned an error: ${trimmed}`,
     };
   }
   if (AUTH_EXPIRED_BANNER_REGEX.test(trimmed)) {

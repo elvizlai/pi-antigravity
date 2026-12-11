@@ -171,11 +171,21 @@ export function execAgyCommand(
 
     registerProcessGroupDeathHooks();
     trackProcessGroup(child.pid);
+    if (process.platform === "win32") {
+      // Untrack on exit so host shutdown never taskkills a PID Windows later reuses.
+      child.once("exit", () => untrackProcessGroup(child.pid));
+    }
 
     let stdout = "";
+    let stdoutBytes = 0;
     let stderr = "";
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const destroyPipes = () => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
 
     const cleanup = () => {
       if (timer) {
@@ -195,6 +205,7 @@ export function execAgyCommand(
 
     const onAbort = () => {
       killProcessTree(child.pid);
+      destroyPipes();
       fail(makeAbortError(abortMessage));
     };
 
@@ -202,14 +213,19 @@ export function execAgyCommand(
 
     timer = setTimeout(() => {
       killProcessTree(child.pid);
+      destroyPipes();
       fail(new Error(options?.timeoutMessage ?? `Timed out after ${timeoutMs}ms.`));
     }, timeoutMs);
     timer.unref?.();
 
     child.stdout?.on("data", (chunk) => {
+      stdoutBytes += Buffer.isBuffer(chunk)
+        ? chunk.length
+        : Buffer.byteLength(String(chunk), "utf-8");
       stdout += String(chunk);
-      if (Buffer.byteLength(stdout, "utf-8") > maxBufferBytes) {
+      if (stdoutBytes > maxBufferBytes) {
         killProcessTree(child.pid);
+        destroyPipes();
         fail(new Error(options?.maxBufferMessage ?? "stdout maxBuffer exceeded"));
       }
     });

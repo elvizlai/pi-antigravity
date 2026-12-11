@@ -156,12 +156,12 @@ async function readSkillBundle(skill: SkillLite): Promise<{
   const resources: string[] = [];
   try {
     const entries = await readdir(skill.baseDir, { withFileTypes: true });
-    for (const entry of entries) {
+    const resourceEntries = entries.filter((entry) => entry.name !== "SKILL.md");
+    for (const entry of resourceEntries) {
       if (resources.length >= MAX_RESOURCES) {
-        resources.push(`… (+${entries.length - MAX_RESOURCES} more entries)`);
+        resources.push(`… (+${resourceEntries.length - MAX_RESOURCES} more entries)`);
         break;
       }
-      if (entry.name === "SKILL.md") continue;
       resources.push(path.join(skill.baseDir, entry.name) + (entry.isDirectory() ? "/" : ""));
     }
   } catch {

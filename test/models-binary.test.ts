@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
   AgyCompatibilityError,
+  checkAgyAuthStatus,
   checkAgyBinary,
   parseAgyVersion,
   resetAgyBinaryCache,
@@ -58,6 +61,55 @@ test("parseAgyVersion and checkAgyBinary enforce >= 1.5.28 and cache per binary 
     assert.equal(info1.version, "1.5.28");
     assert.equal(info2.version, "1.5.28");
     assert.equal(runs, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    resetAgyBinaryCache();
+  }
+});
+
+test("checkAgyBinary coalesces concurrent probes and isolates caller abort", async () => {
+  resetAgyBinaryCache();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-coalesce-"));
+  const counterFile = path.join(tmpDir, "count.txt");
+  const fakeBin = path.join(tmpDir, "agy");
+  fs.writeFileSync(
+    fakeBin,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const countPath = ${JSON.stringify(counterFile)};
+const prev = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath, "utf8")) : 0;
+fs.writeFileSync(countPath, String(prev + 1));
+setTimeout(() => console.log("agy 1.5.28"), 40);
+`,
+    { mode: 0o755 },
+  );
+
+  try {
+    const abort1 = new AbortController();
+    const p1 = checkAgyBinary({ binaryPath: fakeBin, signal: abort1.signal });
+    const p2 = checkAgyBinary({ binaryPath: fakeBin });
+    abort1.abort();
+
+    await assert.rejects(
+      () => p1,
+      (err: unknown) => err instanceof Error && err.name === "AbortError",
+    );
+    const info2 = await p2;
+    assert.equal(info2.version, "1.5.28");
+    assert.equal(fs.readFileSync(counterFile, "utf8"), "1");
+
+    // When a sole waiter aborts, a fresh caller immediately starts a clean probe instead of receiving AbortError.
+    resetAgyBinaryCache();
+    const abort2 = new AbortController();
+    const p3 = checkAgyBinary({ binaryPath: fakeBin, signal: abort2.signal });
+    abort2.abort();
+    await assert.rejects(
+      () => p3,
+      (err: unknown) => err instanceof Error && err.name === "AbortError",
+    );
+    const info3 = await checkAgyBinary({ binaryPath: fakeBin });
+    assert.equal(info3.version, "1.5.28");
+    assert.equal(fs.readFileSync(counterFile, "utf8"), "2");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     resetAgyBinaryCache();
@@ -412,4 +464,57 @@ test("model metadata exposes orchestrator label/rank, inputLimits, minimal effor
     } as never,
   });
   assert.equal(neonResolution.model?.id, "gemini-4-neon");
+});
+
+test("checkAgyAuthStatus invokes agy login --status and handles signed-in, signed-out, and abort", async () => {
+  const makeSpawn = (exitCode: number, stdout = "", stderr = "") =>
+    ((_file: string, args: readonly string[]) => {
+      assert.deepEqual(args, ["login", "--status"]);
+      const child = new EventEmitter() as EventEmitter & {
+        stdout: PassThrough;
+        stderr: PassThrough;
+      };
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        if (stdout) child.stdout.write(stdout);
+        if (stderr) child.stderr.write(stderr);
+        child.emit("close", exitCode, null);
+      });
+      return child;
+    }) as never;
+
+  const signedIn = await checkAgyAuthStatus({
+    binary: "agy-test",
+    spawnProcess: makeSpawn(0, "\x1b[32mSigned in as user@example.com (Google OAuth).\x1b[0m\n"),
+  });
+  assert.deepEqual(signedIn, {
+    signedIn: true,
+    summary: "Signed in as user@example.com (Google OAuth).",
+  });
+
+  const signedOutNoHint = await checkAgyAuthStatus({
+    binary: "agy-test",
+    spawnProcess: makeSpawn(1, "", "Not signed in.\n"),
+  });
+  assert.deepEqual(signedOutNoHint, {
+    signedIn: false,
+    summary: "Not signed in. (run `agy login`)",
+  });
+
+  const signedOutWithHint = await checkAgyAuthStatus({
+    binary: "agy-test",
+    spawnProcess: makeSpawn(1, "", "Not signed in. Run `agy login` to authenticate.\n"),
+  });
+  assert.deepEqual(signedOutWithHint, {
+    signedIn: false,
+    summary: "Not signed in. Run `agy login` to authenticate.",
+  });
+
+  const abortController = new AbortController();
+  abortController.abort();
+  await assert.rejects(
+    () => checkAgyAuthStatus({ binary: "agy-test", signal: abortController.signal }),
+    (err: unknown) => err instanceof Error && err.name === "AbortError",
+  );
 });

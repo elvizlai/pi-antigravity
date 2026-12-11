@@ -45,7 +45,7 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 ## Timeouts & Failure Handling
 
 - **First-event watchdog (`120s` default)**: covers both handshake/session setup (`initialize`, `newSession` / `resumeSession` / `forkSession`, `setConfigOption`) and pre-first-event `session/prompt`, clearing immediately once any thinking, text, or tool/subagent activity begins — so subagents and long-running tasks have no time limit. If `agy acp` stalls for 120 seconds before emitting an initial event, the runtime cancels and disposes the stalled worker cleanly.
-- **Session recovery & per-turn fork**: `-32002` (`Session not found`) automatically reopens/resumes the ACP session on the live ACP server, and Pi `/clone`, `/fork`, and `/tree` rewinds use ACP per-turn `session/fork` (`_meta.jetbrains.air.fork.messageId`) without replaying history (falling back seamlessly to seeded `session/new` on legacy markers without `lastMessageId`, compacted branches, or `-32602`/`-32002` fork rejections).
+- **Session recovery & per-turn fork**: `-32002` (`Session not found`) automatically reopens/resumes the ACP session on the live ACP server, and Pi `/clone`, `/fork`, and `/tree` rewinds use ACP per-turn `session/fork` (`_meta.jetbrains.air.fork.messageId`) without replaying history (falling back seamlessly to seeded `session/new` on markers without `lastMessageId`, compacted branches, or `-32602`/`-32002` fork rejections).
 - **Explicit quota & terminal stop reasons**: quota exhaustion (`Antigravity quota exceeded`), `max_turn_requests`, and `refusal` fail fast without retries.
 
 ## Commands & Flags
@@ -53,7 +53,7 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 - `/agy-tools [pi|agy]` — Switch or inspect tool routing (persists to `~/.pi/agent/antigravity.json`)
 - `/agy-plan [on|off]` — Toggle ACP `plan` execution mode vs `default`
 - `/agy-reset` — Reset the bound ACP conversation and start fresh on the next turn
-- `/agy-doctor` — Verify `agy >= 1.5.28`, bridge server state, ACP connection, and quota status
+- `/agy-doctor` — Verify `agy >= 1.5.28`, auth status, bridge server state, ACP connection, and quota status
 - `/agy-models` — Refresh available models from `agy models`
 - `/agy-usage` — Show Antigravity 5-hour and weekly model quotas (progress bars & reset times)
 

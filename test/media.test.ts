@@ -9,6 +9,7 @@ import {
   detectMediaFromHeader,
   isCandidateMediaRead,
   loadReadToolMedia,
+  probeOversizedReadMedia,
 } from "../src/provider/media.ts";
 
 test("isCandidateMediaRead gates non-media files while accepting media extensions and PDF magic text", () => {
@@ -214,6 +215,24 @@ test("loadReadToolMedia loads verified PDF/audio/video files and handles plain-t
       assert.equal(oversized.byteLength, bigPdf.byteLength);
       assert.match(oversized.summary, /exceeds Antigravity ACP 20 MB per-file inline media limit/);
     }
+
+    // probeOversizedReadMedia pre-flight blocks oversized verified media while skipping small/text/fake files.
+    assert.match(
+      (await probeOversizedReadMedia("big.pdf", tmpDir, { maxItemBytes: 100 })) ?? "",
+      /exceeds Antigravity ACP 20 MB per-file inline media limit/,
+    );
+    assert.equal(
+      await probeOversizedReadMedia("spec.pdf", tmpDir, { maxItemBytes: 100 }),
+      undefined,
+    );
+    assert.equal(
+      await probeOversizedReadMedia("fake.pdf", tmpDir, { maxItemBytes: 10 }),
+      undefined,
+    );
+    assert.equal(
+      await probeOversizedReadMedia("README.md", tmpDir, { maxItemBytes: 10 }),
+      undefined,
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

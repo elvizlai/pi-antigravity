@@ -4,10 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  createAuxiliaryToolsAgent,
-  createPiToolsAgent,
+  auxToolsSystemPrompt,
   createToollessAgent,
+  piToolsSystemPrompt,
   sweepDeadPiToolsAgents,
+  TOOLLESS_SYSTEM_PROMPT,
 } from "../src/bridge/agent-files.ts";
 import { AgyPiBridge, isDeclarableToolSchema, selectBridgedTools } from "../src/bridge/server.ts";
 import {
@@ -100,6 +101,7 @@ test("AgyPiBridge enforces token header, exposes tools/list + activate_skill, an
     }
 
     const revBefore = bridge.catalogRevision;
+    assert.equal(bridge.mcpServerName, `${bridge.serverName}-r${revBefore}`);
     assert.equal(
       bridge.setTools([
         {
@@ -111,6 +113,19 @@ test("AgyPiBridge enforces token header, exposes tools/list + activate_skill, an
       true,
     );
     assert.ok(bridge.catalogRevision > revBefore);
+    assert.equal(bridge.mcpServerName, `${bridge.serverName}-r${bridge.catalogRevision}`);
+    // Identical canonical catalog leaves mcpServerName untouched.
+    assert.equal(
+      bridge.setTools([
+        {
+          name: "bash",
+          description: "Run bash",
+          parameters: { type: "object", properties: { command: { type: "string" } } },
+        },
+      ]),
+      false,
+    );
+    assert.equal(bridge.mcpServerName, `${bridge.serverName}-r${bridge.catalogRevision}`);
     const updatedListRes = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", "x-pi-bridge-token": "secret-token" },
@@ -213,12 +228,12 @@ test("AgyPiBridge enforces token header, exposes tools/list + activate_skill, an
   }
 });
 
-test("pi-tools agent files and dead agent sweeping stay clean", async () => {
+test("toolless agent files, system prompt builders, and dead agent sweeping stay clean", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-files-"));
   const agentsDir = path.join(tmpDir, "agents");
 
   try {
-    const stdAgent = createPiToolsAgent({ serverName: "pi-abc" }, { agentsDir });
+    const stdAgent = createToollessAgent({ agentsDir });
     await stdAgent.write();
     assert.equal(stdAgent.agentFile.endsWith(`${path.sep}agent.md`), true);
     const stdContent = fs.readFileSync(stdAgent.agentFile, "utf-8");
@@ -235,40 +250,24 @@ test("pi-tools agent files and dead agent sweeping stay clean", async () => {
     assert.equal(frontmatter.mainAgent, true);
     assert.equal(frontmatter.subagent, false);
     assert.deepEqual(frontmatter.tools, []);
-    assert.match(stdContent, /Multimodal outputs from bridged Pi tools/);
-    await stdAgent.remove();
+    assert.match(stdContent, /Follow the session system prompt and instructions/);
 
-    const liveAgent = createPiToolsAgent({ serverName: "pi-abc" }, { agentsDir });
-    await liveAgent.write();
+    assert.match(piToolsSystemPrompt("pi-abc"), /MCP server pi-abc/);
+    assert.match(piToolsSystemPrompt("pi-abc"), /Multimodal outputs from bridged Pi tools/);
+    assert.match(auxToolsSystemPrompt("pi-aux-123"), /MCP server pi-aux-123/);
+    assert.match(
+      auxToolsSystemPrompt("pi-aux-123"),
+      /Do not attempt to invoke any tools outside this MCP server/,
+    );
+    assert.match(TOOLLESS_SYSTEM_PROMPT, /Do not attempt to invoke tools/);
 
     const deadAgent = path.join(agentsDir, "pi-tools-999999-11111111");
     fs.mkdirSync(deadAgent, { recursive: true });
     fs.writeFileSync(path.join(deadAgent, "agent.md"), "stale");
 
-    const ephemeralAgent = createToollessAgent({ agentsDir });
-    await ephemeralAgent.write();
-    const ephemeralContent = fs.readFileSync(ephemeralAgent.agentFile, "utf-8");
-    const ephMatch = /^---\n([\s\S]*?)\n---/.exec(ephemeralContent);
-    assert.ok(ephMatch);
-    const ephFrontmatter = JSON.parse(ephMatch[1]) as Record<string, unknown>;
-    assert.deepEqual(ephFrontmatter.tools, []);
-    assert.equal(ephemeralContent.includes("MCP server"), false);
-    assert.match(ephemeralContent, /Do not attempt to invoke tools/);
-
     const deadEphemeralAgent = path.join(agentsDir, "pi-ephemeral-999999-22222222");
     fs.mkdirSync(deadEphemeralAgent, { recursive: true });
     fs.writeFileSync(path.join(deadEphemeralAgent, "agent.md"), "stale");
-
-    const auxAgent = createAuxiliaryToolsAgent({ serverName: "pi-aux-123" }, { agentsDir });
-    await auxAgent.write();
-    const auxContent = fs.readFileSync(auxAgent.agentFile, "utf-8");
-    const auxMatch = /^---\n([\s\S]*?)\n---/.exec(auxContent);
-    assert.ok(auxMatch);
-    const auxFrontmatter = JSON.parse(auxMatch[1]) as Record<string, unknown>;
-    assert.match(auxAgent.agentName, /^pi-aux-\d+-/);
-    assert.deepEqual(auxFrontmatter.tools, []);
-    assert.match(auxContent, /MCP server pi-aux-123/);
-    assert.match(auxContent, /Do not attempt to invoke any tools outside this MCP server/);
 
     const deadAuxAgent = path.join(agentsDir, "pi-aux-999999-33333333");
     fs.mkdirSync(deadAuxAgent, { recursive: true });
@@ -281,12 +280,8 @@ test("pi-tools agent files and dead agent sweeping stay clean", async () => {
     assert.equal(fs.existsSync(deadAgent), false);
     assert.equal(fs.existsSync(deadEphemeralAgent), false);
     assert.equal(fs.existsSync(deadAuxAgent), false);
-    assert.equal(fs.existsSync(liveAgent.agentDir), true);
-    assert.equal(fs.existsSync(ephemeralAgent.agentDir), true);
-    assert.equal(fs.existsSync(auxAgent.agentDir), true);
-    await liveAgent.remove();
-    await ephemeralAgent.remove();
-    await auxAgent.remove();
+    assert.equal(fs.existsSync(stdAgent.agentDir), true);
+    await stdAgent.remove();
 
     const skills = piPrivateSkills(
       [
@@ -346,6 +341,70 @@ test("AgyPiBridge honors custom callIdPrefix", async () => {
     assert.equal(res.status, 200);
   } finally {
     await bridge.close();
+  }
+});
+
+test("AgyPiBridge returns HTTP 202 for JSON-RPC notifications and excludes SKILL.md from resource counts", async () => {
+  const bridge = new AgyPiBridge("pi-notif-test");
+  await bridge.start();
+  const skillDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-skill-count-"));
+  try {
+    const notifRes = await fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed" }),
+    });
+    assert.equal(notifRes.status, 202);
+    assert.equal(await notifRes.text(), "");
+
+    const reqRes = await fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "unknown/method" }),
+    });
+    assert.equal(reqRes.status, 200);
+    const reqJson = (await reqRes.json()) as { error?: { code?: number } };
+    assert.equal(reqJson.error?.code, -32601);
+
+    // 20 resources + SKILL.md (which sorts near the end) -> exact 20 listed, NO phantom +1 entry.
+    const skill20 = path.join(skillDir, "exact-20");
+    fs.mkdirSync(skill20, { recursive: true });
+    fs.writeFileSync(path.join(skill20, "SKILL.md"), "# Skill 20\n");
+    for (let i = 1; i <= 20; i += 1) {
+      fs.writeFileSync(path.join(skill20, `A_${String(i).padStart(2, "0")}.txt`), "x");
+    }
+    const res20 = await handleActivateSkill(
+      [
+        {
+          name: "exact-20",
+          description: "s",
+          filePath: path.join(skill20, "SKILL.md"),
+          baseDir: skill20,
+        },
+      ],
+      { name: "exact-20" },
+    );
+    assert.equal(res20.isError, false);
+    assert.equal(res20.content.includes("more entries"), false);
+
+    // 21 resources + SKILL.md -> "+1 more entries".
+    fs.writeFileSync(path.join(skill20, "A_21.txt"), "x");
+    const res21 = await handleActivateSkill(
+      [
+        {
+          name: "exact-20",
+          description: "s",
+          filePath: path.join(skill20, "SKILL.md"),
+          baseDir: skill20,
+        },
+      ],
+      { name: "exact-20" },
+    );
+    assert.equal(res21.isError, false);
+    assert.match(res21.content, /\+1 more entries/);
+  } finally {
+    await bridge.close();
+    fs.rmSync(skillDir, { recursive: true, force: true });
   }
 });
 
@@ -428,5 +487,69 @@ test("isDeclarableToolSchema filters undeclarable schema property names from sel
     );
   } finally {
     await bridge.close();
+  }
+});
+
+test("AgyPiBridge returns HTTP 202 for JSON-RPC notifications and excludes SKILL.md from resource counts", async () => {
+  const bridge = new AgyPiBridge("pi-notif-test");
+  await bridge.start();
+  const skillDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-skill-count-"));
+  try {
+    const notifRes = await fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/roots/list_changed" }),
+    });
+    assert.equal(notifRes.status, 202);
+    assert.equal(await notifRes.text(), "");
+
+    const reqRes = await fetch(bridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "unknown/method" }),
+    });
+    assert.equal(reqRes.status, 200);
+    const reqJson = (await reqRes.json()) as { error?: { code?: number } };
+    assert.equal(reqJson.error?.code, -32601);
+
+    // 20 resources + SKILL.md (which sorts near the end) -> exact 20 listed, NO phantom +1 entry.
+    const skill20 = path.join(skillDir, "exact-20");
+    fs.mkdirSync(skill20, { recursive: true });
+    fs.writeFileSync(path.join(skill20, "SKILL.md"), "# Skill 20\n");
+    for (let i = 1; i <= 20; i += 1) {
+      fs.writeFileSync(path.join(skill20, `A_${String(i).padStart(2, "0")}.txt`), "x");
+    }
+    const res20 = await handleActivateSkill(
+      [
+        {
+          name: "exact-20",
+          description: "s",
+          filePath: path.join(skill20, "SKILL.md"),
+          baseDir: skill20,
+        },
+      ],
+      { name: "exact-20" },
+    );
+    assert.equal(res20.isError, false);
+    assert.equal(res20.content.includes("more entries"), false);
+
+    // 21 resources + SKILL.md -> "+1 more entries".
+    fs.writeFileSync(path.join(skill20, "A_21.txt"), "x");
+    const res21 = await handleActivateSkill(
+      [
+        {
+          name: "exact-20",
+          description: "s",
+          filePath: path.join(skill20, "SKILL.md"),
+          baseDir: skill20,
+        },
+      ],
+      { name: "exact-20" },
+    );
+    assert.equal(res21.isError, false);
+    assert.match(res21.content, /\+1 more entries/);
+  } finally {
+    await bridge.close();
+    fs.rmSync(skillDir, { recursive: true, force: true });
   }
 });

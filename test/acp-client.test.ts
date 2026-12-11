@@ -3,10 +3,12 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 import { getAgyBinary } from "../src/acp/binary.ts";
 import {
+  ACP_AUTH_REQUIRED_CODE,
   ACP_INVALID_PARAMS_CODE,
   ACP_SESSION_NOT_FOUND_CODE,
   AcpRequestStallError,
   AgyAcpClient,
+  isAcpAuthRequiredError,
   isAcpInvalidParamsError,
   isAcpSessionNotFoundError,
 } from "../src/acp/client.ts";
@@ -33,7 +35,7 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.27" } }
+      result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.28" } }
     }) + "\\n");
     return;
   }
@@ -366,7 +368,33 @@ test("isAcpSessionNotFoundError, isAcpInvalidParamsError, and AgyAcpClient.forkS
           result: {
             protocolVersion: 1,
             agentCapabilities: { sessionCapabilities: { fork: {} } },
-            agentInfo: { name: "mock-agy", version: "1.5.27" }
+            agentInfo: { name: "mock-agy", version: "1.5.28" }
+          }
+        }) + "\\n");
+        return;
+      }
+      if (msg.method === "session/list") {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessions: [] } }) + "\\n");
+        return;
+      }
+      if (msg.method === "session/new") {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: "new-1",
+            appendEcho: msg.params?._meta?.antigravity?.systemPrompt?.append,
+          }
+        }) + "\\n");
+        return;
+      }
+      if (msg.method === "session/resume") {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: msg.params?.sessionId,
+            appendEcho: msg.params?._meta?.antigravity?.systemPrompt?.append,
           }
         }) + "\\n");
         return;
@@ -374,6 +402,7 @@ test("isAcpSessionNotFoundError, isAcpInvalidParamsError, and AgyAcpClient.forkS
       if (msg.method === "session/fork") {
         const sid = msg.params?.sessionId;
         const forkMeta = msg.params?._meta?.jetbrains?.air?.fork;
+        const append = msg.params?._meta?.antigravity?.systemPrompt?.append;
         if (sid === "src-ok") {
           const messageId = forkMeta?.messageId;
           if (messageId === "bogus-step") {
@@ -389,6 +418,7 @@ test("isAcpSessionNotFoundError, isAcpInvalidParamsError, and AgyAcpClient.forkS
             id: msg.id,
             result: {
               sessionId: messageId ? "forked-at-" + messageId : "forked-1",
+              appendEcho: append,
               configOptions: [{ id: "mode", category: "mode", type: "select", currentValue: "default" }]
             }
           }) + "\\n");
@@ -434,16 +464,39 @@ test("isAcpSessionNotFoundError, isAcpInvalidParamsError, and AgyAcpClient.forkS
   try {
     await client.initialize();
 
+    const listed = (await client.listSessions()) as { sessions?: unknown[] };
+    assert.deepEqual(listed.sessions, []);
+    assert.equal(
+      isAcpAuthRequiredError(Object.assign(new Error("auth"), { code: ACP_AUTH_REQUIRED_CODE })),
+      true,
+    );
+    assert.equal(isAcpAuthRequiredError(new Error("other")), false);
+
+    const createdAppend = (await client.newSession({
+      cwd: process.cwd(),
+      systemPromptAppend: "SYS_NEW",
+    })) as { sessionId: string; appendEcho?: string };
+    assert.equal(createdAppend.appendEcho, "SYS_NEW");
+
+    const resumedAppend = (await client.resumeSession({
+      sessionId: "new-1",
+      cwd: process.cwd(),
+      systemPromptAppend: "SYS_RESUME",
+    })) as { sessionId: string; appendEcho?: string };
+    assert.equal(resumedAppend.appendEcho, "SYS_RESUME");
+
     const forked = await client.forkSession({ sessionId: "src-ok", cwd: process.cwd() });
     assert.equal(forked.sessionId, "forked-1");
     assert.equal(forked.configOptions?.[0]?.id, "mode");
 
-    const perTurnForked = await client.forkSession({
+    const perTurnForked = (await client.forkSession({
       sessionId: "src-ok",
       cwd: process.cwd(),
       messageId: "step-2",
-    });
+      systemPromptAppend: "SYS_FORK",
+    })) as { sessionId: string; appendEcho?: string };
     assert.equal(perTurnForked.sessionId, "forked-at-step-2");
+    assert.equal(perTurnForked.appendEcho, "SYS_FORK");
 
     await assert.rejects(
       () =>
@@ -494,7 +547,7 @@ test("AgyAcpClient terminates descendant process group when child exits unexpect
         process.stdout.write(JSON.stringify({
           jsonrpc: "2.0",
           id: msg.id,
-          result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.27" } }
+          result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.28" } }
         }) + "\\n");
         setTimeout(() => process.exit(1), 30);
       }

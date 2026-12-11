@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { Model, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import { getAgyBinary } from "./binary.ts";
 import { execAgyCommand } from "./process-tree.ts";
@@ -195,7 +196,7 @@ function specToPiModel(spec: AgyModelSpec): Model<string> {
   };
 }
 
-/** Return built-in fallback models derived from live `agy 1.5.27` ACP capabilities. */
+/** Return built-in fallback models derived from live `agy 1.5.28` ACP capabilities. */
 export function getFallbackModels(): Model<string>[] {
   return DEFAULT_FALLBACK_SPECS.map(specToPiModel);
 }
@@ -284,7 +285,7 @@ function inferModelSpec(id: string, displayName?: string): AgyModelSpec {
  * Handles spinner escape prefixes (e.g. `⠋ Fetching available models...\r`).
  */
 export function parseAgyModelsOutput(stdout: string): Model<string>[] {
-  const cleaned = stdout.replace(/\r/g, "\n").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  const cleaned = stripVTControlCharacters(stdout).replace(/\r/g, "\n");
 
   const rawEntries: Array<{ id: string; label: string }> = [];
   for (const rawLine of cleaned.split("\n")) {

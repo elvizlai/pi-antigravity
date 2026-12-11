@@ -48,7 +48,15 @@ const SEEDED_HISTORY_HEADER =
   "The following <conversation_history> is the prior context of this Pi session. Use it as background context and respond to the user message that follows it.\n\n<conversation_history>\n";
 const SEEDED_HISTORY_FOOTER = "\n</conversation_history>";
 
-const OMITTED_SYSTEM_SECTIONS = new Set(["preamble", "tools", "rules", "docs", "skills", "cwd"]);
+const OMITTED_SYSTEM_SECTIONS = new Set([
+  "preamble",
+  "tools",
+  "rules",
+  "docs",
+  "skills",
+  "model",
+  "cwd",
+]);
 const PI_TOOL_SYSTEM_SECTIONS = new Set(["codemode", "mcp_servers"]);
 
 /**
@@ -76,7 +84,7 @@ function omittedMediaPrompt(media: readonly BridgedToolMediaItem[]): string {
 /**
  * Extract custom (non-harness) instructions from Pi's normalized transcript
  * system message via `@earendil-works/pi-ai` (`getCurrentSystemMessage` + `contentText`).
- * Omits all built-in Pi sections (`preamble`, `tools`, `rules`, `docs`, `skills`, `cwd`)
+ * Omits all built-in Pi sections (`preamble`, `tools`, `rules`, `docs`, `skills`, `model`, `cwd`)
  * so standard Pi harness framing is never forwarded to Antigravity.
  */
 export function extractSystemPromptAppend(
@@ -109,7 +117,7 @@ export function extractSystemPromptAppend(
 
 /**
  * Extract trailing mid-conversation system updates emitted after the most recent
- * assistant or tool turn (such as Pi 1.9.0 `codemode` / `mcp_servers` section
+ * assistant or tool turn (such as Pi `codemode` / `mcp_servers` section
  * updates), omitting built-in Pi harness sections and optionally omitting
  * Pi-only tool sections in `acp:agy` mode.
  */
@@ -197,15 +205,14 @@ function truncateUtf8Tail(text: string, maxBytes: number): string {
   const budget = maxBytes - noticeBytes;
   // Walk backwards from char boundary so surrogate pairs / multi-byte UTF-8 stay valid.
   const buf = Buffer.from(clean, "utf8");
-  let end = Math.max(0, buf.length);
+  const end = Math.max(0, buf.length);
   const start = Math.max(0, end - budget);
   let slice = buf.subarray(start, end).toString("utf8");
   // Trim any leading replacement char caused by slicing mid-codepoint.
   while (slice.length > 0 && slice.charCodeAt(0) === 0xfffd) {
     slice = slice.slice(1);
   }
-  end = slice.length;
-  return `${TRUNCATION_NOTICE.trimStart()}\n${sanitizeSurrogates(slice.slice(0, end))}`;
+  return `${TRUNCATION_NOTICE.trimStart()}\n${sanitizeSurrogates(slice)}`;
 }
 
 /**
@@ -215,7 +222,7 @@ function truncateUtf8Tail(text: string, maxBytes: number): string {
  */
 export function extractTrailingUserPrompt(
   messages: TranscriptContext["messages"],
-  options?: { maxBytes?: number; allowImages?: boolean; customSystemContext?: string },
+  options?: { maxBytes?: number; allowImages?: boolean },
 ): AcpContentBlock[] {
   const trailingUsers: Extract<TranscriptContext["messages"][number], { role: "user" }>[] = [];
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -265,9 +272,7 @@ export function extractTrailingUserPrompt(
     result.push({ type: "text", text: boundedText });
   }
   result.push(...imageBlocks);
-  return options?.customSystemContext
-    ? prependSystemContext(result, options.customSystemContext, maxBytes)
-    : result;
+  return result;
 }
 
 export function truncateHeadChars(text: string, maxChars: number): string {
@@ -411,7 +416,6 @@ export function buildSeededSessionPrompt(
   options?: {
     maxBytes?: number;
     allowImages?: boolean;
-    customSystemContext?: string;
     trailingPrompt?: readonly AcpContentBlock[];
   },
 ): AcpContentBlock[] {
@@ -427,7 +431,7 @@ export function buildSeededSessionPrompt(
 
   const fallbackLive = () =>
     options?.trailingPrompt
-      ? prependSystemContext(options.trailingPrompt, options.customSystemContext, options.maxBytes)
+      ? [...options.trailingPrompt]
       : extractTrailingUserPrompt(messages, options);
 
   const priorMessages = messages.slice(0, trailingStart).filter((msg) => msg.role !== "system");
@@ -499,9 +503,6 @@ export function buildSeededSessionPrompt(
     liveParts.push(omittedImagesPrompt(omittedImages));
   }
 
-  const customSys = options?.customSystemContext
-    ? sanitizeSurrogates(options.customSystemContext).trim()
-    : undefined;
   const liveText = sanitizeSurrogates(liveParts.join("\n\n"));
   const maxBytes = options?.maxBytes ?? MAX_AGY_PROMPT_BYTES;
   const isSlashPrompt = liveText.trimStart().startsWith("/");
@@ -513,9 +514,7 @@ export function buildSeededSessionPrompt(
     }
   }
 
-  const fixedSegments = [customSys, liveText].filter((s): s is string => Boolean(s));
-  const fixedBytes =
-    Buffer.byteLength(fixedSegments.join("\n\n"), "utf8") + (fixedSegments.length > 0 ? 4 : 0);
+  const fixedBytes = liveText ? Buffer.byteLength(liveText, "utf8") + 4 : 0;
   const wrapperBytes = Buffer.byteLength(
     `${SEEDED_HISTORY_HEADER}${SEEDED_HISTORY_FOOTER}`,
     "utf8",
@@ -577,10 +576,7 @@ export function buildSeededSessionPrompt(
   const historyBlock = `${SEEDED_HISTORY_HEADER}${historySections.join("\n\n")}${SEEDED_HISTORY_FOOTER}`;
   if (isSlashPrompt) {
     const contextBudget = maxBytes - Buffer.byteLength(liveText, "utf8");
-    const contextText = truncateUtf8Tail(
-      [customSys, historyBlock].filter(Boolean).join("\n\n"),
-      contextBudget,
-    );
+    const contextText = truncateUtf8Tail(historyBlock, contextBudget);
     const result: AcpContentBlock[] = [{ type: "text", text: liveText }];
     if (contextText) {
       result.push({ type: "text", text: contextText });
@@ -589,7 +585,7 @@ export function buildSeededSessionPrompt(
     return result;
   }
 
-  const assembled = [customSys, historyBlock, liveText].filter(Boolean).join("\n\n");
+  const assembled = [historyBlock, liveText].filter(Boolean).join("\n\n");
   const boundedText = truncateUtf8Tail(assembled, maxBytes);
 
   const result: AcpContentBlock[] = [];
