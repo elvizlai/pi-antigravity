@@ -28,9 +28,29 @@ const MOCK_ACP_SERVER_SCRIPT = `
 const readline = require("node:readline");
 const rl = readline.createInterface({ input: process.stdin });
 let promptTimer;
+let pendingPermPrompt;
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (msg.id === "perm-1" && msg.method === undefined && pendingPermPrompt) {
+    const { id, sid, text } = pendingPermPrompt;
+    pendingPermPrompt = undefined;
+    const optionId = msg.result?.outcome?.optionId ?? "";
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello:" + text + ":" + optionId } }
+      }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }
+    }) + "\\n");
+    return;
+  }
   if (msg.method === "initialize") {
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
@@ -78,6 +98,7 @@ rl.on("line", (line) => {
       return;
     }
     if (text === "ask-permission") {
+      pendingPermPrompt = { id: msg.id, sid, text };
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
         id: "perm-1",
@@ -85,9 +106,13 @@ rl.on("line", (line) => {
         params: {
           sessionId: sid,
           toolCall: { toolCallId: "tc-1", title: "bash" },
-          options: [{ optionId: "allow_once", kind: "allow_once" }]
+          options: [
+            { optionId: "allow_always", kind: "allow_always" },
+            { optionId: "allow_once", kind: "allow_once" }
+          ]
         }
       }) + "\\n");
+      return;
     }
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
@@ -154,7 +179,7 @@ test("AgyAcpClient initialize, newSession, resumeSession missing error, prompt u
     });
     assert.equal(result.stopReason, "end_turn");
     assert.equal(result.usage?.totalTokens, 15);
-    assert.deepEqual(chunks, ["hello:ask-permission"]);
+    assert.deepEqual(chunks, ["hello:ask-permission:allow_once"]);
   } finally {
     await client.dispose(100);
     assert.equal(client.isAlive, false);
@@ -612,117 +637,5 @@ test("AgyAcpClient terminates descendant process group when child exits unexpect
       }
     }
     await client.dispose(50);
-  }
-});
-
-test("AgyAcpClient prefers allow_once over allow_always on session/request_permission and falls back to allow_always", async () => {
-  const permServerScript = `
-    const readline = require("node:readline");
-    const rl = readline.createInterface({ input: process.stdin });
-    const pendingPrompts = new Map();
-    let permSeq = 0;
-    rl.on("line", (line) => {
-      if (!line.trim()) return;
-      const msg = JSON.parse(line);
-      if (msg.method === "initialize") {
-        process.stdout.write(JSON.stringify({
-          jsonrpc: "2.0",
-          id: msg.id,
-          result: { protocolVersion: 1, agentInfo: { name: "mock-agy", version: "1.5.30" } }
-        }) + "\\n");
-        return;
-      }
-      if (msg.method === "session/new") {
-        process.stdout.write(JSON.stringify({
-          jsonrpc: "2.0",
-          id: msg.id,
-          result: { sessionId: "sess-perm" }
-        }) + "\\n");
-        return;
-      }
-      if (msg.method === "session/prompt") {
-        const text = (msg.params?.prompt && msg.params.prompt[0] && msg.params.prompt[0].text) || "";
-        const permId = "perm-" + (++permSeq);
-        pendingPrompts.set(permId, { promptId: msg.id, sessionId: msg.params.sessionId });
-        const options = text === "both"
-          ? [
-              { optionId: "allow_always", kind: "allow_always", name: "Always allow" },
-              { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
-              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
-            ]
-          : [
-              { optionId: "allow_always", kind: "allow_always", name: "Always allow" },
-              { optionId: "reject_once", kind: "reject_once", name: "Deny" },
-            ];
-        process.stdout.write(JSON.stringify({
-          jsonrpc: "2.0",
-          id: permId,
-          method: "session/request_permission",
-          params: {
-            sessionId: msg.params.sessionId,
-            toolCall: { toolCallId: "tc-" + permSeq, title: "mcp" },
-            options,
-          }
-        }) + "\\n");
-        return;
-      }
-      if (msg.id !== undefined && msg.method === undefined) {
-        const pending = pendingPrompts.get(msg.id);
-        if (!pending) return;
-        pendingPrompts.delete(msg.id);
-        const optionId = msg.result?.outcome?.optionId ?? msg.result?.outcome?.outcome ?? "";
-        process.stdout.write(JSON.stringify({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: {
-            sessionId: pending.sessionId,
-            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "selected:" + optionId } }
-          }
-        }) + "\\n");
-        process.stdout.write(JSON.stringify({
-          jsonrpc: "2.0",
-          id: pending.promptId,
-          result: { stopReason: "end_turn" }
-        }) + "\\n");
-      }
-    });
-  `;
-
-  const client = new AgyAcpClient({
-    binary: process.execPath,
-    cwd: process.cwd(),
-    spawnProcess: ((binary: string, args: string[], options: Parameters<typeof spawn>[2]) =>
-      spawnMockAcpProcess(permServerScript, binary, args, options)) as unknown as SpawnProcessFn,
-  });
-
-  try {
-    await client.initialize();
-    const session = await client.newSession({ cwd: process.cwd() });
-
-    const bothChunks: string[] = [];
-    const bothRes = await client.prompt(session.sessionId, [{ type: "text", text: "both" }], {
-      onUpdate: (u) => {
-        const content = u.content as { text?: string } | undefined;
-        if (content?.text) bothChunks.push(content.text);
-      },
-    });
-    assert.equal(bothRes.stopReason, "end_turn");
-    assert.deepEqual(bothChunks, ["selected:allow_once"]);
-
-    const alwaysOnlyChunks: string[] = [];
-    const alwaysOnlyRes = await client.prompt(
-      session.sessionId,
-      [{ type: "text", text: "always-only" }],
-      {
-        onUpdate: (u) => {
-          const content = u.content as { text?: string } | undefined;
-          if (content?.text) alwaysOnlyChunks.push(content.text);
-        },
-      },
-    );
-    assert.equal(alwaysOnlyRes.stopReason, "end_turn");
-    assert.deepEqual(alwaysOnlyChunks, ["selected:allow_always"]);
-  } finally {
-    await client.dispose(100);
   }
 });

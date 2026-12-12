@@ -75,14 +75,13 @@ export function parseAgyUsageJson(text: string): AgyUsageReport {
     throw new Error(`agy-usage: expected usage command, got "${asString(command.name)}".`);
   }
   const data = asRecord(command?.data);
-  const description = asString(data?.description);
   const groups = Array.isArray(data?.groups)
     ? data.groups.map(parseGroup).filter((group): group is AgyUsageGroup => group !== undefined)
     : [];
-  if (groups.length === 0 && !description) {
+  if (groups.length === 0) {
     throw new Error("agy-usage: no quota groups returned.");
   }
-  return { description, groups };
+  return { description: asString(data?.description), groups };
 }
 
 function formatCountdown(hours: number): string {
@@ -215,9 +214,6 @@ function formatBucket(bucket: AgyUsageBucket, now: Date): string {
 
 /** Multi-line `/agy-usage` report showing progress bars, percentages, and reset times. */
 export function formatAgyUsageReport(report: AgyUsageReport, now: Date = new Date()): string {
-  if (report.groups.length === 0) {
-    return report.description ?? "quota info unavailable";
-  }
   return report.groups
     .map((group) => {
       const buckets = [...group.buckets].sort((a, b) => windowRank(a) - windowRank(b));
