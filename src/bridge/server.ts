@@ -116,6 +116,8 @@ export interface BridgeCallResult {
   isError: boolean;
 }
 
+export type BridgeCallCancelReason = "disconnect" | "cancelled" | "timeout";
+
 export interface BridgeCall {
   id: string;
   tool: string;
@@ -178,8 +180,10 @@ export class AgyPiBridge {
   readonly serverName: string;
   readonly #callTimeoutMs: number;
   readonly #callIdPrefix: string;
-  /** Callback that routes a call into the live agy turn controller. Returns false when no turn is active. */
-  #onCall: ((call: BridgeCall) => boolean) | undefined;
+  /** Callback that routes a call into the live agy turn controller. Returns false or a rejection reason when unavailable. */
+  #onCall: ((call: BridgeCall) => boolean | string) | undefined;
+  /** Optional callback invoked when the MCP client disconnects, cancels, or times out a pending call. */
+  #onCallCancelled: ((callId: string, reason: BridgeCallCancelReason) => void) | undefined;
   /** Source of the current active-tool snapshot, invoked once per provider request. */
   #toolSource: (() => BridgeToolDef[]) | undefined;
   /** Replaced wholesale on every skills refresh (activate_skill, or empty). */
@@ -202,8 +206,14 @@ export class AgyPiBridge {
     this.#token = token;
   }
 
-  setOnCall(onCall: (call: BridgeCall) => boolean): void {
+  setOnCall(onCall: (call: BridgeCall) => boolean | string): void {
     this.#onCall = onCall;
+  }
+
+  setOnCallCancelled(
+    onCallCancelled?: (callId: string, reason: BridgeCallCancelReason) => void,
+  ): void {
+    this.#onCallCancelled = onCallCancelled;
   }
 
   setToolSource(toolSource: () => BridgeToolDef[]): void {
@@ -522,6 +532,7 @@ export class AgyPiBridge {
                 content: `antigravity: client cancelled pi tool "${pending.tool}" while pending.`,
                 isError: true,
               });
+              this.#onCallCancelled?.(id, "cancelled");
             }
           }
         }
@@ -620,9 +631,13 @@ export class AgyPiBridge {
       };
     }
     const id = `${this.#callIdPrefix}-${++this.#seq}`;
-    if (!this.#onCall?.({ id, tool, args })) {
+    const routed = this.#onCall?.({ id, tool, args });
+    if (routed !== true) {
       return {
-        content: "antigravity: no active agy turn to route the tool call into.",
+        content:
+          typeof routed === "string" && routed.trim().length > 0
+            ? routed
+            : "antigravity: no active agy turn to route the tool call into.",
         isError: true,
       };
     }
@@ -637,6 +652,7 @@ export class AgyPiBridge {
           content: `antigravity: client disconnected while pi tool "${tool}" was pending.`,
           isError: true,
         });
+        this.#onCallCancelled?.(id, "disconnect");
       };
       const pending: PendingCall = {
         id,
@@ -657,6 +673,7 @@ export class AgyPiBridge {
             content: `antigravity: pi tool "${tool}" did not return within ${Math.round(this.#callTimeoutMs / 1000)}s.`,
             isError: true,
           });
+          this.#onCallCancelled?.(id, "timeout");
         }, this.#callTimeoutMs),
       };
       pending.timer.unref?.();

@@ -94,6 +94,19 @@ export class AgyTurnController {
     this.#wake();
   }
 
+  /** Remove a still-queued `bridge_call` before it is drained to Pi. */
+  dropBridgeCall(callId: string): boolean {
+    const index = this.#queue.findIndex(
+      (item) =>
+        item.kind === "activity" &&
+        item.activity.type === "bridge_call" &&
+        item.activity.callId === callId,
+    );
+    if (index === -1) return false;
+    this.#queue.splice(index, 1);
+    return true;
+  }
+
   finish(result: AgyTurnResult): void {
     if (this.#settled) return;
     this.#settled = true;

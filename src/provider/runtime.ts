@@ -1,3 +1,4 @@
+import type { TextContent } from "@earendil-works/pi-ai";
 import { checkAgyBinary } from "../acp/binary.ts";
 import {
   type AcpContentBlock,
@@ -25,18 +26,22 @@ import {
   piToolsSystemPrompt,
   resolveAgyChildEnv,
 } from "../bridge/agent-files.ts";
-import type { BridgeCall, BridgeToolDef } from "../bridge/server.ts";
+import type { BridgeCall, BridgeCallCancelReason, BridgeToolDef } from "../bridge/server.ts";
 import { IsolatedTurnManager } from "./isolated-turns.ts";
 import {
   BACKGROUND_ACP_TOOL_MESSAGE,
   type BridgedToolMediaBatch,
   type BridgedToolMediaItem,
+  buildOrphanedToolContinuationPrompt,
   buildSeededSessionPrompt,
   buildToolMediaContinuationPrompt,
+  collectTurnToolResults,
   extractTrailingSystemPromptUpdate,
   isContinuationAfterToolUse,
+  type OrphanedToolResult,
   prependSystemContext,
   RETRY_AFTER_TOOL_CONTINUATION_PROMPT,
+  splitToolResultMedia,
 } from "./prompt.ts";
 import { AgyWorkingStatusTracker } from "./render.ts";
 import {
@@ -82,8 +87,11 @@ interface ActiveTurn {
   piSessionId: string;
   bridgeCallLabels: Map<string, string>;
   pendingToolMediaBatches: BridgedToolMediaBatch[];
+  orphanedCallIds: Set<string>;
+  interruptingReason?: string;
   noteFirstResponse: () => void;
   isFirstResponseSeen?: () => boolean;
+  isAbortRequested: () => boolean;
   noteBridgeCall: () => void;
   requestAbort: () => void;
   done: Promise<void>;
@@ -139,6 +147,9 @@ export class AgyRuntime {
       ensureToollessAgent: () => this.#ensureToollessAgent(),
     });
     this.#deps.bridge?.setOnCall((call) => this.#handleBridgeCall(call));
+    this.#deps.bridge?.setOnCallCancelled((callId, reason) =>
+      this.#handleBridgeCallCancelled(callId, reason),
+    );
   }
 
   get conversationId(): string | undefined {
@@ -365,9 +376,10 @@ export class AgyRuntime {
     });
   }
 
-  #handleBridgeCall(call: BridgeCall): boolean {
+  #handleBridgeCall(call: BridgeCall): boolean | string {
     const active = this.#activeTurn;
     if (!active || active.controller.isSettled) return false;
+    if (active.interruptingReason !== undefined) return active.interruptingReason;
     active.noteFirstResponse();
     active.noteBridgeCall();
     const label = extractBridgeCallLabel(call.args);
@@ -381,6 +393,43 @@ export class AgyRuntime {
       args: call.args,
     });
     return true;
+  }
+
+  #handleBridgeCallCancelled(callId: string, _reason: BridgeCallCancelReason): void {
+    const active = this.#activeTurn;
+    if (!active) return;
+    const removedFromQueue = active.controller.dropBridgeCall(callId);
+    if (removedFromQueue) {
+      active.bridgeCallLabels.delete(callId);
+      this.#stagedToolMedia.delete(callId);
+      return;
+    }
+    if (
+      active.interruptingReason !== undefined ||
+      active.isAbortRequested() ||
+      active.controller.isSettled
+    ) {
+      return;
+    }
+    active.orphanedCallIds.add(callId);
+    active.interruptingReason =
+      "antigravity: previous tool call is still executing in pi; waiting for it to finish before continuing.";
+    const bridge = this.#deps.bridge;
+    if (bridge) {
+      for (const pendingId of bridge.pendingCallIds) {
+        if (active.controller.dropBridgeCall(pendingId)) {
+          active.bridgeCallLabels.delete(pendingId);
+          this.#stagedToolMedia.delete(pendingId);
+        } else {
+          active.orphanedCallIds.add(pendingId);
+        }
+      }
+      const cancelled = bridge.cancelPendingCalls(active.interruptingReason);
+      if (cancelled > 0) {
+        void bridge.flushResponses().catch(() => {});
+      }
+    }
+    active.requestAbort();
   }
 
   async #disposeClient(graceMs = 2_500): Promise<void> {
@@ -1088,81 +1137,91 @@ export class AgyRuntime {
       signal?: AbortSignal;
     },
   ): Promise<void> {
-    if (this.#activeTurn === active) {
-      this.#activeTurn = undefined;
-    }
+    const interruptReason =
+      active.interruptingReason ?? "antigravity: turn interrupted before tool call ran.";
+    active.interruptingReason = interruptReason;
 
-    const bridge = this.#deps.bridge;
-    const resolvedCount =
-      options?.samePiSession && options.messages
-        ? resolveBridgeResultsFor(bridge, options.messages, {
-            allowImages: options.allowImages,
-            labels: active.bridgeCallLabels,
-            outMediaBatches: options.outMediaBatches,
-            stagedMedia: options.stagedMedia,
-          })
-        : 0;
-    const cancelledCount =
-      bridge?.cancelPendingCalls("antigravity: turn interrupted before tool call ran.") ?? 0;
-    this.#stagedToolMedia.clear();
-
-    if ((resolvedCount > 0 || cancelledCount > 0) && bridge) {
-      await bridge.flushResponses();
-    }
-
-    if (resolvedCount > 0 && !active.controller.isSettled) {
-      const ackTimeoutMs =
-        this.#deps.bridgedToolAckTimeoutMs ?? DEFAULT_BRIDGED_TOOL_ACK_TIMEOUT_MS;
-      await active.waitForBridgedToolsAck(ackTimeoutMs, options?.signal);
-    }
-
-    if (!active.controller.isSettled) {
-      active.requestAbort();
-    }
-
-    if (active.controller.isSettled && !active.client.isAlive) {
-      return;
-    }
-
-    const graceMs = this.#deps.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
-    let timedOutOrAborted = false;
 
-    const racePromises: Array<Promise<"done" | "stop">> = [active.done.then(() => "done" as const)];
-    if (graceMs > 0) {
-      racePromises.push(
-        new Promise<"stop">((resolve) => {
-          graceTimer = setTimeout(() => {
-            timedOutOrAborted = true;
-            resolve("stop");
-          }, graceMs);
-          graceTimer.unref?.();
-        }),
-      );
-    }
-    if (options?.signal) {
-      if (options.signal.aborted) {
-        timedOutOrAborted = true;
-      } else {
+    try {
+      const bridge = this.#deps.bridge;
+      const resolvedCount =
+        options?.samePiSession && options.messages
+          ? resolveBridgeResultsFor(bridge, options.messages, {
+              allowImages: options.allowImages,
+              labels: active.bridgeCallLabels,
+              outMediaBatches: options.outMediaBatches,
+              stagedMedia: options.stagedMedia,
+            })
+          : 0;
+      if (bridge) {
+        for (const pendingId of bridge.pendingCallIds) {
+          active.controller.dropBridgeCall(pendingId);
+        }
+      }
+      const cancelledCount = bridge?.cancelPendingCalls(interruptReason) ?? 0;
+      this.#stagedToolMedia.clear();
+
+      if ((resolvedCount > 0 || cancelledCount > 0) && bridge) {
+        await bridge.flushResponses();
+      }
+
+      if (resolvedCount > 0 && !active.controller.isSettled) {
+        const ackTimeoutMs =
+          this.#deps.bridgedToolAckTimeoutMs ?? DEFAULT_BRIDGED_TOOL_ACK_TIMEOUT_MS;
+        await active.waitForBridgedToolsAck(ackTimeoutMs, options?.signal);
+      }
+
+      if (!active.controller.isSettled) {
+        active.requestAbort();
+      }
+
+      if (active.controller.isSettled && !active.client.isAlive) {
+        return;
+      }
+
+      const graceMs = this.#deps.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+      let timedOutOrAborted = false;
+
+      const racePromises: Array<Promise<"done" | "stop">> = [
+        active.done.then(() => "done" as const),
+      ];
+      if (graceMs > 0) {
         racePromises.push(
           new Promise<"stop">((resolve) => {
-            onAbort = () => {
+            graceTimer = setTimeout(() => {
               timedOutOrAborted = true;
               resolve("stop");
-            };
-            options.signal?.addEventListener("abort", onAbort, { once: true });
+            }, graceMs);
+            graceTimer.unref?.();
           }),
         );
       }
-    }
+      if (options?.signal) {
+        if (options.signal.aborted) {
+          timedOutOrAborted = true;
+        } else {
+          racePromises.push(
+            new Promise<"stop">((resolve) => {
+              onAbort = () => {
+                timedOutOrAborted = true;
+                resolve("stop");
+              };
+              options.signal?.addEventListener("abort", onAbort, { once: true });
+            }),
+          );
+        }
+      }
 
-    try {
       const outcome = timedOutOrAborted ? "stop" : await Promise.race(racePromises);
       if (outcome === "stop" || timedOutOrAborted) {
         await this.#disposeClient(50);
       }
     } finally {
+      if (this.#activeTurn === active) {
+        this.#activeTurn = undefined;
+      }
       if (graceTimer) clearTimeout(graceTimer);
       if (onAbort) options?.signal?.removeEventListener("abort", onAbort);
     }
@@ -1198,15 +1257,63 @@ export class AgyRuntime {
     const active = this.#activeTurn;
     const allowImages = params.allowImages ?? true;
     let continuationMediaBatches: BridgedToolMediaBatch[] = [];
+    const continuationOrphanedResults: OrphanedToolResult[] = [];
 
     // 1. Continuation wave: attach to an active or settled-but-unconsumed turn ONLY when trailing messages are tool results.
     if (active) {
       const samePiSession = active.piSessionId === params.sessionId;
+      const hasOrphanedCalls =
+        samePiSession && !active.controller.isConsumed && active.orphanedCallIds.size > 0;
       const canContinue =
         samePiSession &&
         !active.controller.isConsumed &&
         isContinuationAfterToolUse(params.messages);
-      if (canContinue) {
+      if (hasOrphanedCalls) {
+        const orphanedIds = new Set(active.orphanedCallIds);
+        active.orphanedCallIds.clear();
+        const orphanedMediaBatches = [...active.pendingToolMediaBatches];
+        active.pendingToolMediaBatches.length = 0;
+
+        for (const item of collectTurnToolResults(params.messages, orphanedIds)) {
+          const staged = this.#stagedToolMedia.get(item.callId);
+          if (staged) this.#stagedToolMedia.delete(item.callId);
+          const label = active.bridgeCallLabels.get(item.callId);
+          const { mcpContent, mediaBatch } = splitToolResultMedia(item, {
+            allowMedia: allowImages,
+            label,
+            stagedMedia: staged,
+          });
+          if (mediaBatch) {
+            orphanedMediaBatches.push(mediaBatch);
+          }
+          const text = mcpContent
+            .filter((block): block is TextContent => block.type === "text")
+            .map((block) => block.text)
+            .join("\n");
+          continuationOrphanedResults.push({
+            callId: item.callId,
+            name: item.name,
+            ...(label ? { label } : {}),
+            text,
+            isError: item.isError,
+          });
+        }
+
+        const continueConversationId =
+          this.#turns > 0 || active.isFirstResponseSeen?.() ? active.sessionId : undefined;
+        await this.#interruptActiveTurn(active, {
+          messages: params.messages,
+          samePiSession: true,
+          allowImages,
+          outMediaBatches: orphanedMediaBatches,
+          stagedMedia: this.#stagedToolMedia,
+          signal: params.signal,
+        });
+        this.#inTurnContinuation = continueConversationId
+          ? { piSessionId: params.sessionId, conversationId: continueConversationId }
+          : undefined;
+        continuationMediaBatches = orphanedMediaBatches;
+      } else if (canContinue) {
         const activeToolsBeforeAck = active.getActiveAcpToolIds();
         resolveBridgeResultsFor(this.#deps.bridge, params.messages, {
           allowImages,
@@ -1447,8 +1554,10 @@ export class AgyRuntime {
       piSessionId: params.sessionId,
       bridgeCallLabels: new Map(),
       pendingToolMediaBatches: [],
+      orphanedCallIds: new Set(),
       noteFirstResponse,
       isFirstResponseSeen,
+      isAbortRequested: () => guard.promptAbort.signal.aborted,
       noteBridgeCall: () => {
         quotaTracker.noteToolActivity();
         notifySiblingWaiters();
@@ -1560,19 +1669,28 @@ export class AgyRuntime {
             omitPiToolSections: toolMode !== "pi",
           });
     const hasToolContinuationFallback =
+      continuationOrphanedResults.length === 0 &&
       continuationMediaBatches.length === 0 &&
       params.prompt.length === 0 &&
       !params.promptReplaced &&
       isContinuationAfterToolUse(params.messages);
     const livePrompt: AcpContentBlock[] =
-      continuationMediaBatches.length > 0
-        ? buildToolMediaContinuationPrompt(continuationMediaBatches, params.prompt)
-        : hasToolContinuationFallback
-          ? [{ type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT }]
-          : params.prompt;
+      continuationOrphanedResults.length > 0
+        ? buildOrphanedToolContinuationPrompt(
+            continuationOrphanedResults,
+            continuationMediaBatches,
+            params.prompt,
+          )
+        : continuationMediaBatches.length > 0
+          ? buildToolMediaContinuationPrompt(continuationMediaBatches, params.prompt)
+          : hasToolContinuationFallback
+            ? [{ type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT }]
+            : params.prompt;
 
     const hasSynthesizedTrailingPrompt =
-      continuationMediaBatches.length > 0 || hasToolContinuationFallback;
+      continuationOrphanedResults.length > 0 ||
+      continuationMediaBatches.length > 0 ||
+      hasToolContinuationFallback;
     let outboundPrompt: AcpContentBlock[];
     if (shouldSeedHistory) {
       const seeded = buildSeededSessionPrompt(params.messages, {

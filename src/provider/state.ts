@@ -28,7 +28,12 @@ export interface SessionEntryLike {
   parentId?: string | null;
   customType?: string;
   data?: unknown;
-  message?: { role?: string };
+  message?: {
+    role?: string;
+    provider?: string;
+    stopReason?: string;
+    content?: unknown;
+  };
 }
 
 export interface AgyForkSource {
@@ -220,6 +225,20 @@ function evaluateStateMarker(
 }
 
 /**
+ * True when an assistant entry is an empty aborted/errored Antigravity turn
+ * (e.g. user pressed Esc or hit a pre-first-response error before any text or
+ * toolCall was emitted). Skipping it preserves the existing ACP server session
+ * and prompt cache instead of falsely invalidating the branch as foreign-provider.
+ */
+function isEmptyFailedAgyAssistant(message: SessionEntryLike["message"]): boolean {
+  if (message?.role !== "assistant") return false;
+  if (message.provider !== "antigravity") return false;
+  if (message.stopReason !== "aborted" && message.stopReason !== "error") return false;
+  if (message.content === undefined) return true;
+  return Array.isArray(message.content) && message.content.length === 0;
+}
+
+/**
  * Resolve the ACP conversation state for the current Pi session branch.
  *
  * Forked sessions get a new `sessionId`, tree rewinds past an already-advanced
@@ -246,6 +265,9 @@ export function resolveAgyBranchState(
     if (entry.type === "message") {
       const role = entry.message?.role;
       if (role === "custom" || role === "system" || role === "user" || role === "bashExecution") {
+        continue;
+      }
+      if (isEmptyFailedAgyAssistant(entry.message)) {
         continue;
       }
       if (role === "assistant" && childrenIndex && typeof entry.id === "string" && entry.id) {

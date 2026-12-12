@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -2346,6 +2347,825 @@ test("bridged pi__read staged PDF, audio, and mixed image+PDF continuations pres
     assert.match(seenPrompts[2]?.[0]?.text ?? "", /focus on page 1$/);
     assert.deepEqual(seenPrompts[2]?.slice(1), [steeredPdfBlock]);
 
+    await runtime.settleAfterAgentEnd();
+  } finally {
+    await runtime.dispose();
+    await bridge.close();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #1: orphaned bridged tool disconnect aborts stalled prompt, rejects racing calls, and continues on same sessionId (with or without steer) while queued disconnect never aborts", async () => {
+  // 1a. Active executing bridged call disconnects over HTTP -> racing call-2 is rejected ->
+  // Pi finishes call-1 -> runtime delivers buildOrphanedToolContinuationPrompt on same ACP sessionId.
+  {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-orphan-1a-"));
+    const bridge = new AgyPiBridge("pi-orphan-1a");
+    bridge.setToolSource(() => [
+      { name: "bash", description: "run bash", parameters: {} },
+      { name: "edit", description: "edit file", parameters: {} },
+    ]);
+    bridge.refreshTools();
+    await bridge.start();
+
+    const token = "tok-orphan-1a";
+    const branchEntries: Array<{
+      type: string;
+      id: string;
+      parentId?: string | null;
+      customType?: string;
+      data?: unknown;
+      message?: Record<string, unknown>;
+    }> = [];
+    const seenPrompts: Array<{ sessionId: string; text: string }> = [];
+    let newSessionCount = 0;
+    let cancelCount = 0;
+    let stSeq = 0;
+    let req1: http.ClientRequest | undefined;
+    let releasePrompt1: (() => void) | undefined;
+    let prompt1Settled = false;
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      bridge,
+      bridgeToken: token,
+      getToolMode: () => "pi",
+      cancelGraceMs: 500,
+      bridgedToolAckTimeoutMs: 500,
+      ensureBridge: async () => true,
+      checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
+      onPersistedState: (s) => {
+        branchEntries.push({
+          type: "custom",
+          id: `st-${++stSeq}`,
+          customType: AGY_STATE_ENTRY_TYPE,
+          data: s,
+        });
+      },
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          newSessionCount += 1;
+          return { sessionId: "sess-orphan-1" };
+        },
+        async resumeSession() {
+          return { sessionId: "sess-orphan-1" };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {
+          cancelCount += 1;
+        },
+        async prompt(sid, blocks, opts) {
+          seenPrompts.push({
+            sessionId: sid,
+            text: blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n"),
+          });
+          if (seenPrompts.length === 1) {
+            opts?.signal?.addEventListener(
+              "abort",
+              () => {
+                cancelCount += 1;
+              },
+              { once: true },
+            );
+            const parsed = new URL(bridge.url!);
+            req1 = http.request(
+              {
+                hostname: parsed.hostname,
+                port: Number(parsed.port),
+                path: parsed.pathname,
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "x-pi-bridge-token": token,
+                },
+              },
+              () => {},
+            );
+            req1.on("error", () => {});
+            req1.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: "pi__bash", arguments: { command: "long-cmd" } },
+              }),
+            );
+            req1.end();
+
+            await new Promise<void>((resolve) => {
+              releasePrompt1 = resolve;
+            });
+            prompt1Settled = true;
+            return { stopReason: "cancelled" };
+          }
+
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "recovered cleanly" },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-orphan-1a",
+      getBranchEntries: () => branchEntries,
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      const u1 = { role: "user", content: "run long command", timestamp: 1 };
+      branchEntries.push({ type: "message", id: "u1", message: u1 });
+      const msg1 = await streamSimple(testModel(), makeTranscript([u1])).result();
+      assert.equal(msg1.stopReason, "toolUse");
+      const bashCall = msg1.content.find((b) => b.type === "toolCall");
+      assert.ok(bashCall && bashCall.type === "toolCall");
+      branchEntries.push({ type: "message", id: "a1", message: msg1 as never });
+
+      while (!bridge.pendingCallIds.includes(bashCall.id)) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // Simulate agy's 180s MCP client HTTP timeout/disconnect while Pi is executing bashCall.
+      req1!.destroy();
+      while (cancelCount < 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // Racing call-2 arriving while orphaned turn is waiting must be rejected cleanly without reaching Pi.
+      const racingRes = await fetch(bridge.url!, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-pi-bridge-token": token,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "pi__edit", arguments: { path: "x.txt" } },
+        }),
+      });
+      const racingJson = (await racingRes.json()) as {
+        result: { content: Array<{ text: string }>; isError: boolean };
+      };
+      assert.equal(racingJson.result.isError, true);
+      assert.equal(
+        racingJson.result.content[0]?.text,
+        "antigravity: previous tool call is still executing in pi; waiting for it to finish before continuing.",
+      );
+      assert.deepEqual(bridge.pendingCallIds, []);
+
+      // Allow Prompt 1 to finish unwinding.
+      releasePrompt1?.();
+      while (!prompt1Settled) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // Now Pi finishes executing bashCall and resumes turn 2.
+      const tr1 = {
+        role: "toolResult",
+        toolCallId: bashCall.id,
+        toolName: "bash",
+        content: [{ type: "text", text: "build finished ok" }],
+        isError: false,
+        timestamp: 2,
+      };
+      branchEntries.push({ type: "message", id: "tr1", message: tr1 });
+
+      const msg2 = await streamSimple(testModel(), makeTranscript([u1, msg1, tr1])).result();
+      assert.equal(msg2.stopReason, "stop");
+      assert.deepEqual(msg2.content, [{ type: "text", text: "recovered cleanly" }]);
+      assert.equal(newSessionCount, 1);
+      assert.equal(seenPrompts.length, 2);
+      assert.equal(seenPrompts[1]?.sessionId, "sess-orphan-1");
+      assert.match(seenPrompts[1]?.text ?? "", /disconnected or timed out/);
+      assert.match(seenPrompts[1]?.text ?? "", /build finished ok/);
+      await runtime.settleAfterAgentEnd();
+    } finally {
+      await runtime.dispose();
+      await bridge.close();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+
+  // 1b. Orphaned disconnect combined with a concurrent user steer includes BOTH orphaned result and user steer.
+  {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-orphan-1b-"));
+    const bridge = new AgyPiBridge("pi-orphan-1b");
+    bridge.setToolSource(() => [{ name: "bash", description: "run bash", parameters: {} }]);
+    bridge.refreshTools();
+    await bridge.start();
+
+    const token = "tok-orphan-1b";
+    const seenPrompts: Array<{ sessionId: string; text: string }> = [];
+    let newSessionCount = 0;
+    let cancelCount = 0;
+    let req1: http.ClientRequest | undefined;
+    let releasePrompt1: (() => void) | undefined;
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      bridge,
+      bridgeToken: token,
+      getToolMode: () => "pi",
+      cancelGraceMs: 500,
+      ensureBridge: async () => true,
+      checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          newSessionCount += 1;
+          return { sessionId: "sess-orphan-steer" };
+        },
+        async resumeSession() {
+          return { sessionId: "sess-orphan-steer" };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {
+          cancelCount += 1;
+          releasePrompt1?.();
+        },
+        async prompt(sid, blocks, opts) {
+          seenPrompts.push({
+            sessionId: sid,
+            text: blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n"),
+          });
+          if (seenPrompts.length === 1) {
+            opts?.signal?.addEventListener(
+              "abort",
+              () => {
+                cancelCount += 1;
+                releasePrompt1?.();
+              },
+              { once: true },
+            );
+            const parsed = new URL(bridge.url!);
+            req1 = http.request(
+              {
+                hostname: parsed.hostname,
+                port: Number(parsed.port),
+                path: parsed.pathname,
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  "x-pi-bridge-token": token,
+                },
+              },
+              () => {},
+            );
+            req1.on("error", () => {});
+            req1.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: "pi__bash", arguments: { command: "test-cmd" } },
+              }),
+            );
+            req1.end();
+            await new Promise<void>((resolve) => {
+              releasePrompt1 = resolve;
+            });
+            return { stopReason: "cancelled" };
+          }
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "steered orphan handled" },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-orphan-1b",
+      getBranchEntries: () => [],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      const u1 = { role: "user", content: "run check", timestamp: 1 };
+      const msg1 = await streamSimple(testModel(), makeTranscript([u1])).result();
+      const bashCall = msg1.content.find((b) => b.type === "toolCall");
+      assert.ok(bashCall && bashCall.type === "toolCall");
+
+      while (!bridge.pendingCallIds.includes(bashCall.id)) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      req1!.destroy();
+      while (cancelCount < 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      const msg2 = await streamSimple(
+        testModel(),
+        makeTranscript([
+          u1,
+          msg1,
+          {
+            role: "toolResult",
+            toolCallId: bashCall.id,
+            toolName: "bash",
+            content: [{ type: "text", text: "stderr line 42" }],
+            isError: false,
+            timestamp: 2,
+          },
+          { role: "user", content: "also check stderr", timestamp: 3 },
+        ]),
+      ).result();
+      assert.equal(msg2.stopReason, "stop");
+      assert.equal(newSessionCount, 1);
+      assert.equal(seenPrompts.length, 2);
+      assert.equal(seenPrompts[1]?.sessionId, "sess-orphan-steer");
+      assert.match(seenPrompts[1]?.text ?? "", /stderr line 42/);
+      assert.match(seenPrompts[1]?.text ?? "", /also check stderr$/);
+      await runtime.settleAfterAgentEnd();
+    } finally {
+      await runtime.dispose();
+      await bridge.close();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+
+  // 1c. Queued-but-undrained bridge call disconnects cleanly without aborting the turn.
+  {
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-orphan-1c-"));
+    const bridge = new AgyPiBridge("pi-orphan-1c");
+    bridge.setToolSource(() => [
+      { name: "bash", description: "run bash", parameters: {} },
+      { name: "edit", description: "edit file", parameters: {} },
+    ]);
+    bridge.refreshTools();
+    await bridge.start();
+
+    const token = "tok-orphan-1c";
+    let cancelCount = 0;
+    let allowCall2: (() => void) | undefined;
+    const call2Gate = new Promise<void>((resolve) => {
+      allowCall2 = resolve;
+    });
+    let req2: http.ClientRequest | undefined;
+
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      agentsDir,
+      bridge,
+      bridgeToken: token,
+      getToolMode: () => "pi",
+      bridgedToolAckTimeoutMs: 500,
+      ensureBridge: async () => true,
+      checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
+      createClient: () => ({
+        isAlive: true,
+        async initialize() {
+          return { protocolVersion: 1 };
+        },
+        async newSession() {
+          return { sessionId: "sess-orphan-queue" };
+        },
+        async resumeSession() {
+          return { sessionId: "sess-orphan-queue" };
+        },
+        async setConfigOption() {
+          return {};
+        },
+        cancelSession() {
+          cancelCount += 1;
+        },
+        async prompt(_sid, _blocks, opts) {
+          opts?.onUpdate?.({
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-bash-1",
+            name: "pi__bash",
+            title: "pi__bash",
+            status: "in_progress",
+          });
+          const call1Promise = fetch(bridge.url!, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-pi-bridge-token": token,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "pi__bash", arguments: { command: "echo ok" } },
+            }),
+          });
+
+          await call2Gate;
+
+          // Call 2 arrives after Wave 1 drained call 1, so it sits queued until drained or cancelled.
+          const parsed = new URL(bridge.url!);
+          req2 = http.request(
+            {
+              hostname: parsed.hostname,
+              port: Number(parsed.port),
+              path: parsed.pathname,
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-pi-bridge-token": token,
+              },
+            },
+            () => {},
+          );
+          req2.on("error", () => {});
+          req2.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "tools/call",
+              params: { name: "pi__edit", arguments: { path: "unused.txt" } },
+            }),
+          );
+          req2.end();
+
+          const res1 = await call1Promise;
+          assert.equal(res1.status, 200);
+          opts?.onUpdate?.({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-bash-1",
+            status: "completed",
+          });
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "all done" },
+          });
+          return { stopReason: "end_turn" };
+        },
+        async dispose() {},
+      }),
+    });
+
+    const streamSimple = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-orphan-1c",
+      getBranchEntries: () => [],
+      replayStore: new AgyReplayStore(),
+    });
+
+    try {
+      const u1 = { role: "user", content: "run bash", timestamp: 1 };
+      const msg1 = await streamSimple(testModel(), makeTranscript([u1])).result();
+      assert.equal(msg1.stopReason, "toolUse");
+      const bashCall = msg1.content.find((b) => b.type === "toolCall");
+      assert.ok(bashCall && bashCall.type === "toolCall");
+
+      // Release call-2 while Wave 1 is over and before Wave 2 drains.
+      allowCall2?.();
+      while (bridge.pendingCallIds.length < 2) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // Destroy queued call-2 socket; runtime must purge it from queue without cancelling the turn.
+      req2!.destroy();
+      while (bridge.pendingCallIds.length > 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(cancelCount, 0);
+
+      const msg2 = await streamSimple(
+        testModel(),
+        makeTranscript([
+          u1,
+          msg1,
+          {
+            role: "toolResult",
+            toolCallId: bashCall.id,
+            toolName: "bash",
+            content: [{ type: "text", text: "ok" }],
+            isError: false,
+            timestamp: 2,
+          },
+        ]),
+      ).result();
+      assert.equal(msg2.stopReason, "stop");
+      assert.deepEqual(msg2.content, [{ type: "text", text: "all done" }]);
+      assert.equal(cancelCount, 0);
+      await runtime.settleAfterAgentEnd();
+    } finally {
+      await runtime.dispose();
+      await bridge.close();
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Issue #2: pre-first-response abort writes empty antigravity aborted entry without invalidating active ACP session", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-abort-reuse-"));
+  const branchEntries: Array<{
+    type: string;
+    id: string;
+    parentId?: string | null;
+    customType?: string;
+    data?: unknown;
+    message?: Record<string, unknown>;
+  }> = [];
+  const seenPrompts: Array<{ sessionId: string; text: string }> = [];
+  let newSessionCount = 0;
+  let closeSessionCount = 0;
+  let stSeq = 0;
+  let releaseAbortedPrompt: (() => void) | undefined;
+
+  const pendingStates: unknown[] = [];
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    getToolMode: () => "native",
+    cancelGraceMs: 500,
+    ensureBridge: async () => true,
+    checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
+    onPersistedState: (s) => {
+      pendingStates.push(s);
+    },
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        newSessionCount += 1;
+        return { sessionId: "sess-keep-1" };
+      },
+      async resumeSession() {
+        return { sessionId: "sess-keep-1" };
+      },
+      async closeSession() {
+        closeSessionCount += 1;
+      },
+      async setConfigOption() {
+        return {};
+      },
+      cancelSession() {
+        releaseAbortedPrompt?.();
+      },
+      async prompt(sid, blocks, opts) {
+        const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+        seenPrompts.push({ sessionId: sid, text });
+        if (seenPrompts.length === 1) {
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "first turn done" },
+          });
+          return { stopReason: "end_turn" };
+        }
+        if (seenPrompts.length === 2) {
+          // Wait before emitting ANY response chunk so Turn 2 aborts pre-first-response.
+          await new Promise<void>((resolve) => {
+            releaseAbortedPrompt = resolve;
+            opts?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          return { stopReason: "cancelled" };
+        }
+        opts?.onUpdate?.({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "continued on same session" },
+        });
+        return { stopReason: "end_turn" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-abort-reuse",
+    getBranchEntries: () => branchEntries,
+    replayStore: new AgyReplayStore(),
+  });
+
+  try {
+    const u1 = { role: "user", content: "hello turn 1", timestamp: 1 };
+    branchEntries.push({ type: "message", id: "u1", message: u1 });
+    const msg1 = await streamSimple(testModel(), makeTranscript([u1])).result();
+    assert.equal(msg1.stopReason, "stop");
+    branchEntries.push({ type: "message", id: "a1", message: msg1 as never });
+    for (const s of pendingStates.splice(0)) {
+      branchEntries.push({
+        type: "custom",
+        id: `st-${++stSeq}`,
+        customType: AGY_STATE_ENTRY_TYPE,
+        data: s,
+      });
+    }
+    assert.equal(stSeq, 1);
+
+    // Turn 2 aborts before first response.
+    const u2 = { role: "user", content: "aborted turn 2", timestamp: 2 };
+    branchEntries.push({ type: "message", id: "u2", message: u2 });
+    const ac = new AbortController();
+    const wave2 = streamSimple(testModel(), makeTranscript([u1, msg1, u2]), { signal: ac.signal });
+    while (seenPrompts.length < 2) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    ac.abort();
+    const msg2 = await wave2.result();
+    assert.equal(msg2.stopReason, "aborted");
+    assert.deepEqual(msg2.content, []);
+    // Pre-first-response abort must NOT emit an antigravity-state entry.
+    assert.equal(pendingStates.length, 0);
+    assert.equal(stSeq, 1);
+    branchEntries.push({ type: "message", id: "a2-abort", message: msg2 as never });
+
+    // Turn 3 must continue on the same ACP session without re-seeding <conversation_history>.
+    const u3 = { role: "user", content: "continue from turn 1", timestamp: 3 };
+    branchEntries.push({ type: "message", id: "u3", message: u3 });
+    const msg3 = await streamSimple(testModel(), makeTranscript([u1, msg1, u2, msg2, u3])).result();
+    assert.equal(msg3.stopReason, "stop");
+    assert.deepEqual(msg3.content, [{ type: "text", text: "continued on same session" }]);
+    assert.equal(newSessionCount, 1);
+    assert.equal(closeSessionCount, 0);
+    assert.equal(seenPrompts[2]?.sessionId, "sess-keep-1");
+    assert.equal(seenPrompts[2]?.text, "continue from turn 1");
+    await runtime.settleAfterAgentEnd();
+  } finally {
+    await runtime.dispose();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
+});
+
+test("Issue #3: mid-turn steer racing serial bridged tool call during interrupt flush/ack window returns interrupt rejection", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-steer-race-"));
+  const bridge = new AgyPiBridge("pi-steer-race");
+  bridge.setToolSource(() => [
+    { name: "bash", description: "run bash", parameters: {} },
+    { name: "edit", description: "edit file", parameters: {} },
+  ]);
+  bridge.refreshTools();
+  await bridge.start();
+
+  const token = "tok-steer-race";
+  const seenPrompts: Array<{ sessionId: string; text: string }> = [];
+  let newSessionCount = 0;
+  let call2ErrorText: string | undefined;
+  let releasePrompt1: (() => void) | undefined;
+
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    agentsDir,
+    bridge,
+    bridgeToken: token,
+    getToolMode: () => "pi",
+    bridgedToolAckTimeoutMs: 500,
+    cancelGraceMs: 500,
+    ensureBridge: async () => true,
+    checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
+    createClient: () => ({
+      isAlive: true,
+      async initialize() {
+        return { protocolVersion: 1 };
+      },
+      async newSession() {
+        newSessionCount += 1;
+        return { sessionId: "sess-steer-race" };
+      },
+      async resumeSession() {
+        return { sessionId: "sess-steer-race" };
+      },
+      async setConfigOption() {
+        return {};
+      },
+      cancelSession() {
+        releasePrompt1?.();
+      },
+      async prompt(sid, blocks, opts) {
+        seenPrompts.push({
+          sessionId: sid,
+          text: blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n"),
+        });
+        if (seenPrompts.length === 1) {
+          opts?.signal?.addEventListener(
+            "abort",
+            () => {
+              releasePrompt1?.();
+            },
+            { once: true },
+          );
+          opts?.onUpdate?.({
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-bash-1",
+            name: "pi__bash",
+            title: "pi__bash",
+            status: "in_progress",
+          });
+          const res1 = await fetch(bridge.url!, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-pi-bridge-token": token,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "pi__bash", arguments: { command: "echo step1" } },
+            }),
+          });
+          assert.equal(res1.status, 200);
+
+          // #interruptActiveTurn is now awaiting waitForBridgedToolsAck BEFORE ACP ack arrives;
+          // simulate model immediately firing a serial tool call (call-2) before noticing cancellation.
+          const res2 = await fetch(bridge.url!, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-pi-bridge-token": token,
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "tools/call",
+              params: { name: "pi__edit", arguments: { path: "a.txt" } },
+            }),
+          });
+          const json2 = (await res2.json()) as {
+            result: { content: Array<{ text: string }>; isError: boolean };
+          };
+          assert.equal(json2.result.isError, true);
+          call2ErrorText = json2.result.content[0]?.text;
+
+          // Now emit the delayed ACP ack so waitForBridgedToolsAck finishes cleanly.
+          opts?.onUpdate?.({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-bash-1",
+            status: "completed",
+          });
+
+          await new Promise<void>((resolve) => {
+            releasePrompt1 = resolve;
+          });
+          return { stopReason: "cancelled" };
+        }
+
+        opts?.onUpdate?.({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "summarized after steer" },
+        });
+        return { stopReason: "end_turn" };
+      },
+      async dispose() {},
+    }),
+  });
+
+  const streamSimple = createAntigravityStreamSimple({
+    getRuntime: () => runtime,
+    getSessionId: () => "pi-steer-race",
+    getBranchEntries: () => [],
+    replayStore: new AgyReplayStore(),
+  });
+
+  try {
+    const u1 = { role: "user", content: "run bash then edit", timestamp: 1 };
+    const msg1 = await streamSimple(testModel(), makeTranscript([u1])).result();
+    assert.equal(msg1.stopReason, "toolUse");
+    const bashCall = msg1.content.find((b) => b.type === "toolCall");
+    assert.ok(bashCall && bashCall.type === "toolCall");
+
+    const msg2 = await streamSimple(
+      testModel(),
+      makeTranscript([
+        u1,
+        msg1,
+        {
+          role: "toolResult",
+          toolCallId: bashCall.id,
+          toolName: "bash",
+          content: [{ type: "text", text: "bash done" }],
+          isError: false,
+          timestamp: 2,
+        },
+        { role: "user", content: "stop and summarize", timestamp: 3 },
+      ]),
+    ).result();
+    assert.equal(msg2.stopReason, "stop");
+    assert.deepEqual(msg2.content, [{ type: "text", text: "summarized after steer" }]);
+    assert.equal(call2ErrorText, "antigravity: turn interrupted before tool call ran.");
+    assert.equal(newSessionCount, 1);
+    assert.equal(seenPrompts.length, 2);
+    assert.equal(seenPrompts[1]?.sessionId, "sess-steer-race");
+    assert.equal(seenPrompts[1]?.text, "stop and summarize");
     await runtime.settleAfterAgentEnd();
   } finally {
     await runtime.dispose();

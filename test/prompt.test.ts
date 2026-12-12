@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
+  buildOrphanedToolContinuationPrompt,
   buildSeededSessionPrompt,
   buildToolMediaContinuationPrompt,
   collectTurnToolResults,
@@ -13,6 +14,7 @@ import {
   extractTrailingUserPrompt,
   isContinuationAfterToolUse,
   MAX_AGY_PROMPT_BYTES,
+  type OrphanedToolResult,
   prependSystemContext,
   sanitizeSurrogates,
   splitToolResultMedia,
@@ -24,6 +26,7 @@ import {
   resolveAgyBranchState,
   resolveForkableParentAgyConversation,
   resolveInTurnBranchState,
+  type SessionEntryLike,
 } from "../src/provider/state.ts";
 
 function asTranscript(messages: TranscriptContext["messages"]): TranscriptContext["messages"] {
@@ -1714,4 +1717,257 @@ test("per-turn lastMessageId enables /fork and /tree rewind resolution and rejec
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("resolveAgyBranchState skips empty failed Antigravity assistant entries while invalidating non-empty or foreign ones", () => {
+  const u1 = { type: "message", id: "u1", parentId: null, message: { role: "user" } };
+  const a1 = {
+    type: "message",
+    id: "a1",
+    parentId: "u1",
+    message: {
+      role: "assistant",
+      provider: "antigravity",
+      stopReason: "stop",
+      content: [{ type: "text", text: "ok" }],
+    },
+  };
+  const st1 = {
+    type: "custom",
+    id: "st1",
+    parentId: "a1",
+    customType: AGY_STATE_ENTRY_TYPE,
+    data: {
+      version: 1,
+      kind: "conversation",
+      sessionId: "pi-1",
+      conversationId: "agy-1",
+      cwd: "/work",
+      turns: 1,
+      lastMessageId: "step-2",
+    },
+  };
+  const u2 = { type: "message", id: "u2", parentId: "st1", message: { role: "user" } };
+  const emptyAbortedAgy = {
+    type: "message",
+    id: "a2-abort",
+    parentId: "u2",
+    message: {
+      role: "assistant",
+      provider: "antigravity",
+      stopReason: "aborted",
+      content: [],
+    },
+  };
+  const emptyErrorAgy = {
+    type: "message",
+    id: "a2-err",
+    parentId: "a2-abort",
+    message: {
+      role: "assistant",
+      provider: "antigravity",
+      stopReason: "error",
+      content: [],
+    },
+  };
+  const u3 = { type: "message", id: "u3", parentId: "a2-err", message: { role: "user" } };
+
+  // Empty aborted/errored Antigravity assistant entries do not invalidate an active session.
+  assert.deepEqual(
+    resolveAgyBranchState("pi-1", "/work", [u1, a1, st1, u2, emptyAbortedAgy, emptyErrorAgy, u3]),
+    {
+      status: "active",
+      state: {
+        version: 1,
+        kind: "conversation",
+        sessionId: "pi-1",
+        conversationId: "agy-1",
+        cwd: "/work",
+        turns: 1,
+        lastMessageId: "step-2",
+      },
+    },
+  );
+
+  // Tree rewind to st1 followed by empty aborted Antigravity retry still resolves to fork via lastMessageId.
+  const a2 = {
+    type: "message",
+    id: "a2",
+    parentId: "u2",
+    message: {
+      role: "assistant",
+      provider: "antigravity",
+      stopReason: "stop",
+      content: [{ type: "text", text: "later" }],
+    },
+  };
+  const st2 = {
+    type: "custom",
+    id: "st2",
+    parentId: "a2",
+    customType: AGY_STATE_ENTRY_TYPE,
+    data: {
+      version: 1,
+      kind: "conversation",
+      sessionId: "pi-1",
+      conversationId: "agy-1",
+      cwd: "/work",
+      turns: 2,
+      lastMessageId: "step-4",
+    },
+  };
+  assert.deepEqual(
+    resolveAgyBranchState(
+      "pi-1",
+      "/work",
+      [u1, a1, st1, u2, emptyAbortedAgy, u3],
+      [u1, a1, st1, u2, a2, st2],
+    ),
+    {
+      status: "fork",
+      source: {
+        conversationId: "agy-1",
+        turns: 1,
+        messageId: "step-2",
+      },
+    },
+  );
+
+  const invalidCases: Array<{ label: string; entry: SessionEntryLike }> = [
+    {
+      label: "foreign provider",
+      entry: {
+        type: "message",
+        id: "bad-provider",
+        parentId: "u2",
+        message: { role: "assistant", provider: "anthropic", stopReason: "aborted", content: [] },
+      },
+    },
+    {
+      label: "missing provider",
+      entry: {
+        type: "message",
+        id: "no-provider",
+        parentId: "u2",
+        message: { role: "assistant", stopReason: "aborted", content: [] },
+      },
+    },
+    {
+      label: "non-empty content",
+      entry: {
+        type: "message",
+        id: "non-empty",
+        parentId: "u2",
+        message: {
+          role: "assistant",
+          provider: "antigravity",
+          stopReason: "aborted",
+          content: [{ type: "text", text: "partial" }],
+        },
+      },
+    },
+    {
+      label: "stopReason stop",
+      entry: {
+        type: "message",
+        id: "empty-stop",
+        parentId: "u2",
+        message: { role: "assistant", provider: "antigravity", stopReason: "stop", content: [] },
+      },
+    },
+    {
+      label: "stopReason toolUse",
+      entry: {
+        type: "message",
+        id: "empty-tooluse",
+        parentId: "u2",
+        message: {
+          role: "assistant",
+          provider: "antigravity",
+          stopReason: "toolUse",
+          content: [],
+        },
+      },
+    },
+  ];
+
+  for (const { label, entry } of invalidCases) {
+    assert.deepEqual(
+      resolveAgyBranchState("pi-1", "/work", [u1, a1, st1, u2, entry, u3]),
+      { status: "invalidated" },
+      `expected invalidated for ${label}`,
+    );
+  }
+});
+
+test("buildOrphanedToolContinuationPrompt formats results, preserves tail under byte cap, and appends media and trailing user prompt", () => {
+  const results: OrphanedToolResult[] = [
+    {
+      callId: "call-1",
+      name: "bash",
+      isError: false,
+      text: "line1\nline2",
+    },
+    {
+      callId: "call-2",
+      name: "read",
+      label: "missing.txt",
+      isError: true,
+      text: "ENOENT: no such file",
+    },
+  ];
+
+  const merged = buildOrphanedToolContinuationPrompt(
+    results,
+    [
+      {
+        callId: "call-img",
+        name: "read",
+        label: "docs/diagram.png",
+        media: [
+          {
+            block: { type: "image", data: "YWJj", mimeType: "image/png" },
+            mimeType: "image/png",
+            byteLength: 3,
+            kind: "image",
+          },
+        ],
+      },
+    ],
+    [{ type: "text", text: "now summarize both" }],
+  );
+  assert.equal(merged[0]?.type, "text");
+  if (merged[0]?.type === "text") {
+    assert.match(merged[0].text, /disconnected or timed out/);
+    assert.match(merged[0].text, /1\. bash \[completed\]:\nline1\nline2/);
+    assert.match(merged[0].text, /2\. read \("missing\.txt"\) \[error\]:\nENOENT: no such file/);
+    assert.match(merged[0].text, /1\. read \("docs\/diagram\.png"\) — image\/png/);
+    assert.match(merged[0].text, /now summarize both$/);
+  }
+  assert.deepEqual(merged.slice(1), [{ type: "image", data: "YWJj", mimeType: "image/png" }]);
+
+  // Oversized orphaned tool output preserves the UTF-8 tail and stays within MAX_AGY_PROMPT_BYTES.
+  const hugePrefix = "A".repeat(MAX_AGY_PROMPT_BYTES + 10_000);
+  const tailMarker = "FINAL_EXIT_LINE_你好";
+  const capped = buildOrphanedToolContinuationPrompt(
+    [
+      {
+        callId: "call-big",
+        name: "bash",
+        isError: false,
+        text: `${hugePrefix}\n${tailMarker}`,
+      },
+    ],
+    [],
+    [{ type: "text", text: "user-follow-up" }],
+  );
+  const totalTextBytes = capped.reduce(
+    (sum, block) => sum + (block.type === "text" ? Buffer.byteLength(block.text, "utf8") : 0),
+    0,
+  );
+  assert.ok(totalTextBytes <= MAX_AGY_PROMPT_BYTES);
+  const firstText = capped[0]?.type === "text" ? capped[0].text : "";
+  assert.match(firstText, /\.\.\.\[truncated\]/);
+  assert.ok(firstText.includes(tailMarker));
+  assert.match(firstText, /user-follow-up$/);
 });

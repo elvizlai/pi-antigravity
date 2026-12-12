@@ -483,6 +483,9 @@ export class IsolatedTurnManager {
       });
       return true;
     });
+    auxBridge.setOnCallCancelled((callId) => {
+      controller.dropBridgeCall(callId);
+    });
 
     guard.armWatchdog(remainingWatchdogMs, () => {
       try {

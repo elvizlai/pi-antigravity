@@ -756,6 +756,78 @@ export function buildToolMediaContinuationPrompt(
   return [{ type: "text", text: boundedText }, ...toolMediaBlocks, ...trailingMedia];
 }
 
+export interface OrphanedToolResult {
+  callId: string;
+  name: string;
+  label?: string;
+  text: string;
+  isError: boolean;
+}
+
+/**
+ * Build an ACP `session/prompt` payload delivering bridged Pi tool results whose
+ * original MCP HTTP request disconnected or timed out while Pi was still executing,
+ * optionally followed by inline media attachments and any trailing steering prompt.
+ */
+export function buildOrphanedToolContinuationPrompt(
+  results: readonly OrphanedToolResult[],
+  mediaBatches?: readonly BridgedToolMediaBatch[],
+  trailingPrompt?: readonly AcpContentBlock[],
+  options?: { maxBytes?: number; maxItemBytes?: number; maxTotalMediaBytes?: number },
+): AcpContentBlock[] {
+  if (results.length === 0) {
+    return buildToolMediaContinuationPrompt(mediaBatches ?? [], trailingPrompt, options);
+  }
+
+  const trailingBlocks =
+    mediaBatches && mediaBatches.length > 0
+      ? buildToolMediaContinuationPrompt(mediaBatches, trailingPrompt, options)
+      : (trailingPrompt ?? []);
+
+  const trailingTextParts: string[] = [];
+  const trailingMedia: AcpContentBlock[] = [];
+  for (const block of trailingBlocks) {
+    if (block.type === "text") {
+      if (block.text.trim()) trailingTextParts.push(block.text.trim());
+    } else {
+      trailingMedia.push(block);
+    }
+  }
+
+  const maxBytes = options?.maxBytes ?? MAX_AGY_PROMPT_BYTES;
+  const trailingSection = trailingTextParts.join("\n\n");
+  const trailingBytes = trailingSection ? Buffer.byteLength(trailingSection, "utf8") + 2 : 0;
+
+  const header =
+    "[Bridged Pi tool result(s) completed after the previous MCP call disconnected or timed out:]";
+  const footer =
+    "Continue the current turn using the completed tool result(s) above; do not re-run the completed tool call(s).";
+
+  const prefixes = results.map((entry, idx) => {
+    const target = entry.label ? ` (${JSON.stringify(entry.label)})` : "";
+    const status = entry.isError ? "error" : "completed";
+    return `${idx + 1}. ${entry.name}${target} [${status}]:\n`;
+  });
+  const overheadBytes =
+    Buffer.byteLength(`${header}\n${footer}`, "utf8") +
+    prefixes.reduce((sum, prefix) => sum + Buffer.byteLength(prefix, "utf8") + 2, 0);
+  const perItemBudget = Math.max(
+    64,
+    Math.floor((maxBytes - trailingBytes - overheadBytes) / results.length),
+  );
+
+  const itemLines = results.map((entry, idx) => {
+    const trimmed = entry.text.trim();
+    const body = trimmed ? truncateUtf8Tail(trimmed, perItemBudget) : "(no output)";
+    return `${prefixes[idx]}${body}`;
+  });
+
+  const orphanedSection = [header, ...itemLines, footer].join("\n");
+  const combinedText = [orphanedSection, trailingSection].filter(Boolean).join("\n\n");
+  const boundedText = truncateUtf8Tail(combinedText, maxBytes);
+  return [{ type: "text", text: boundedText }, ...trailingMedia];
+}
+
 function hasMeaningfulUserContent(
   msg: Extract<TranscriptContext["messages"][number], { role: "user" }>,
 ): boolean {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,13 +11,19 @@ import {
   sweepDeadPiToolsAgents,
   TOOLLESS_SYSTEM_PROMPT,
 } from "../src/bridge/agent-files.ts";
-import { AgyPiBridge, isDeclarableToolSchema, selectBridgedTools } from "../src/bridge/server.ts";
+import {
+  AgyPiBridge,
+  type BridgeCallCancelReason,
+  isDeclarableToolSchema,
+  selectBridgedTools,
+} from "../src/bridge/server.ts";
 import {
   activateSkillParameters,
   handleActivateSkill,
   piPrivateSkills,
   type SkillLite,
 } from "../src/bridge/skills.ts";
+import { AgyTurnController } from "../src/provider/turn.ts";
 
 test("selectBridgedTools separates pi vs native modes and strips hidden/wrapper tools", () => {
   const tools = [
@@ -527,4 +534,236 @@ test("AgyPiBridge.close flushes pending tool responses and closes keep-alive con
   };
   assert.equal(body.result.isError, true);
   assert.match(body.result.content[0]?.text ?? "", /shut down/);
+});
+
+test("AgyPiBridge supports custom rejection strings and fires onCallCancelled only for disconnect, cancelled, and timeout", async () => {
+  const bridge = new AgyPiBridge("pi-cancel-events");
+  bridge.setTools([{ name: "bash", description: "Bash", parameters: {} }]);
+
+  const seenCalls: string[] = [];
+  const cancelledEvents: Array<{ callId: string; reason: BridgeCallCancelReason }> = [];
+  let rejectNextWith: string | undefined;
+
+  bridge.setOnCall((call) => {
+    if (rejectNextWith !== undefined) {
+      return rejectNextWith;
+    }
+    seenCalls.push(call.id);
+    return true;
+  });
+  bridge.setOnCallCancelled((callId, reason) => {
+    cancelledEvents.push({ callId, reason });
+  });
+
+  await bridge.start();
+  const url = bridge.url!;
+  try {
+    // 1. Custom rejection string skips pending tracking and never triggers onCallCancelled.
+    rejectNextWith = "antigravity: custom busy rejection";
+    const rejectedRes = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 101,
+        method: "tools/call",
+        params: { name: "pi__bash", arguments: { command: "echo skip" } },
+      }),
+    });
+    const rejectedBody = (await rejectedRes.json()) as {
+      result: { content: Array<{ text: string }>; isError: boolean };
+    };
+    assert.equal(rejectedBody.result.isError, true);
+    assert.equal(rejectedBody.result.content[0]?.text, "antigravity: custom busy rejection");
+    assert.deepEqual(bridge.pendingCallIds, []);
+    assert.deepEqual(seenCalls, []);
+    assert.deepEqual(cancelledEvents, []);
+
+    rejectNextWith = undefined;
+
+    // 2. notifications/cancelled triggers reason "cancelled".
+    const callCancelledPromise = fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 102,
+        method: "tools/call",
+        params: { name: "pi__bash", arguments: { command: "sleep 1" } },
+      }),
+    });
+    while (seenCalls.length < 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const rpcCancelledId = seenCalls[0]!;
+    const cancelNotifRes = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 102 },
+      }),
+    });
+    assert.equal(cancelNotifRes.status, 202);
+    const cancelledResp = await callCancelledPromise;
+    assert.equal(cancelledResp.status, 200);
+    assert.deepEqual(cancelledEvents, [{ callId: rpcCancelledId, reason: "cancelled" }]);
+
+    // 3. HTTP socket destroy mid-call triggers reason "disconnect".
+    await new Promise<void>((resolve, reject) => {
+      const parsed = new URL(url);
+      const req = http.request(
+        {
+          hostname: parsed.hostname,
+          port: Number(parsed.port),
+          path: parsed.pathname,
+          method: "POST",
+          headers: { "content-type": "application/json" },
+        },
+        () => {},
+      );
+      req.on("error", () => {
+        // Expected socket hang up when destroyed by client.
+      });
+      req.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 103,
+          method: "tools/call",
+          params: { name: "pi__bash", arguments: { command: "sleep 10" } },
+        }),
+      );
+      req.end();
+
+      const deadline = Date.now() + 2_000;
+      const poll = () => {
+        if (seenCalls.length >= 2) {
+          req.destroy();
+          const checkCancelled = () => {
+            if (cancelledEvents.length >= 2) {
+              resolve();
+              return;
+            }
+            if (Date.now() > deadline) {
+              reject(new Error("timed out waiting for disconnect cancellation"));
+              return;
+            }
+            setTimeout(checkCancelled, 5);
+          };
+          checkCancelled();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error("timed out waiting for disconnected call arrival"));
+          return;
+        }
+        setTimeout(poll, 5);
+      };
+      poll();
+    });
+    const disconnectedCallId = seenCalls[1]!;
+    assert.deepEqual(cancelledEvents, [
+      { callId: rpcCancelledId, reason: "cancelled" },
+      { callId: disconnectedCallId, reason: "disconnect" },
+    ]);
+    assert.deepEqual(bridge.pendingCallIds, []);
+
+    // 4. resolveCall and cancelPendingCalls must NOT trigger onCallCancelled.
+    const resolvePromise = fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 104,
+        method: "tools/call",
+        params: { name: "pi__bash", arguments: { command: "echo ok" } },
+      }),
+    });
+    const manualCancelPromise = fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 105,
+        method: "tools/call",
+        params: { name: "pi__bash", arguments: { command: "echo cancel" } },
+      }),
+    });
+    while (seenCalls.length < 4) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.equal(bridge.resolveCall(seenCalls[2]!, { content: "done", isError: false }), true);
+    bridge.cancelPendingCalls("manual flush");
+    await Promise.all([resolvePromise, manualCancelPromise]);
+    assert.equal(cancelledEvents.length, 2);
+  } finally {
+    await bridge.close();
+  }
+
+  // 5. Bridge callTimeoutMs triggers reason "timeout".
+  const timeoutBridge = new AgyPiBridge("pi-cancel-timeout", 40);
+  timeoutBridge.setTools([{ name: "bash", description: "Bash", parameters: {} }]);
+  const timeoutCancelled: Array<{ callId: string; reason: BridgeCallCancelReason }> = [];
+  const timeoutSeen: string[] = [];
+  timeoutBridge.setOnCall((call) => {
+    timeoutSeen.push(call.id);
+    return true;
+  });
+  timeoutBridge.setOnCallCancelled((callId, reason) => {
+    timeoutCancelled.push({ callId, reason });
+  });
+  await timeoutBridge.start();
+  try {
+    const res = await fetch(timeoutBridge.url!, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 106,
+        method: "tools/call",
+        params: { name: "pi__bash", arguments: { command: "slow" } },
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { result: { isError: boolean } };
+    assert.equal(body.result.isError, true);
+    assert.deepEqual(timeoutCancelled, [{ callId: timeoutSeen[0]!, reason: "timeout" }]);
+  } finally {
+    await timeoutBridge.close();
+  }
+});
+
+test("AgyTurnController.dropBridgeCall removes queued bridge_call before drain and ignores drained or missing calls", async () => {
+  const controller = new AgyTurnController();
+  controller.pushActivity({
+    type: "bridge_call",
+    callId: "call-1",
+    name: "bash",
+    args: { command: "pwd" },
+  });
+  controller.pushActivity({ type: "text_delta", text: "after" });
+  controller.pushActivity({
+    type: "bridge_call",
+    callId: "call-2",
+    name: "read",
+    args: { path: "README.md" },
+  });
+
+  assert.equal(controller.dropBridgeCall("missing"), false);
+  assert.equal(controller.dropBridgeCall("call-1"), true);
+  assert.equal(controller.dropBridgeCall("call-1"), false);
+
+  const drained: string[] = [];
+  const wave = await controller.drainWave(async (activity) => {
+    if (activity.type === "bridge_call") {
+      drained.push(`bridge:${activity.callId}`);
+    } else if (activity.type === "text_delta") {
+      drained.push(`text:${activity.text}`);
+    }
+  });
+  assert.equal(wave.wave, "tool_wave");
+  assert.deepEqual(drained, ["text:after", "bridge:call-2"]);
+  // Once call-2 has been drained out of the queue, dropBridgeCall returns false.
+  assert.equal(controller.dropBridgeCall("call-2"), false);
 });
