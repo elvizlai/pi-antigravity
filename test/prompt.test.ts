@@ -18,7 +18,6 @@ import {
   prependSystemContext,
   sanitizeSurrogates,
   splitToolResultMedia,
-  truncateHeadChars,
 } from "../src/provider/prompt.ts";
 import {
   AGY_STATE_ENTRY_TYPE,
@@ -653,6 +652,7 @@ test("buildSeededSessionPrompt preserves single-turn fast path and seeds post-co
   ]);
   assert.deepEqual(buildSeededSessionPrompt(singleTurn), extractTrailingUserPrompt(singleTurn));
 
+  const log = `START\n${"测试".repeat(1800)}\nEND`;
   const postCompaction = asTranscript([
     { role: "system", content: "sys", timestamp: 0 },
     {
@@ -671,7 +671,7 @@ test("buildSeededSessionPrompt preserves single-turn fast path and seeds post-co
       "toolUse",
       3,
     ),
-    toolResMsg("c1", "read", "export const ok = true;", 4),
+    toolResMsg("c1", "read", log, 4),
     {
       role: "user",
       content: [
@@ -690,7 +690,11 @@ test("buildSeededSessionPrompt preserves single-turn fast path and seeds post-co
   assert.match(seededText, /\[User\]:\nCheck login\.ts/);
   assert.match(seededText, /\[Assistant\]:\nReading login\.ts now\./);
   assert.match(seededText, /\[Assistant tool calls\]: read\(\{"path":"login\.ts"\}\)/);
-  assert.match(seededText, /\[Tool result \(read\)\]:\nexport const ok = true;/);
+  assert.ok(seededText.includes(`[Tool result (read)]:\n${log}`));
+  assert.deepEqual(
+    buildSeededSessionPrompt(postCompaction, { maxBytes: Buffer.byteLength(seededText) }),
+    seeded,
+  );
   assert.equal(seededText.includes("secret internal thought"), false);
   assert.match(seededText, /Now inspect this screenshot$/);
   assert.deepEqual(seeded[1], { type: "image", data: "aW1n", mimeType: "image/png" });
@@ -1213,7 +1217,17 @@ test("sanitizeSurrogates strips lone UTF-16 surrogates across truncation and pro
   const low = "\uDE00";
   const emoji = "😀";
   assert.equal(sanitizeSurrogates(`ok ${emoji} ${high} mid ${low} end`), `ok ${emoji}  mid  end`);
-  assert.equal(truncateHeadChars(`ab${emoji}cd`, 3), "ab\n...[truncated]");
+  const longLog = `HEAD${"x".repeat(995)}${emoji}${"y".repeat(5000)}END`;
+  const [seed] = buildSeededSessionPrompt(
+    asTranscript([
+      toolResMsg("c1", "bash", longLog),
+      { role: "user", content: "live", timestamp: 3 },
+    ]),
+    { maxBytes: 3000 },
+  );
+  assert.ok(seed?.type === "text");
+  assert.match(seed.text, /HEAD.*\n\.\.\.\[truncated\]\n.*END\n<\/conversation_history>\n\nlive$/);
+  assert.doesNotMatch(seed.text, /\p{Surrogate}/u);
 
   assert.deepEqual(
     extractTrailingUserPrompt(

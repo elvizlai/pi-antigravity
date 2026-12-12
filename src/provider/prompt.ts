@@ -215,70 +215,73 @@ function truncateUtf8Tail(text: string, maxBytes: number): string {
   return `${TRUNCATION_NOTICE.trimStart()}\n${sanitizeSurrogates(slice)}`;
 }
 
-/**
- * Collect contiguous trailing `user` messages (skipping `system` entries) in
- * chronological order and merge all text parts into a single `text` block
- * (followed by any `image` blocks) within the UTF-8 byte ceiling.
- */
+/** Project the live turn once, whether or not it will be prefixed by history. */
+function collectTrailingPrompt(
+  messages: TranscriptContext["messages"],
+  options?: {
+    maxBytes?: number;
+    allowImages?: boolean;
+    trailingPrompt?: readonly AcpContentBlock[];
+  },
+) {
+  let start = messages.length;
+  while (start > 0) {
+    const role = messages[start - 1].role;
+    if (role !== "user" && role !== "system") break;
+    start--;
+  }
+
+  const text: string[] = [];
+  const blocks: AcpContentBlock[] = [];
+  let omitted = 0;
+  const add = (block: AcpContentBlock) => {
+    if (block.type === "text") {
+      if (block.text.trim()) text.push(block.text);
+    } else if (block.type === "image") {
+      if (options?.allowImages === false) omitted++;
+      else blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
+    } else {
+      blocks.push(block);
+    }
+  };
+
+  if (options?.trailingPrompt) {
+    for (const block of options.trailingPrompt) add(block);
+  } else {
+    for (let i = start; i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg.role !== "user") continue;
+      if (typeof msg.content === "string") {
+        add({ type: "text", text: msg.content });
+      } else {
+        for (const part of msg.content) add(part);
+      }
+    }
+  }
+  if (omitted) text.push(omittedImagesPrompt(omitted));
+  if (text.length) {
+    const joined = text.join("\n\n");
+    const truncate = joined.trimStart().startsWith("/") ? truncateUtf8Head : truncateUtf8Tail;
+    blocks.unshift({
+      type: "text",
+      text: truncate(joined, options?.maxBytes ?? MAX_AGY_PROMPT_BYTES),
+    });
+  }
+  return { start, blocks };
+}
+
 export function extractTrailingUserPrompt(
   messages: TranscriptContext["messages"],
   options?: { maxBytes?: number; allowImages?: boolean },
 ): AcpContentBlock[] {
-  const trailingUsers: Extract<TranscriptContext["messages"][number], { role: "user" }>[] = [];
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg.role === "system") continue;
-    if (msg.role !== "user") break;
-    trailingUsers.unshift(msg);
-  }
-
-  if (trailingUsers.length === 0) return [];
-
-  const textParts: string[] = [];
-  const imageBlocks: AcpContentBlock[] = [];
-  let omittedImages = 0;
-  const allowImages = options?.allowImages ?? true;
-
-  for (const msg of trailingUsers) {
-    if (typeof msg.content === "string") {
-      if (msg.content.trim()) {
-        textParts.push(msg.content);
-      }
-      continue;
-    }
-    for (const part of msg.content) {
-      if (part.type === "text") {
-        if (part.text.trim()) textParts.push(part.text);
-      } else if (part.type === "image") {
-        if (allowImages) {
-          imageBlocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-        } else {
-          omittedImages += 1;
-        }
-      }
-    }
-  }
-
-  if (omittedImages > 0) {
-    textParts.push(omittedImagesPrompt(omittedImages));
-  }
-
-  const maxBytes = options?.maxBytes ?? MAX_AGY_PROMPT_BYTES;
-  const joined = textParts.join("\n\n");
-  const boundedText = joined ? truncateUtf8Tail(joined, maxBytes) : "";
-
-  const result: AcpContentBlock[] = [];
-  if (boundedText) {
-    result.push({ type: "text", text: boundedText });
-  }
-  result.push(...imageBlocks);
-  return result;
+  return collectTrailingPrompt(messages, options).blocks;
 }
 
-export function truncateHeadChars(text: string, maxChars: number): string {
-  const clean = sanitizeSurrogates(text);
-  if (clean.length <= maxChars) return clean;
-  return `${sanitizeSurrogates(clean.slice(0, maxChars))}\n...[truncated]`;
+// Keep both the initial context and the final diagnostic when rebuilding large logs.
+function shortenToolText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const half = Math.floor(maxChars / 2);
+  return sanitizeSurrogates(`${text.slice(0, half)}${TRUNCATION_NOTICE}\n${text.slice(-half)}`);
 }
 
 function extractUserMessageTextAndImages(
@@ -299,7 +302,10 @@ function extractUserMessageTextAndImages(
   return { text: textParts.join("\n\n").trim(), imageCount };
 }
 
-function serializePriorMessage(msg: TranscriptContext["messages"][number]): string[] {
+function serializePriorMessage(
+  msg: TranscriptContext["messages"][number],
+  compact: boolean,
+): string[] {
   if (msg.role === "user") {
     const { text, imageCount } = extractUserMessageTextAndImages(msg);
     const parts = [text, imageCount > 0 ? `[${imageCount} image(s) in prior turn]` : ""]
@@ -325,9 +331,10 @@ function serializePriorMessage(msg: TranscriptContext["messages"][number]): stri
         } catch {
           serializedArgs = "{}";
         }
-        toolCalls.push(
-          `${block.name}(${truncateHeadChars(serializedArgs, SEEDED_TOOL_ARGS_MAX_CHARS)})`,
-        );
+        const args = compact
+          ? shortenToolText(serializedArgs, SEEDED_TOOL_ARGS_MAX_CHARS)
+          : serializedArgs;
+        toolCalls.push(`${block.name}(${args})`);
       }
     }
     if (textParts.length > 0) {
@@ -356,7 +363,7 @@ function serializePriorMessage(msg: TranscriptContext["messages"][number]): stri
       .filter(Boolean)
       .join("\n");
     if (!body) return [];
-    const bounded = truncateHeadChars(body, SEEDED_TOOL_RESULT_MAX_CHARS);
+    const bounded = compact ? shortenToolText(body, SEEDED_TOOL_RESULT_MAX_CHARS) : body;
     const status = msg.isError ? ", error" : "";
     return [`[Tool result (${msg.toolName}${status})]:\n${bounded}`];
   }
@@ -406,11 +413,58 @@ export function prependSystemContext(
   return out;
 }
 
-/**
- * Build an ACP `session/prompt` payload for a fresh ACP session that must inherit
- * prior projected transcript context (e.g., after `/compact`, `/fork`, `/tree`, or
- * cross-provider switch), keeping the live trailing user prompt and images intact.
- */
+/** Prefer the complete Pi transcript. On overflow keep the checkpoint and newest entries. */
+function serializeHistory(messages: TranscriptContext["messages"], budget: number): string {
+  const first = messages[0];
+  const text = first?.role === "user" ? extractUserMessageTextAndImages(first).text : "";
+  const checkpoint =
+    text.startsWith(COMPACTION_CHECKPOINT_PREFIX) || text.startsWith(BRANCH_CHECKPOINT_PREFIX)
+      ? text
+      : "";
+  const start = checkpoint ? 1 : 0;
+  const full = checkpoint ? [checkpoint] : [];
+  let bytes = Buffer.byteLength(checkpoint);
+  for (let i = start; i < messages.length && bytes <= budget; i++) {
+    for (const item of serializePriorMessage(messages[i], false)) {
+      bytes += Buffer.byteLength(item) + (full.length ? 2 : 0);
+      full.push(item);
+    }
+  }
+  if (bytes <= budget) return full.join("\n\n");
+  if (budget <= 64) return "";
+
+  // Walk backwards so a very long session doesn't need a second full serialization.
+  const summary = truncateUtf8Tail(
+    checkpoint,
+    messages.length > start ? Math.floor(budget * 0.6) : budget,
+  );
+  let remaining = budget - (summary ? Buffer.byteLength(summary) + 2 : 0);
+  const marker = "[...earlier turns omitted...]";
+  const markerBytes = Buffer.byteLength(marker) + 2;
+  const kept: string[] = [];
+
+  history: for (let i = messages.length - 1; i >= start; i--) {
+    const items = serializePriorMessage(messages[i], true);
+    for (let j = items.length - 1; j >= 0; j--) {
+      const item = items[j];
+      const cost = Buffer.byteLength(item) + (kept.length ? 2 : 0);
+      const reserve = i > start || j > 0 ? markerBytes : 0;
+      if (cost + reserve > remaining) {
+        if (!kept.length && remaining > markerBytes + 32) {
+          kept.push(truncateUtf8Tail(item, remaining - markerBytes));
+        }
+        if (remaining >= markerBytes) kept.push(marker);
+        break history;
+      }
+      kept.push(item);
+      remaining -= cost;
+    }
+  }
+  if (summary) kept.push(summary);
+  return kept.reverse().join("\n\n");
+}
+
+/** Seed a fresh ACP session after compaction, branching or a provider change. */
 export function buildSeededSessionPrompt(
   messages: TranscriptContext["messages"],
   options?: {
@@ -419,181 +473,26 @@ export function buildSeededSessionPrompt(
     trailingPrompt?: readonly AcpContentBlock[];
   },
 ): AcpContentBlock[] {
-  let trailingStart = messages.length;
-  const trailingUsers: Extract<TranscriptContext["messages"][number], { role: "user" }>[] = [];
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg.role === "system") continue;
-    if (msg.role !== "user") break;
-    trailingUsers.unshift(msg);
-    trailingStart = i;
-  }
+  const { start, blocks } = collectTrailingPrompt(messages, options);
+  if (!start) return blocks;
 
-  const fallbackLive = () =>
-    options?.trailingPrompt
-      ? [...options.trailingPrompt]
-      : extractTrailingUserPrompt(messages, options);
-
-  const priorMessages = messages.slice(0, trailingStart).filter((msg) => msg.role !== "system");
-  if (priorMessages.length === 0) {
-    return fallbackLive();
-  }
-
-  let checkpointSummary: string | undefined;
-  let historyStart = 0;
-  const firstPrior = priorMessages[0];
-  if (firstPrior?.role === "user") {
-    const { text } = extractUserMessageTextAndImages(firstPrior);
-    if (
-      text.startsWith(COMPACTION_CHECKPOINT_PREFIX) ||
-      text.startsWith(BRANCH_CHECKPOINT_PREFIX)
-    ) {
-      checkpointSummary = text;
-      historyStart = 1;
-    }
-  }
-
-  const historyItems: string[] = [];
-  for (let i = historyStart; i < priorMessages.length; i += 1) {
-    historyItems.push(...serializePriorMessage(priorMessages[i]));
-  }
-
-  if (!checkpointSummary && historyItems.length === 0) {
-    return fallbackLive();
-  }
-
-  const liveParts: string[] = [];
-  const mediaBlocks: AcpContentBlock[] = [];
-  let omittedImages = 0;
-  const allowImages = options?.allowImages ?? true;
-  if (options?.trailingPrompt) {
-    for (const block of options.trailingPrompt) {
-      if (block.type === "text") {
-        if (block.text.trim()) liveParts.push(block.text);
-      } else if (block.type === "image") {
-        if (allowImages) {
-          mediaBlocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
-        } else {
-          omittedImages += 1;
-        }
-      } else {
-        mediaBlocks.push(block);
-      }
-    }
-  } else {
-    for (const msg of trailingUsers) {
-      if (typeof msg.content === "string") {
-        if (msg.content.trim()) liveParts.push(msg.content);
-        continue;
-      }
-      for (const part of msg.content) {
-        if (part.type === "text") {
-          if (part.text.trim()) liveParts.push(part.text);
-        } else if (part.type === "image") {
-          if (allowImages) {
-            mediaBlocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-          } else {
-            omittedImages += 1;
-          }
-        }
-      }
-    }
-  }
-  if (omittedImages > 0) {
-    liveParts.push(omittedImagesPrompt(omittedImages));
-  }
-
-  const liveText = sanitizeSurrogates(liveParts.join("\n\n"));
+  const live = blocks[0]?.type === "text" ? blocks[0].text : "";
   const maxBytes = options?.maxBytes ?? MAX_AGY_PROMPT_BYTES;
-  const isSlashPrompt = liveText.trimStart().startsWith("/");
-
-  if (isSlashPrompt) {
-    const liveBytes = Buffer.byteLength(liveText, "utf8");
-    if (liveBytes >= maxBytes) {
-      return [{ type: "text", text: truncateUtf8Head(liveText, maxBytes) }, ...mediaBlocks];
-    }
-  }
-
-  const fixedBytes = liveText ? Buffer.byteLength(liveText, "utf8") + 4 : 0;
-  const wrapperBytes = Buffer.byteLength(
-    `${SEEDED_HISTORY_HEADER}${SEEDED_HISTORY_FOOTER}`,
-    "utf8",
+  // Slash commands stay in a separate block, without a joining blank line.
+  const separator = live && !live.trimStart().startsWith("/") ? "\n\n" : "";
+  const budget =
+    maxBytes -
+    Buffer.byteLength(live) -
+    Buffer.byteLength(SEEDED_HISTORY_HEADER + SEEDED_HISTORY_FOOTER + separator);
+  if (budget <= 0) return blocks;
+  const prior = messages.slice(0, start).filter((msg) => msg.role !== "system");
+  const history = serializeHistory(prior, budget);
+  if (!history) return blocks;
+  return prependSystemContext(
+    blocks,
+    SEEDED_HISTORY_HEADER + history + SEEDED_HISTORY_FOOTER,
+    maxBytes,
   );
-  const historyBudget = maxBytes - fixedBytes - wrapperBytes;
-  if (historyBudget <= 64) {
-    return fallbackLive();
-  }
-
-  let remainingBudget = historyBudget;
-  let boundedCheckpoint: string | undefined;
-  if (checkpointSummary) {
-    const checkpointLimit =
-      historyItems.length > 0 ? Math.max(64, Math.floor(historyBudget * 0.6)) : historyBudget;
-    boundedCheckpoint = truncateUtf8Tail(checkpointSummary, checkpointLimit);
-    remainingBudget -=
-      Buffer.byteLength(boundedCheckpoint, "utf8") + (historyItems.length > 0 ? 2 : 0);
-  }
-
-  const keptHistory: string[] = [];
-  let omittedHistory = false;
-  const omissionMarker = "[...earlier turns omitted...]";
-  const omissionBytes = Buffer.byteLength(omissionMarker, "utf8") + 2;
-
-  for (let i = historyItems.length - 1; i >= 0; i -= 1) {
-    const item = historyItems[i];
-    const itemBytes = Buffer.byteLength(item, "utf8") + (keptHistory.length > 0 ? 2 : 0);
-    const reserveOmission = i > 0 ? omissionBytes : 0;
-    if (itemBytes + reserveOmission <= remainingBudget) {
-      keptHistory.unshift(item);
-      remainingBudget -= itemBytes;
-    } else {
-      omittedHistory = true;
-      break;
-    }
-  }
-
-  if (
-    omittedHistory &&
-    keptHistory.length === 0 &&
-    !boundedCheckpoint &&
-    remainingBudget > omissionBytes + 32
-  ) {
-    const lastItem = historyItems.at(-1);
-    if (lastItem) {
-      keptHistory.push(truncateUtf8Tail(lastItem, remainingBudget - omissionBytes));
-    }
-  }
-
-  const historySections: string[] = [];
-  if (boundedCheckpoint) historySections.push(boundedCheckpoint);
-  if (omittedHistory) historySections.push(omissionMarker);
-  historySections.push(...keptHistory);
-
-  if (historySections.length === 0) {
-    return fallbackLive();
-  }
-
-  const historyBlock = `${SEEDED_HISTORY_HEADER}${historySections.join("\n\n")}${SEEDED_HISTORY_FOOTER}`;
-  if (isSlashPrompt) {
-    const contextBudget = maxBytes - Buffer.byteLength(liveText, "utf8");
-    const contextText = truncateUtf8Tail(historyBlock, contextBudget);
-    const result: AcpContentBlock[] = [{ type: "text", text: liveText }];
-    if (contextText) {
-      result.push({ type: "text", text: contextText });
-    }
-    result.push(...mediaBlocks);
-    return result;
-  }
-
-  const assembled = [historyBlock, liveText].filter(Boolean).join("\n\n");
-  const boundedText = truncateUtf8Tail(assembled, maxBytes);
-
-  const result: AcpContentBlock[] = [];
-  if (boundedText) {
-    result.push({ type: "text", text: boundedText });
-  }
-  result.push(...mediaBlocks);
-  return result;
 }
 
 export interface CollectedToolResult {
