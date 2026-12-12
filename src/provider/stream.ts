@@ -19,6 +19,7 @@ import {
 import type { AcpContentBlock } from "../acp/client.ts";
 import type { AgyUsage } from "../acp/events.ts";
 import type { AgyExecutionMode } from "../acp/models.ts";
+import { classifyAgyApiError, mayBeAgyErrorBanner, parseAgyErrorBanner } from "../acp/quota.ts";
 import { isAbortError } from "../acp/shared.ts";
 import { type BridgeToolDef, WRAPPER_TOOL_NAME } from "../bridge/server.ts";
 import {
@@ -175,6 +176,44 @@ export function createAntigravityStreamSimple(
         | undefined;
       let detachAbort: (() => void) | undefined;
       let activeTurnHandle: { onConsumed?: () => void } | undefined;
+
+      const appendText = (text: string) => {
+        if (activeBlock?.kind !== "text") {
+          closeActiveBlock();
+          const index = partial.content.length;
+          partial.content.push({ type: "text", text: "" });
+          activeBlock = { kind: "text", index };
+          stream.push({ type: "text_start", contentIndex: index, partial });
+        }
+        const block = partial.content[activeBlock.index] as TextContent;
+        block.text += text;
+        stream.push({
+          type: "text_delta",
+          contentIndex: activeBlock.index,
+          delta: text,
+          partial,
+        });
+      };
+
+      // A banner may be split across ACP updates. Keep provider events intact and
+      // suppress the Pi text only when the turn actually fails with that banner.
+      let pendingBanner = "";
+      const flushBanner = (failure?: unknown) => {
+        if (!pendingBanner) return;
+        const text = pendingBanner;
+        pendingBanner = "";
+        if (failure instanceof Error) {
+          const banner = parseAgyErrorBanner(text);
+          if (
+            banner &&
+            (failure.message.includes(banner.message) ||
+              failure.message === classifyAgyApiError(banner.message).message)
+          ) {
+            return;
+          }
+        }
+        appendText(text);
+      };
 
       const closeActiveBlock = () => {
         if (!activeBlock) return;
@@ -343,6 +382,7 @@ export function createAntigravityStreamSimple(
               await options.onProviderStreamEvent(activity, model);
             }
 
+            if (activity.type !== "text_delta" && activity.type !== "context_usage") flushBanner();
             switch (activity.type) {
               case "thinking_delta": {
                 if (!activity.text) break;
@@ -365,22 +405,13 @@ export function createAntigravityStreamSimple(
               }
 
               case "text_delta": {
-                if (!activity.text) break;
-                if (activeBlock?.kind !== "text") {
-                  closeActiveBlock();
-                  const index = partial.content.length;
-                  partial.content.push({ type: "text", text: "" });
-                  activeBlock = { kind: "text", index };
-                  stream.push({ type: "text_start", contentIndex: index, partial });
+                const text = pendingBanner + activity.text;
+                if (!activeBlock && mayBeAgyErrorBanner(text)) {
+                  pendingBanner = text;
+                } else {
+                  pendingBanner = "";
+                  appendText(text);
                 }
-                const block = partial.content[activeBlock.index] as TextContent;
-                block.text += activity.text;
-                stream.push({
-                  type: "text_delta",
-                  contentIndex: activeBlock.index,
-                  delta: activity.text,
-                  partial,
-                });
                 break;
               }
 
@@ -438,6 +469,7 @@ export function createAntigravityStreamSimple(
         );
 
         detachAbort?.();
+        flushBanner();
         closeActiveBlock();
 
         if (waveResult.wave === "aborted") {
@@ -490,6 +522,7 @@ export function createAntigravityStreamSimple(
         stream.end(partial);
       } catch (err) {
         detachAbort?.();
+        flushBanner(err);
         closeActiveBlock();
         activeTurnHandle?.onConsumed?.();
         const isAbort = Boolean(options?.signal?.aborted) || isAbortError(err);

@@ -61,6 +61,13 @@ export function parseAgyQuotaNotice(text: string): AgyQuotaNotice | undefined {
   };
 }
 
+/** Bound how much warning text the stream can hold while waiting for a final verdict. */
+export function mayBeAgyErrorBanner(text: string): boolean {
+  if (text.length > MAX_API_ERROR_BANNER_LENGTH) return false;
+  const start = text.trimStart();
+  return !start || start.startsWith(QUOTA_PREFIX) || !!parseAgyQuotaNotice(start);
+}
+
 /** Detect either a quota banner or a standalone upstream `⚠ <ERROR>: ...` banner. */
 export function parseAgyErrorBanner(text: string): AgyTurnBanner | undefined {
   const quota = parseAgyQuotaNotice(text);

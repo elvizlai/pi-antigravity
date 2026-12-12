@@ -169,6 +169,7 @@ test("Pi retries transient RPC errors but only promotes early Pi-mode worker exi
 
 test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env work", async () => {
   let spawnCount = 0;
+  const chunks = ["⚠ Individual ", "quota reached. Resets in 3h.\n"];
   const observedStreamEvents: unknown[] = [];
   let payloadSawPrompt = false;
 
@@ -182,10 +183,12 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
         sessionId: `q-${spawnCount}`,
         async prompt(_sid, blocks, opts) {
           assert.deepEqual(blocks, [{ type: "text", text: "rewritten" }]);
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "⚠ Individual quota reached. Resets in 3h." },
-          });
+          for (const text of chunks) {
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text },
+            });
+          }
           return { stopReason: "end_turn" };
         },
       });
@@ -215,7 +218,11 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
     },
   ).result();
   assert.equal(payloadSawPrompt, true);
-  assert.equal(observedStreamEvents.length > 0, true);
+  assert.deepEqual(
+    observedStreamEvents,
+    chunks.map((text) => ({ type: "text_delta", text })),
+  );
+  assert.deepEqual(msg.content, []);
   assert.equal(msg.stopReason, "error");
   assert.match(msg.errorMessage ?? "", /quota exceeded/i);
   assert.equal(isRetryableAssistantError(msg), false);
@@ -1291,7 +1298,7 @@ test("streamSimple emits stopReason pending on start and runtime classifies cold
       expectedQuota: "Your AI credits balance is too low to continue.",
     },
     {
-      banner: "\n⚠ 5-hour usage limit reached\n",
+      banner: "\n5-hour usage limit reached\n",
       retryable: false,
       match: /quota exceeded/i,
       expectedQuota: "5-hour usage limit reached",
@@ -1306,10 +1313,8 @@ test("streamSimple emits stopReason pending on start and runtime classifies cold
   ];
 
   for (const item of cases) {
-    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-classify-"));
     const runtime = new AgyRuntime({
       cwd: "/work",
-      agentsDir,
       toolMode: "native",
       checkBinary: stubCheckBinary,
       createClient: () =>
@@ -1344,12 +1349,12 @@ test("streamSimple emits stopReason pending on start and runtime classifies cold
       assert.equal(startStopReason, "pending");
       const msg = await stream.result();
       assert.equal(msg.stopReason, "error");
+      assert.deepEqual(msg.content, [], item.banner);
       assert.equal(isRetryableAssistantError(msg), item.retryable, item.banner);
       assert.match(msg.errorMessage ?? "", item.match);
       if (item.expectedQuota) assert.equal(runtime.lastQuotaError, item.expectedQuota);
     } finally {
       await runtime.dispose();
-      fs.rmSync(agentsDir, { recursive: true, force: true });
     }
   }
 });
