@@ -7,9 +7,8 @@ import { pathToFileURL } from "node:url";
 import {
   decodedBase64ByteLength,
   detectMediaFromHeader,
+  inspectReadMedia,
   isCandidateMediaRead,
-  loadReadToolMedia,
-  probeOversizedReadMedia,
 } from "../src/provider/media.ts";
 
 test("isCandidateMediaRead gates non-media files while accepting media extensions and PDF magic text", () => {
@@ -131,108 +130,56 @@ test("decodedBase64ByteLength computes exact byte count across padding forms", (
   assert.equal(decodedBase64ByteLength(Buffer.from("abc").toString("base64")), 3);
 });
 
-test("loadReadToolMedia loads verified PDF/audio/video files and handles plain-text, empty, missing, and oversized cases", async () => {
+test("media reads match Pi text, file identity and the ACP attachment format", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-media-"));
   try {
     const pdfBytes = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
     const pdfPath = path.join(tmpDir, "spec.pdf");
     fs.writeFileSync(pdfPath, pdfBytes);
 
-    const loadedPdf = await loadReadToolMedia("@spec.pdf", tmpDir);
-    assert.equal(loadedPdf?.status, "ok");
-    if (loadedPdf?.status === "ok") {
-      assert.equal(loadedPdf.item.kind, "pdf");
-      assert.equal(loadedPdf.item.mimeType, "application/pdf");
-      assert.equal(loadedPdf.item.byteLength, pdfBytes.byteLength);
-      assert.match(loadedPdf.summary, /^Read PDF file \[application\/pdf\] \(/);
-      assert.deepEqual(loadedPdf.item.block, {
-        type: "resource",
-        resource: {
-          uri: pathToFileURL(pdfPath).href,
-          mimeType: "application/pdf",
-          blob: pdfBytes.toString("base64"),
-        },
-      });
-    }
+    const probe = await inspectReadMedia("@spec.pdf", tmpDir);
+    assert.ok(probe?.status === "ready");
+    fs.renameSync(pdfPath, `${pdfPath}.old`);
+    fs.writeFileSync(pdfPath, pdfBytes);
+    const preview = { text: pdfBytes.toString(), version: probe.version };
+    assert.equal(await inspectReadMedia("@spec.pdf", tmpDir, preview), undefined);
 
     const wavBytes = Buffer.from("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00data");
     fs.writeFileSync(path.join(tmpDir, "beep.wav"), wavBytes);
-    const loadedWav = await loadReadToolMedia("beep.wav", tmpDir);
-    assert.equal(loadedWav?.status, "ok");
-    if (loadedWav?.status === "ok") {
-      assert.equal(loadedWav.item.kind, "audio");
-      assert.deepEqual(loadedWav.item.block, {
-        type: "audio",
-        data: wavBytes.toString("base64"),
-        mimeType: "audio/wav",
-      });
-      assert.match(loadedWav.summary, /^Read audio file \[audio\/wav\] \(/);
-    }
+    const wav = await inspectReadMedia("beep.wav", tmpDir, { text: wavBytes.toString() });
+    assert.ok(wav?.status === "ok");
+    assert.deepEqual(wav.item.block, {
+      type: "audio",
+      data: wavBytes.toString("base64"),
+      mimeType: "audio/wav",
+    });
 
     const mp4Bytes = Buffer.from("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom");
     const mp4Path = path.join(tmpDir, "clip.mp4");
     fs.writeFileSync(mp4Path, mp4Bytes);
-    const loadedMp4 = await loadReadToolMedia(mp4Path, tmpDir);
-    assert.equal(loadedMp4?.status, "ok");
-    if (loadedMp4?.status === "ok") {
-      assert.equal(loadedMp4.item.kind, "video");
-      assert.deepEqual(loadedMp4.item.block, {
-        type: "resource",
-        resource: {
-          uri: pathToFileURL(mp4Path).href,
-          mimeType: "video/mp4",
-          blob: mp4Bytes.toString("base64"),
-        },
-      });
-      assert.match(loadedMp4.summary, /^Read video file \[video\/mp4\] \(/);
-    }
-
-    // Extensionless PDF discovered via Pi's read text snippet.
-    const noExtPath = path.join(tmpDir, "blobfile");
-    fs.writeFileSync(noExtPath, pdfBytes);
-    const loadedNoExt = await loadReadToolMedia(noExtPath, tmpDir, {
-      firstText: "%PDF-1.4\n...",
+    const video = await inspectReadMedia(mp4Path, tmpDir, { text: mp4Bytes.toString() });
+    assert.ok(video?.status === "ok");
+    assert.deepEqual(video.item.block, {
+      type: "resource",
+      resource: {
+        uri: pathToFileURL(mp4Path).href,
+        mimeType: "video/mp4",
+        blob: mp4Bytes.toString("base64"),
+      },
     });
-    assert.equal(loadedNoExt?.status, "ok");
 
-    // Plain-text file with `.pdf` extension is NOT hijacked.
-    fs.writeFileSync(path.join(tmpDir, "fake.pdf"), "PLAIN_TEXT_NOT_A_PDF\n");
-    assert.equal(await loadReadToolMedia("fake.pdf", tmpDir), undefined);
-
-    // Empty / missing / non-media text files return undefined.
-    fs.writeFileSync(path.join(tmpDir, "empty.pdf"), "");
-    assert.equal(await loadReadToolMedia("empty.pdf", tmpDir), undefined);
-    assert.equal(await loadReadToolMedia("missing.pdf", tmpDir), undefined);
-    assert.equal(await loadReadToolMedia("README.md", tmpDir), undefined);
-
-    // Oversized media returns a clean notice without loading the payload into memory.
-    const bigPdf = Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(200, 0x41)]);
-    fs.writeFileSync(path.join(tmpDir, "big.pdf"), bigPdf);
-    const oversized = await loadReadToolMedia("big.pdf", tmpDir, { maxItemBytes: 100 });
-    assert.equal(oversized?.status, "oversized");
-    if (oversized?.status === "oversized") {
-      assert.equal(oversized.mimeType, "application/pdf");
-      assert.equal(oversized.byteLength, bigPdf.byteLength);
-      assert.match(oversized.summary, /exceeds Antigravity ACP 20 MB per-file inline media limit/);
-    }
-
-    // probeOversizedReadMedia pre-flight blocks oversized verified media while skipping small/text/fake files.
-    assert.match(
-      (await probeOversizedReadMedia("big.pdf", tmpDir, { maxItemBytes: 100 })) ?? "",
-      /exceeds Antigravity ACP 20 MB per-file inline media limit/,
-    );
+    // No preflight for extensionless PDFs: partial previews cannot authorize an attachment.
+    const blob = path.join(tmpDir, "blob");
+    fs.writeFileSync(blob, pdfBytes);
+    assert.equal(await inspectReadMedia(blob, tmpDir, { text: "%PDF-1.4" }), undefined);
     assert.equal(
-      await probeOversizedReadMedia("spec.pdf", tmpDir, { maxItemBytes: 100 }),
-      undefined,
+      (await inspectReadMedia(blob, tmpDir, { text: pdfBytes.toString() }))?.status,
+      "ok",
     );
-    assert.equal(
-      await probeOversizedReadMedia("fake.pdf", tmpDir, { maxItemBytes: 10 }),
-      undefined,
-    );
-    assert.equal(
-      await probeOversizedReadMedia("README.md", tmpDir, { maxItemBytes: 10 }),
-      undefined,
-    );
+
+    fs.writeFileSync(path.join(tmpDir, "fake.pdf"), "not a PDF");
+    assert.equal(await inspectReadMedia("fake.pdf", tmpDir), undefined);
+    assert.equal(await inspectReadMedia("missing.pdf", tmpDir), undefined);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

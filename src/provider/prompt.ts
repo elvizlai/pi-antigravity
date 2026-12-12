@@ -12,6 +12,7 @@ import { WRAPPER_TOOL_NAME } from "../bridge/server.ts";
 import {
   type BridgedToolMediaItem,
   decodedBase64ByteLength,
+  formatMediaSummary,
   MAX_ACP_INLINE_MEDIA_ITEM_BYTES,
   MAX_ACP_INLINE_MEDIA_TOTAL_BYTES,
 } from "./media.ts";
@@ -619,7 +620,7 @@ export function splitToolResultMedia(
   options?: {
     allowMedia?: boolean;
     label?: string;
-    stagedMedia?: readonly BridgedToolMediaItem[];
+    stagedMedia?: BridgedToolMediaItem;
   },
 ): { mcpContent: (TextContent | ImageContent)[]; mediaBatch?: BridgedToolMediaBatch } {
   const textBlocks: TextContent[] = [];
@@ -637,8 +638,17 @@ export function splitToolResultMedia(
       });
     }
   }
-  if (options?.stagedMedia) {
-    media.push(...options.stagedMedia);
+  // Later Pi hooks may redact or reject the read after the attachment was staged.
+  const staged = options?.stagedMedia;
+  if (
+    staged &&
+    staged.kind !== "image" &&
+    item.name === "read" &&
+    !item.isError &&
+    item.content.length === 1 &&
+    textBlocks[0]?.text === formatMediaSummary(staged.kind, staged.mimeType, staged.byteLength)
+  ) {
+    media.push(staged);
   }
 
   if (media.length === 0) {

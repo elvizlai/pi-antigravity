@@ -336,36 +336,34 @@ test("splitToolResultMedia and buildToolMediaContinuationPrompt handle text-only
     type: "resource" as const,
     resource: { uri: "file:///tmp/clip.mp4", mimeType: "video/mp4", blob: "AAAA" },
   };
-  const stagedPdf = splitToolResultMedia(
-    {
-      callId: "c-pdf",
-      name: "read",
-      content: [{ type: "text", text: "Read PDF file [application/pdf] (5 B)" }],
-      isError: false,
-    },
-    {
-      allowMedia: true,
-      label: "/tmp/spec.pdf",
-      stagedMedia: [{ block: pdfBlock, mimeType: "application/pdf", byteLength: 5, kind: "pdf" }],
-    },
-  );
+  const read = {
+    callId: "c-pdf",
+    name: "read",
+    content: [{ type: "text" as const, text: "Read PDF file [application/pdf] (5 B)" }],
+    isError: false,
+  };
+  const stagedMedia = {
+    block: pdfBlock,
+    mimeType: "application/pdf",
+    byteLength: 5,
+    kind: "pdf" as const,
+  };
+  const stagedPdf = splitToolResultMedia(read, { label: "/tmp/spec.pdf", stagedMedia });
   assert.match(
     stagedPdf.mcpContent[1]?.type === "text" ? stagedPdf.mcpContent[1].text : "",
     /1 media attachment\(s\) \(application\/pdf\) delivered inline/,
   );
 
-  const omittedStaged = splitToolResultMedia(
-    {
-      callId: "c-pdf",
-      name: "read",
-      content: [{ type: "text", text: "Read PDF file [application/pdf] (5 B)" }],
-      isError: false,
-    },
-    {
-      allowMedia: false,
-      stagedMedia: [{ block: pdfBlock, mimeType: "application/pdf", byteLength: 5, kind: "pdf" }],
-    },
+  const redacted = [{ type: "text" as const, text: "REDACTED" }];
+  assert.deepEqual(splitToolResultMedia({ ...read, content: redacted }, { stagedMedia }), {
+    mcpContent: redacted,
+  });
+  assert.equal(
+    splitToolResultMedia({ ...read, isError: true }, { stagedMedia }).mediaBatch,
+    undefined,
   );
+
+  const omittedStaged = splitToolResultMedia(read, { allowMedia: false, stagedMedia });
   assert.equal(omittedStaged.mediaBatch, undefined);
   assert.deepEqual(omittedStaged.mcpContent, [
     { type: "text", text: "Read PDF file [application/pdf] (5 B)" },

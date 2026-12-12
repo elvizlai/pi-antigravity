@@ -364,7 +364,7 @@ export function resolveBridgeResultsFor(
     allowImages?: boolean;
     labels?: ReadonlyMap<string, string>;
     outMediaBatches?: BridgedToolMediaBatch[];
-    stagedMedia?: Map<string, BridgedToolMediaItem[]>;
+    stagedMedia?: Map<string, BridgedToolMediaItem>;
   },
 ): number {
   if (!bridge || bridge.pendingCount === 0) return 0;

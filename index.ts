@@ -4,6 +4,8 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ProviderModelConfig,
+  ToolCallEvent,
+  ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -32,7 +34,7 @@ import {
   piPrivateSkills,
   type SkillLite,
 } from "./src/bridge/skills.ts";
-import { loadReadToolMedia, probeOversizedReadMedia } from "./src/provider/media.ts";
+import { inspectReadMedia, isCandidateMediaRead } from "./src/provider/media.ts";
 import {
   BRIDGE_PENDING_TOOL_MESSAGE,
   WRAPPER_TOOL_DESCRIPTION,
@@ -822,7 +824,13 @@ export function createAntigravityExtension(
       if (toolMode === "pi") await ensureBridgeStarted();
     });
 
-    pi.on("tool_call", async (event, ctx) => {
+    // A custom read may refer to a remote file or return policy-filtered text.
+    const readVersions = new Map<string, string>();
+    const localReadPath = (
+      event: ToolCallEvent | ToolResultEvent,
+      ctx: ExtensionContext,
+      text?: string,
+    ) => {
       if (
         isShutdown() ||
         toolMode !== "pi" ||
@@ -834,60 +842,39 @@ export function createAntigravityExtension(
         event.input.limit !== undefined ||
         !runtime?.hasPendingBridgeCall(event.toolCallId)
       ) {
-        return undefined;
+        return;
       }
-      const rawPath = event.input.path;
-      if (typeof rawPath !== "string" || !rawPath.trim()) {
-        return undefined;
-      }
-      const oversizedSummary = await probeOversizedReadMedia(rawPath, ctx.cwd);
-      if (!oversizedSummary) {
-        return undefined;
-      }
-      return { block: true, reason: oversizedSummary };
+      const path = event.input.path;
+      if (typeof path !== "string" || !path.trim() || !isCandidateMediaRead(path, text)) return;
+      const read = pi.getAllTools().find((tool) => tool.name === "read");
+      if (read?.sourceInfo.source === "builtin") return path;
+    };
+
+    pi.on("tool_call", async (event, ctx) => {
+      const path = localReadPath(event, ctx);
+      if (!path) return;
+      const probe = await inspectReadMedia(path, ctx.cwd);
+      if (probe?.status === "oversized") return { block: true, reason: probe.summary };
+      if (probe?.status === "ready") readVersions.set(event.toolCallId, probe.version);
     });
 
     pi.on("tool_result", async (event, ctx) => {
-      if (
-        isShutdown() ||
-        toolMode !== "pi" ||
-        ctx.model?.provider !== PROVIDER_ID ||
-        !ctx.model.input.includes("image") ||
-        event.toolName !== "read" ||
-        event.isError ||
-        event.parentToolCallId !== undefined ||
-        event.input.offset !== undefined ||
-        event.input.limit !== undefined ||
-        event.content.some((block) => block.type === "image") ||
-        !runtime?.hasPendingBridgeCall(event.toolCallId)
-      ) {
-        return undefined;
+      const version = readVersions.get(event.toolCallId);
+      readVersions.delete(event.toolCallId);
+      const [block] = event.content;
+      if (event.isError || event.content.length !== 1 || block?.type !== "text" || !block.text) {
+        return;
       }
-      const rawPath = event.input.path;
-      if (typeof rawPath !== "string" || !rawPath.trim()) {
-        return undefined;
-      }
-      const firstText = event.content.find((block) => block.type === "text")?.text;
-      const loaded = await loadReadToolMedia(rawPath, ctx.cwd, { firstText });
-      if (!loaded) {
-        return undefined;
-      }
-      if (loaded.status === "oversized") {
-        return {
-          content: [{ type: "text", text: loaded.summary }],
-          details: {},
-        };
-      }
-      if (!runtime?.stageToolMedia(event.toolCallId, loaded.item)) {
-        return undefined;
-      }
-      return {
-        content: [{ type: "text", text: loaded.summary }],
-        details: {},
-      };
+      const path = localReadPath(event, ctx, block.text);
+      if (!path) return;
+      const result = await inspectReadMedia(path, ctx.cwd, { text: block.text, version });
+      if (!result || result.status === "ready") return;
+      if (result.status === "ok" && !runtime?.stageToolMedia(event.toolCallId, result.item)) return;
+      return { content: [{ type: "text", text: result.summary }], details: {} };
     });
 
     pi.on("agent_end", async () => {
+      readVersions.clear();
       setWorkingMessage(activeCtx, undefined);
       const signal = lifecycleAbort.signal;
       await runtime?.settleAfterAgentEnd();
@@ -909,6 +896,7 @@ export function createAntigravityExtension(
 
     pi.on("session_shutdown", async () => {
       lifecycleAbort.abort();
+      readVersions.clear();
       activeCtx = undefined;
       pendingState = undefined;
       pendingCloneFork = undefined;

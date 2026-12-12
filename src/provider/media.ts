@@ -1,7 +1,9 @@
+import type { BigIntStats } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createReadTool } from "@earendil-works/pi-coding-agent";
 import type { AcpContentBlock } from "../acp/client.ts";
 
 /** Per-attachment decoded byte ceiling enforced by `agy` ACP `session/prompt`. */
@@ -18,15 +20,10 @@ export interface BridgedToolMediaItem {
   kind: BridgedMediaKind;
 }
 
-export type LoadedReadMediaResult =
-  | { status: "ok"; item: BridgedToolMediaItem; summary: string }
-  | {
-      status: "oversized";
-      mimeType: string;
-      byteLength: number;
-      kind: Exclude<BridgedMediaKind, "image">;
-      summary: string;
-    };
+type ReadMedia =
+  | { status: "ready"; version: string }
+  | { status: "oversized"; summary: string }
+  | { status: "ok"; item: BridgedToolMediaItem; summary: string };
 
 const MEDIA_EXTENSIONS = new Set([
   ".pdf",
@@ -241,7 +238,7 @@ function formatByteSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatMediaSummary(
+export function formatMediaSummary(
   kind: Exclude<BridgedMediaKind, "image">,
   mimeType: string,
   byteLength: number,
@@ -280,132 +277,66 @@ async function openLocalReadTarget(
   return undefined;
 }
 
-async function readHandleBounded(
-  handle: FileHandle,
-  maxBytes: number,
-): Promise<Buffer | undefined> {
-  const chunks: Buffer[] = [];
-  let position = 0;
-  const limit = maxBytes + 1;
-  while (position < limit) {
-    const chunkSize = Math.min(64 * 1024, limit - position);
-    const chunk = Buffer.allocUnsafe(chunkSize);
-    const { bytesRead } = await handle.read(chunk, 0, chunkSize, position);
-    if (bytesRead <= 0) break;
-    position += bytesRead;
-    if (position > maxBytes) {
-      return undefined;
-    }
-    chunks.push(bytesRead === chunkSize ? chunk : chunk.subarray(0, bytesRead));
-  }
-  return chunks.length === 1 && chunks[0] ? chunks[0] : Buffer.concat(chunks);
+function fileVersion(s: BigIntStats): string {
+  return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
 }
 
-async function openAndSniffMedia(
+// Use Pi's own UTF-8 decoding and truncation rules on the bytes we're about to send.
+async function matchesReadPreview(buf: Buffer, rawPath: string, cwd: string, text: string) {
+  const read = createReadTool(cwd, {
+    operations: {
+      access: async () => {},
+      readFile: async () => buf,
+      async *createReadStream() {
+        for (let i = 0; i < buf.length; i += 65536) yield buf.subarray(i, i + 65536);
+      },
+    },
+  });
+  const { content } = await read.execute("media-preview", { path: rawPath });
+  return content[0]?.type === "text" && content[0].text === text;
+}
+
+/** Probe the header before Pi reads; only load bytes after a successful, matching read. */
+export async function inspectReadMedia(
   rawPath: string,
   cwd: string,
-  options?: { firstText?: string; minBytes?: number },
-): Promise<
-  | {
-      handle: FileHandle;
-      resolvedPath: string;
-      size: number;
-      detected: { mimeType: string; kind: Exclude<BridgedMediaKind, "image"> };
-    }
-  | undefined
-> {
-  if (!isCandidateMediaRead(rawPath, options?.firstText)) {
-    return undefined;
-  }
-
+  preview?: { text: string; version?: string },
+): Promise<ReadMedia | undefined> {
   const opened = await openLocalReadTarget(rawPath, cwd);
-  if (!opened) return undefined;
+  if (!opened) return;
 
   const { handle, resolvedPath } = opened;
   try {
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.size < (options?.minBytes ?? 1)) {
-      await handle.close().catch(() => {});
-      return undefined;
-    }
+    const stats = await handle.stat({ bigint: true });
+    const size = Number(stats.size);
+    if (!stats.isFile() || size < 1) return;
+    const version = fileVersion(stats);
+    if (preview?.version && preview.version !== version) return;
 
-    const header = Buffer.allocUnsafe(Math.min(HEADER_SNIFF_BYTES, stats.size));
-    const { bytesRead } = await handle.read(header, 0, header.length, 0);
-    if (bytesRead <= 0) {
-      await handle.close().catch(() => {});
-      return undefined;
+    const oversized = size > MAX_ACP_INLINE_MEDIA_ITEM_BYTES;
+    if (preview && !preview.version && !oversized && size !== Buffer.byteLength(preview.text))
+      return;
+    // Bound reads by the original size even if the file grows underneath us.
+    const length = preview && !oversized ? size : Math.min(HEADER_SNIFF_BYTES, size);
+    const buf = Buffer.allocUnsafe(length);
+    for (let pos = 0; pos < length; ) {
+      const { bytesRead } = await handle.read(buf, pos, length - pos, pos);
+      if (!bytesRead) return;
+      pos += bytesRead;
     }
-
     const detected = detectMediaFromHeader(
-      header.subarray(0, bytesRead),
-      path.extname(resolvedPath).toLowerCase(),
+      buf.subarray(0, HEADER_SNIFF_BYTES),
+      path.extname(resolvedPath),
     );
-    if (!detected) {
-      await handle.close().catch(() => {});
-      return undefined;
-    }
+    if (!detected) return;
+    const summary = formatMediaSummary(detected.kind, detected.mimeType, size, oversized);
+    if (oversized) return { status: "oversized", summary };
+    if (!preview) return { status: "ready", version };
 
-    return { handle, resolvedPath, size: stats.size, detected };
-  } catch (err) {
-    await handle.close().catch(() => {});
-    throw err;
-  }
-}
-
-/**
- * Pre-flight check for `tool_call` before Pi's `read` tool executes: rejects
- * verified PDF/audio/video files above the ACP 20 MB ceiling without streaming
- * hundreds of megabytes through Pi's UTF-8 text decoder.
- */
-export async function probeOversizedReadMedia(
-  rawPath: string,
-  cwd: string,
-  options?: { maxItemBytes?: number },
-): Promise<string | undefined> {
-  const maxItemBytes = options?.maxItemBytes ?? MAX_ACP_INLINE_MEDIA_ITEM_BYTES;
-  const sniffed = await openAndSniffMedia(rawPath, cwd, { minBytes: maxItemBytes + 1 });
-  if (!sniffed) return undefined;
-  try {
-    return formatMediaSummary(sniffed.detected.kind, sniffed.detected.mimeType, sniffed.size, true);
-  } finally {
-    await sniffed.handle.close().catch(() => {});
-  }
-}
-
-/**
- * Inspect and load a PDF, audio, or video file after Pi's `read` tool succeeded,
- * without touching non-media or remote files.
- */
-export async function loadReadToolMedia(
-  rawPath: string,
-  cwd: string,
-  options?: { firstText?: string; maxItemBytes?: number },
-): Promise<LoadedReadMediaResult | undefined> {
-  const sniffed = await openAndSniffMedia(rawPath, cwd, { firstText: options?.firstText });
-  if (!sniffed) return undefined;
-
-  const { handle, resolvedPath, size, detected } = sniffed;
-  try {
-    const maxItemBytes = options?.maxItemBytes ?? MAX_ACP_INLINE_MEDIA_ITEM_BYTES;
-    if (size > maxItemBytes) {
-      return {
-        status: "oversized",
-        mimeType: detected.mimeType,
-        byteLength: size,
-        kind: detected.kind,
-        summary: formatMediaSummary(detected.kind, detected.mimeType, size, true),
-      };
-    }
-
-    const buf = await readHandleBounded(handle, maxItemBytes);
-    if (!buf) {
-      return {
-        status: "oversized",
-        mimeType: detected.mimeType,
-        byteLength: maxItemBytes + 1,
-        kind: detected.kind,
-        summary: formatMediaSummary(detected.kind, detected.mimeType, maxItemBytes + 1, true),
-      };
+    if (fileVersion(await handle.stat({ bigint: true })) !== version) return;
+    // Without a preflight version (e.g. extensionless PDF), require a lossless match.
+    if (!buf.equals(Buffer.from(preview.text))) {
+      if (!preview.version || !(await matchesReadPreview(buf, rawPath, cwd, preview.text))) return;
     }
 
     const data = buf.toString("base64");
@@ -429,7 +360,7 @@ export async function loadReadToolMedia(
         byteLength: buf.byteLength,
         kind: detected.kind,
       },
-      summary: formatMediaSummary(detected.kind, detected.mimeType, buf.byteLength),
+      summary,
     };
   } finally {
     await handle.close().catch(() => {});

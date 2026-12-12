@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createReadTool } from "@earendil-works/pi-coding-agent";
 import antigravityExtension, { createAntigravityExtension } from "../index.ts";
 import type { AgyPiBridge } from "../src/bridge/server.ts";
 import { AgyRuntime } from "../src/provider/runtime.ts";
@@ -22,7 +23,13 @@ const STALE_EXTENSION_CTX_ERROR =
 function createMockPiExtension(options?: {
   flags?: Record<string, unknown>;
   activeTools?: string[];
-  allTools?: Array<{ name: string; description: string; parameters: unknown; exposure?: string }>;
+  allTools?: Array<{
+    name: string;
+    description: string;
+    parameters: unknown;
+    exposure?: string;
+    sourceInfo?: { source: string };
+  }>;
   sessionId?: string;
   cwd?: string;
   hasUI?: boolean;
@@ -761,10 +768,10 @@ test("session_start(reason: fork) runs Turn-1 ACP session/fork for /clone and /t
   }
 });
 
-test("createAntigravityExtension tool_result hook stages verified media for pending bridged reads and bypasses excluded cases", async () => {
+test("bridged built-in reads block oversized media and only attach verified Pi results", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-ext-toolres-"));
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-ext-agents-"));
-  const pdfBytes = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+  const pdfBytes = Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(60_000, 0xff)]);
   const pdfPath = path.join(tmpDir, "guide.pdf");
   fs.writeFileSync(pdfPath, pdfBytes);
 
@@ -774,13 +781,16 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
   fs.ftruncateSync(hugeFd, 21 * 1024 * 1024);
   fs.closeSync(hugeFd);
 
+  const read = {
+    name: "read",
+    description: "Read",
+    parameters: {},
+    sourceInfo: { source: "builtin" },
+  };
   const h = createMockPiExtension({
     cwd: tmpDir,
     sessionId: "pi-ext-toolres",
-    allTools: [
-      { name: "read", description: "read file", parameters: {} },
-      { name: "bash", description: "bash", parameters: {} },
-    ],
+    allTools: [read],
   });
   let capturedBridge: AgyPiBridge | undefined;
   const seenPrompts: Array<ReadonlyArray<{ type: string; text?: string; resource?: unknown }>> = [];
@@ -851,89 +861,32 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
     }).result();
     const call = msg1.content.find((b) => b.type === "toolCall");
     assert.ok(call && call.type === "toolCall");
-    const capturedToolCallId = call.id;
+    const event = { toolCallId: call.id, toolName: "read", input: { path: "guide.pdf" } };
+    const huge = { ...event, input: { path: "huge.pdf" } };
+    read.sourceInfo.source = "extension";
+    assert.equal(await h.emit("tool_call", huge), undefined);
+    read.sourceInfo.source = "builtin";
+    assert.equal(await h.emit("tool_call", { ...huge, toolCallId: "not-pending" }), undefined);
+    const blocked = (await h.emit("tool_call", huge)) as { block: boolean; reason: string };
+    assert.equal(blocked.block, true);
+    assert.match(blocked.reason, /exceeds Antigravity ACP 20 MB/);
 
-    const excludedPayloads = [
-      [
-        {
-          toolCallId: "not-pending",
-          toolName: "read",
-          input: { path: "guide.pdf" },
-          content: [{ type: "text", text: "%PDF-1.4..." }],
-          isError: false,
-        },
-      ],
-      [
-        {
-          toolCallId: capturedToolCallId,
-          toolName: "read",
-          input: { path: "guide.pdf", offset: 1, limit: 10 },
-          content: [{ type: "text", text: "%PDF-1.4..." }],
-          isError: false,
-        },
-      ],
-      [
-        {
-          toolCallId: capturedToolCallId,
-          toolName: "read",
-          parentToolCallId: "codemode-parent-1",
-          input: { path: "guide.pdf" },
-          content: [{ type: "text", text: "%PDF-1.4..." }],
-          isError: false,
-        },
-      ],
-      [
-        {
-          toolCallId: capturedToolCallId,
-          toolName: "read",
-          input: { path: "guide.pdf" },
-          content: [{ type: "text", text: "error" }],
-          isError: true,
-        },
-      ],
-      [
-        {
-          toolCallId: capturedToolCallId,
-          toolName: "read",
-          input: { path: "guide.pdf" },
-          content: [{ type: "image", data: "aW1n", mimeType: "image/png" }],
-          isError: false,
-        },
-      ],
-      [
-        {
-          toolCallId: capturedToolCallId,
-          toolName: "read",
-          input: { path: "guide.pdf" },
-          content: [{ type: "text", text: "%PDF-1.4..." }],
-          isError: false,
-        },
-        { ...h.mockCtx, model: { provider: "openai", id: "gpt-4o", input: ["text", "image"] } },
-      ],
-    ] as const;
-    for (const [ev, ctx] of excludedPayloads) {
-      assert.equal(await h.emit("tool_result", ev, ctx), undefined);
+    const { content } = await createReadTool(tmpDir).execute(call.id, event.input);
+    const result = { ...event, content, isError: false };
+    for (const patch of [
+      { content: [{ type: "text", text: "REDACTED" }] },
+      { input: { ...event.input, offset: 1 } },
+      { parentToolCallId: "codemode-parent" },
+      { isError: true },
+    ]) {
+      await h.emit("tool_call", event);
+      assert.equal(await h.emit("tool_result", { ...result, ...patch }), undefined);
     }
-
-    const hugeRes = (await h.emit("tool_result", {
-      toolCallId: capturedToolCallId,
-      toolName: "read",
-      input: { path: "huge.pdf" },
-      content: [{ type: "text", text: "%PDF-1.4..." }],
-      details: { truncation: { truncated: true } },
-      isError: false,
-    })) as { content?: Array<{ type: string; text?: string }>; details?: unknown };
-    assert.deepEqual(hugeRes?.details, {});
-    assert.match(hugeRes?.content?.[0]?.text ?? "", /exceeds Antigravity ACP 20 MB/);
-
-    const replaced = (await h.emit("tool_result", {
-      toolCallId: capturedToolCallId,
-      toolName: "read",
-      input: { path: "guide.pdf" },
-      content: [{ type: "text", text: "%PDF-1.4 raw binary dump..." }],
-      details: { truncation: { truncated: true } },
-      isError: false,
-    })) as { content?: Array<{ type: string; text?: string }>; details?: unknown };
+    assert.equal(await h.emit("tool_call", event), undefined);
+    const replaced = (await h.emit("tool_result", result)) as {
+      content: { text: string }[];
+      details: unknown;
+    };
     assert.deepEqual(replaced?.details, {});
     assert.match(replaced?.content?.[0]?.text ?? "", /^Read PDF file \[application\/pdf\] \(/);
 
@@ -942,7 +895,7 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
       msg1,
       {
         role: "toolResult",
-        toolCallId: capturedToolCallId,
+        toolCallId: call.id,
         toolName: "read",
         content: replaced.content,
         isError: false,
@@ -965,109 +918,6 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
   } finally {
     await h.emit("session_shutdown", {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
-    fs.rmSync(agentsDir, { recursive: true, force: true });
-  }
-});
-
-test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged read media before read execution", async () => {
-  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-toolcall-work-"));
-  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-toolcall-agents-"));
-  const hugePdfPath = path.join(workDir, "huge.pdf");
-  const smallPdfPath = path.join(workDir, "small.pdf");
-  const fdHuge = fs.openSync(hugePdfPath, "w");
-  fs.writeSync(fdHuge, "%PDF-1.7\n");
-  fs.ftruncateSync(fdHuge, 21 * 1024 * 1024);
-  fs.closeSync(fdHuge);
-  fs.writeFileSync(smallPdfPath, "%PDF-1.4\nhello");
-
-  const h = createMockPiExtension({
-    hasUI: false,
-    cwd: workDir,
-    sessionId: "pi-preflight",
-    activeTools: ["read"],
-    allTools: [{ name: "read", description: "Read", parameters: {} }],
-  });
-  let capturedBridge: AgyPiBridge | undefined;
-  let releasePrompt1: (() => void) | undefined;
-
-  const ext = createAntigravityExtension({
-    fetchUsage: async () => ({ groups: [] }),
-    createRuntime: (deps) => {
-      capturedBridge = deps.bridge;
-      return new AgyRuntime({
-        ...deps,
-        agentsDir,
-        checkBinary: stubCheckBinary,
-        createClient: () =>
-          createMockAcpClient({
-            sessionId: "preflight-sess",
-            cancelSession() {
-              releasePrompt1?.();
-            },
-            async prompt(_sid, _blocks, opts) {
-              opts?.onUpdate?.({
-                sessionUpdate: "tool_call",
-                toolCallId: "tc-pf-1",
-                name: "pi__read",
-                title: "pi__read",
-                status: "in_progress",
-              });
-              await callBridgeTool(
-                capturedBridge!,
-                "pi__read",
-                { path: "huge.pdf" },
-                { token: deps.bridgeToken ?? "" },
-              );
-              await new Promise<void>((resolve) => {
-                releasePrompt1 = resolve;
-              });
-              return { stopReason: "cancelled" };
-            },
-          }),
-      });
-    },
-  });
-
-  ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
-
-  try {
-    h.flagValues.set("agy-tools", "pi");
-    await h.emit("before_agent_start", { systemPromptOptions: { skills: [] } });
-    const msg1 = await h.getStreamSimple()!(
-      testModel(),
-      makeTranscript([{ role: "user", content: "read huge.pdf", timestamp: 1 }]),
-      { sessionId: "pi-preflight" },
-    ).result();
-    const call = msg1.content.find((b) => b.type === "toolCall");
-    assert.ok(call && call.type === "toolCall");
-
-    const blocked = (await h.emit("tool_call", {
-      toolCallId: call.id,
-      toolName: "read",
-      input: { path: "huge.pdf" },
-    })) as { block?: boolean; reason?: string } | undefined;
-    assert.equal(blocked?.block, true);
-    assert.match(blocked?.reason ?? "", /exceeds inline|21\.0 MB/);
-
-    assert.equal(
-      await h.emit("tool_call", {
-        toolCallId: call.id,
-        toolName: "read",
-        input: { path: "small.pdf" },
-      }),
-      undefined,
-    );
-    assert.equal(
-      await h.emit("tool_call", {
-        toolCallId: "not-pending",
-        toolName: "read",
-        input: { path: "huge.pdf" },
-      }),
-      undefined,
-    );
-  } finally {
-    await h.emit("session_shutdown", {});
-    fs.rmSync(workDir, { recursive: true, force: true });
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
 });

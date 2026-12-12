@@ -138,7 +138,7 @@ export class AgyRuntime {
   #skipHistorySeed = false;
   #lastQuotaError: string | undefined;
   #activeTurn: ActiveTurn | undefined;
-  #stagedToolMedia = new Map<string, BridgedToolMediaItem[]>();
+  #stagedToolMedia = new Map<string, BridgedToolMediaItem>();
   #inTurnContinuation:
     | { piSessionId: string; conversationId: string; owner?: ActiveTurn }
     | undefined;
@@ -177,12 +177,7 @@ export class AgyRuntime {
 
   stageToolMedia(callId: string, item: BridgedToolMediaItem): boolean {
     if (!this.hasPendingBridgeCall(callId)) return false;
-    const existing = this.#stagedToolMedia.get(callId);
-    if (existing) {
-      existing.push(item);
-    } else {
-      this.#stagedToolMedia.set(callId, [item]);
-    }
+    this.#stagedToolMedia.set(callId, item);
     return true;
   }
 
@@ -1099,7 +1094,7 @@ export class AgyRuntime {
       samePiSession?: boolean;
       allowImages?: boolean;
       outMediaBatches?: BridgedToolMediaBatch[];
-      stagedMedia?: Map<string, BridgedToolMediaItem[]>;
+      stagedMedia?: Map<string, BridgedToolMediaItem>;
       signal?: AbortSignal;
     },
   ): Promise<void> {
