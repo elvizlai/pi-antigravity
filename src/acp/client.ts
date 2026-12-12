@@ -68,6 +68,8 @@ export interface AcpRpcCallOptions {
   timeoutMs?: number;
 }
 
+export class AcpProcessExitError extends Error {}
+
 export class AcpRequestStallError extends Error {
   readonly method: string;
   readonly timeoutMs: number;
@@ -244,7 +246,8 @@ export class AgyAcpClient {
           code !== null
             ? `agy acp exited with code ${code}`
             : `agy acp killed by signal ${signal ?? "unknown"}`;
-        onTerminate(new Error(`${reason}${this.#formatStderrSuffix()}`));
+        const ExitError = this.#closed ? Error : AcpProcessExitError;
+        onTerminate(new ExitError(`${reason}${this.#formatStderrSuffix()}`));
       });
     });
   }

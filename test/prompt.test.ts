@@ -1427,6 +1427,22 @@ test("resolveAgyBranchState skips empty failed Antigravity assistant entries whi
     },
   };
   const st2 = agyCustomEntry("st2", "a2", agyConvData(2, { lastMessageId: "step-4" }));
+  const omit = { type: "context_edit", targetId: emptyErrorAgy.id, replacement: null };
+  const retry = [u1, a1, st1, u2, emptyErrorAgy, st2, omit];
+  assert.deepEqual(resolveAgyBranchState("pi-1", "/work", retry), {
+    status: "active",
+    state: st2.data,
+  });
+  assert.equal(resolveInTurnBranchState("pi-1", "/work", retry), "ok");
+  for (const edit of [
+    { ...omit, targetId: u2.id },
+    { ...omit, replacement: { content: [] } },
+  ]) {
+    assert.equal(
+      resolveAgyBranchState("pi-1", "/work", [...retry.slice(0, -1), edit]).status,
+      "invalidated",
+    );
+  }
   assert.deepEqual(
     resolveAgyBranchState(
       "pi-1",

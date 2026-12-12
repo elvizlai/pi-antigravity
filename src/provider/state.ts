@@ -29,6 +29,8 @@ export interface SessionEntryLike {
   type: string;
   id?: string;
   parentId?: string | null;
+  targetId?: string;
+  replacement?: unknown;
   customType?: string;
   data?: unknown;
   message?: {
@@ -251,6 +253,23 @@ function isEmptyFailedAgyAssistant(message: SessionEntryLike["message"]): boolea
   return Array.isArray(message.content) && message.content.length === 0;
 }
 
+// Pi appends a null context edit before retrying. Only omitting an already
+// ignored empty failure is a no-op; other edits must still invalidate history.
+function omitsEmptyFailure(entries: readonly SessionEntryLike[], index: number): boolean {
+  const edit = entries[index];
+  if (edit.type !== "context_edit" || edit.replacement !== null || !edit.targetId) return false;
+  for (let i = index - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (NON_CONTEXT_ENTRY_TYPES.has(entry.type)) continue;
+    return (
+      entry.type === "message" &&
+      entry.id === edit.targetId &&
+      isEmptyFailedAgyAssistant(entry.message)
+    );
+  }
+  return false;
+}
+
 /**
  * Resolve the ACP conversation state for the current Pi session branch.
  *
@@ -274,7 +293,7 @@ export function resolveAgyBranchState(
       return evaluateStateMarker(state, sessionId, cwd, allEntries);
     }
 
-    if (entry.type === "custom_message") continue;
+    if (entry.type === "custom_message" || omitsEmptyFailure(branchEntries, i)) continue;
     if (entry.type === "message") {
       const role = entry.message?.role;
       if (role === "custom" || role === "system" || role === "user" || role === "bashExecution") {
@@ -333,7 +352,7 @@ export function resolveInTurnBranchState(
       return classify(state);
     }
 
-    if (entry.type === "custom_message") continue;
+    if (entry.type === "custom_message" || omitsEmptyFailure(branchEntries, i)) continue;
     if (entry.type === "message") {
       if (
         entry.message?.role === "assistant" &&

@@ -3,6 +3,7 @@ import { checkAgyBinary } from "../acp/binary.ts";
 import {
   type AcpContentBlock,
   type AcpHttpMcpServer,
+  AcpProcessExitError,
   AcpRequestStallError,
   type AcpRpcCallOptions,
   AgyAcpClient,
@@ -1757,6 +1758,11 @@ export class AgyRuntime {
         if (!isFirstResponseSeen() || !client.isAlive) {
           if (this.#turns === 0) this.#conversationId = undefined;
           void this.#disposeClient(50);
+        }
+        // Let Pi own the retry budget. Never promote a crash after a tool or
+        // streamed response, or in native mode where agy can act independently.
+        if (toolMode === "pi" && !isFirstResponseSeen() && error instanceof AcpProcessExitError) {
+          return new Error(`ACP connection closed before the first response: ${error.message}`);
         }
         return undefined;
       },

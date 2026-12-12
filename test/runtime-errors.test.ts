@@ -4,7 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
-import { ACP_INVALID_PARAMS_CODE, ACP_SESSION_NOT_FOUND_CODE } from "../src/acp/client.ts";
+import {
+  ACP_INVALID_PARAMS_CODE,
+  ACP_SESSION_NOT_FOUND_CODE,
+  AcpProcessExitError,
+} from "../src/acp/client.ts";
 import { RETRY_AFTER_TOOL_CONTINUATION_PROMPT } from "../src/provider/prompt.ts";
 import {
   AgyFirstResponseTimeoutError,
@@ -25,7 +29,7 @@ import {
   testModel,
 } from "./runtime-test-helpers.ts";
 
-test("first-response stall timeout cancels/disposes hung worker and lets Pi autoRetry recover on fresh worker", async () => {
+test("first-response stall disposes the worker without autoRetry and the next request recovers", async () => {
   let spawnCount = 0;
   let cancelCount = 0;
   let disposeCount = 0;
@@ -110,34 +114,57 @@ test("first-response stall timeout cancels/disposes hung worker and lets Pi auto
   await runtime.dispose();
 });
 
-test("fast transient RPC errors remain retryable for Pi built-in autoRetry", async () => {
-  const runtime = new AgyRuntime({
-    cwd: "/work",
-    toolMode: "native",
-    checkBinary: stubCheckBinary,
-    createClient: () =>
-      createMockAcpClient({
-        sessionId: "transient-sess",
-        async prompt() {
-          throw new Error("503 Service Unavailable");
-        },
-      }),
-  });
-
-  const streamSimple = createAntigravityStreamSimple({
-    getRuntime: () => runtime,
-    getSessionId: () => "pi-transient",
-    getBranchEntries: () => [],
-    replayStore: new AgyReplayStore(),
-  });
-
-  const msg = await streamSimple(
-    testModel(),
-    makeTranscript([{ role: "user", content: "hi", timestamp: 1 }]),
-  ).result();
-  assert.equal(msg.stopReason, "error");
-  assert.equal(isRetryableAssistantError(msg), true);
-  await runtime.dispose();
+test("Pi retries transient RPC errors but only promotes early Pi-mode worker exits", async () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-retry-"));
+  const bridge = await startTestBridge("pi-retry", []);
+  const exit = new AcpProcessExitError("agy acp exited with code 7");
+  try {
+    for (const [toolMode, error, partial, retry] of [
+      ["native", new Error("503 Service Unavailable"), false, true],
+      ["native", exit, false, false],
+      ["pi", exit, false, true],
+      ["pi", exit, true, false],
+    ] as const) {
+      const runtime = new AgyRuntime({
+        cwd: "/work",
+        agentsDir,
+        bridge,
+        toolMode,
+        checkBinary: stubCheckBinary,
+        createClient: () =>
+          createMockAcpClient({
+            async prompt(_sid, _blocks, opts) {
+              if (partial)
+                opts?.onUpdate?.({
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "started" },
+                });
+              throw error;
+            },
+          }),
+      });
+      const stream = createAntigravityStreamSimple({
+        getRuntime: () => runtime,
+        getSessionId: () => "pi-transient",
+        getBranchEntries: () => [],
+        replayStore: new AgyReplayStore(),
+      });
+      try {
+        const msg = await stream(
+          testModel(),
+          makeTranscript([{ role: "user", content: "hi", timestamp: 1 }]),
+        ).result();
+        assert.equal(msg.stopReason, "error");
+        assert.match(msg.errorMessage ?? "", /503 Service Unavailable|exited with code 7/);
+        assert.equal(isRetryableAssistantError(msg), retry);
+      } finally {
+        await runtime.dispose();
+      }
+    }
+  } finally {
+    await bridge.close();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  }
 });
 
 test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env work", async () => {
