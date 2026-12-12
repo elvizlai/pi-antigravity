@@ -210,11 +210,9 @@ export function createAntigravityStreamSimple(
             description: tool.description ?? "",
             parameters: tool.parameters,
           }));
-        const hasTranscriptToolDelta = context.messages.some(
-          (msg) =>
-            msg.role === "system" &&
-            ((msg.toolsAdded?.length ?? 0) > 0 || (msg.toolsRemoved?.length ?? 0) > 0),
-        );
+        // Pi projects hidden declarations out of the entire transcript. An
+        // empty projected loadout is authoritative, not a request for all tools.
+        const hasSystem = context.messages.some((msg) => msg.role === "system");
         const isAuxContinuation = runtime.matchesAuxiliaryTurn(context.messages);
         const sessionMismatch =
           options?.sessionId !== undefined
@@ -302,7 +300,7 @@ export function createAntigravityStreamSimple(
                 promptReplaced,
                 allowImages,
                 systemPromptAppend: payload.systemPromptAppend,
-                tools: hasTranscriptToolDelta ? contextTools : undefined,
+                tools: hasSystem ? contextTools : undefined,
                 messages: context.messages,
                 sessionId: mainSessionId,
                 getBranchEntries: deps.getBranchEntries,

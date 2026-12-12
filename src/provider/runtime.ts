@@ -1207,6 +1207,7 @@ export class AgyRuntime {
     const allowImages = params.allowImages ?? true;
     let continuationMediaBatches: BridgedToolMediaBatch[] = [];
     const continuationOrphanedResults: OrphanedToolResult[] = [];
+    let loadoutChanged = false;
 
     // 1. Continuation wave: attach to an active or settled-but-unconsumed turn ONLY when trailing messages are tool results.
     if (active) {
@@ -1263,6 +1264,13 @@ export class AgyRuntime {
           : undefined;
         continuationMediaBatches = orphanedMediaBatches;
       } else if (canContinue) {
+        // Pi has finished the tool batch and projected the next model request.
+        // Apply that snapshot before releasing results, never midway through the batch.
+        const bridge = this.#deps.bridge;
+        if (this.toolMode === "pi" && bridge && params.tools) {
+          bridge.setTools(params.tools);
+          loadoutChanged = bridge.catalogRevision !== this.#mcpLoadedCatalogRevision;
+        }
         const activeToolsBeforeAck = active.getActiveAcpToolIds();
         resolveBridgeResultsFor(this.#deps.bridge, params.messages, {
           allowImages,
@@ -1270,15 +1278,13 @@ export class AgyRuntime {
           outMediaBatches: active.pendingToolMediaBatches,
           stagedMedia: this.#stagedToolMedia,
         });
-        if (active.pendingToolMediaBatches.length === 0 || active.controller.isSettled) {
-          return {
-            controller: active.controller,
-            signalTurnAbort: () => active.requestAbort(),
-          };
-        }
-
-        const bridge = this.#deps.bridge;
-        if ((bridge?.pendingCount ?? 0) > 0) {
+        // A changed catalog needs a new ACP prompt on the same session, just
+        // like media. Keep the normal wave fast path and drain siblings first.
+        if (
+          (!loadoutChanged && active.pendingToolMediaBatches.length === 0) ||
+          active.controller.isSettled ||
+          (bridge?.pendingCount ?? 0) > 0
+        ) {
           return {
             controller: active.controller,
             signalTurnAbort: () => active.requestAbort(),
@@ -1623,7 +1629,14 @@ export class AgyRuntime {
         : continuationMediaBatches.length > 0
           ? buildToolMediaContinuationPrompt(continuationMediaBatches, params.prompt)
           : hasToolContinuationFallback
-            ? [{ type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT }]
+            ? [
+                {
+                  type: "text",
+                  text: loadoutChanged
+                    ? "Pi updated the available tools. Continue the current task from the completed tool results using the current tool catalog."
+                    : RETRY_AFTER_TOOL_CONTINUATION_PROMPT,
+                },
+              ]
             : params.prompt;
 
     const hasSynthesizedTrailingPrompt =

@@ -1184,7 +1184,7 @@ test("host Hindsight detection injects HINDSIGHT_DISABLE_HOOKS=1 into warmed and
   }
 });
 
-test("streamSimple syncs prepareLoadout/codemode tools into main bridge and emits two text blocks for leading slash commands", async () => {
+test("Pi loadout changes after a tool batch resume the same ACP session with updated declarations", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-loadout-"));
   const bridge = await startTestBridge(
     "pi-loadout-test",
@@ -1229,6 +1229,15 @@ test("streamSimple syncs prepareLoadout/codemode tools into main bridge and emit
             result: { tools: Array<{ name: string; description: string }> };
           };
           seenToolsAtPrompt.push(listJson.result.tools);
+          if (seenPrompts.length === 1) {
+            await callBridgeTool(bridge, "pi__codemode", {}, { token: "tok-loadout" });
+            if (!opts?.signal?.aborted) {
+              await new Promise<void>((resolve) =>
+                opts?.signal?.addEventListener("abort", () => resolve(), { once: true }),
+              );
+            }
+            return { stopReason: "cancelled" };
+          }
           opts?.onUpdate?.({
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "done" },
@@ -1264,7 +1273,9 @@ test("streamSimple syncs prepareLoadout/codemode tools into main bridge and emit
       ]),
       { sessionId: "pi-loadout" },
     ).result();
-    assert.equal(t1.stopReason, "stop");
+    assert.equal(t1.stopReason, "toolUse");
+    const call = t1.content.find((block) => block.type === "toolCall");
+    assert.ok(call);
     assert.match(
       seenSystemPromptAppends[0] ?? "",
       /<project_context>remember this<\/project_context>/,
@@ -1291,22 +1302,21 @@ test("streamSimple syncs prepareLoadout/codemode tools into main bridge and emit
           timestamp: 0,
         },
         { role: "user", content: "/swarm audit repo", timestamp: 1 },
+        t1,
         {
-          role: "assistant",
-          content: [{ type: "text", text: "done" }],
-          api: "antigravity-acp",
-          provider: "antigravity",
-          model: "gemini-4-hydrogen",
-          usage: {} as never,
-          stopReason: "stop",
-          timestamp: 2,
+          role: "toolResult",
+          toolCallId: call.id,
+          toolName: call.name,
+          content: [{ type: "text", text: "loaded bash" }],
+          isError: false,
+          timestamp: 3,
         },
-        { role: "user", content: "follow up", timestamp: 3 },
       ]),
       { sessionId: "pi-loadout" },
     ).result();
     assert.equal(t2.stopReason, "stop");
     assert.equal(spawnCount, 1);
+    assert.equal(sessionSeq, 1);
     assert.equal(seenResumeMcp[0]?.serverName, "pi-loadout-test-r3");
     assert.match(
       seenResumeMcp[0]?.systemPromptAppend ?? "",

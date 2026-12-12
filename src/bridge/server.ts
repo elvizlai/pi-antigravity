@@ -228,6 +228,20 @@ export class AgyPiBridge {
 
   /** Replace the exposed tool snapshot directly (used when Pi supplies a prepared loadout). */
   setTools(tools: readonly BridgeToolDef[]): boolean {
+    // Ordinary Pi tool waves replay the same declarations. Avoid serializing
+    // and hashing every schema again unless a declaration was replaced.
+    if (
+      tools.length === this.#tools.length &&
+      tools.every((tool, i) => {
+        const prev = this.#tools[i];
+        return (
+          tool.name === prev.name &&
+          tool.description === prev.description &&
+          tool.parameters === prev.parameters
+        );
+      })
+    )
+      return false;
     this.#tools = tools.map((tool) => ({ ...tool }));
     return this.#updateCatalogRevision();
   }

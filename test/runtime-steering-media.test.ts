@@ -256,7 +256,13 @@ test("mid-turn steering in acp:pi flushes executed tool results, cancels superse
     },
     async ({ bridge, streamSimple }) => {
       const turn1Messages: unknown[] = [
-        { role: "system", content: "", sections: { customNote: "CUSTOM_SYS_NOTE" }, timestamp: 0 },
+        {
+          role: "system",
+          toolsAdded: [BASH_TOOL, EDIT_TOOL],
+          content: "",
+          sections: { customNote: "CUSTOM_SYS_NOTE" },
+          timestamp: 0,
+        },
         { role: "user", content: "取消硬限，改用权重隔离", timestamp: 1 },
       ];
       const msg1 = await streamSimple(testModel(), makeTranscript(turn1Messages)).result();
@@ -572,7 +578,13 @@ test("bridged pi__read image result strips MCP image payload and continues same 
     },
     async ({ streamSimple }) => {
       let messages: unknown[] = [
-        { role: "system", content: "", sections: { customNote: "CUSTOM_SYS_ONCE" }, timestamp: 0 },
+        {
+          role: "system",
+          toolsAdded: [READ_TOOL],
+          content: "",
+          sections: { customNote: "CUSTOM_SYS_ONCE" },
+          timestamp: 0,
+        },
         { role: "user", content: "inspect refs/face.jpg", timestamp: 1 },
       ];
       const wave1 = streamSimple(testModel(), makeTranscript(messages));
@@ -1190,6 +1202,7 @@ test("bridged image handoff on Turn 1 preserves ACP session when branchEntries a
       const initialMessages: unknown[] = [
         {
           role: "system",
+          toolsAdded: [READ_TOOL],
           content: "",
           sections: { project_context: "CUSTOM_SYS_TURN1" },
           timestamp: 0,
@@ -1319,6 +1332,7 @@ test("mid-turn steering after subagent-notify keeps existing Turn N ACP session 
       const turnMessages: unknown[] = [
         {
           role: "system",
+          toolsAdded: [BASH_TOOL],
           content: "",
           sections: { project_context: "CUSTOM_SYS_SHOULD_NOT_REPEAT" },
           timestamp: 0,
@@ -1434,6 +1448,7 @@ test("forced new ACP session during image handoff seeds history, customSys, mani
       const messages: unknown[] = [
         {
           role: "system",
+          toolsAdded: [READ_TOOL],
           content: "",
           sections: { project_context: "PROJECT_RULES_KEEP" },
           timestamp: 0,
