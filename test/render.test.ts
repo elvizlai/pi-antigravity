@@ -11,9 +11,9 @@ import {
   AgyWorkingStatusTracker,
   formatAgyCall,
   formatAgyDoctorReport,
+  formatAgyResult,
   isStaleExtensionContextError,
   openAgyUsagePicker,
-  summarizeAgyResult,
 } from "../src/provider/render.ts";
 
 const mockTheme = {
@@ -62,6 +62,13 @@ test("formatAgyCall renders standard ACP kind, title, locations, and opaque rawI
     'execute cmd "npm test", cwd "/tmp/repo"',
   );
 
+  const command = { tool: "npm test", kind: "execute", input: { cmd: "npm test" } };
+  assert.equal(formatAgyCall(command, mockTheme), "execute npm test");
+  assert.equal(
+    formatAgyCall({ ...command, expanded: true }, mockTheme),
+    'execute npm test cmd "npm test"',
+  );
+
   // Arbitrary unknown/opaque inputs never emit invalid-arg errors.
   const other = formatAgyCall(
     {
@@ -78,23 +85,30 @@ test("formatAgyCall renders standard ACP kind, title, locations, and opaque rawI
   );
   assert.doesNotMatch(other, /ERR:/);
   assert.equal(other, 'Parallel Review role "Auditor", count 2, nested {…} …');
+});
 
-  // Search and edit results summarize counts without inspecting internal tool names.
-  assert.deepEqual(summarizeAgyResult("search", "a.ts:1:foo\nb.ts:2:bar"), { counts: "2 lines" });
-  assert.deepEqual(summarizeAgyResult("edit", "diff: a.ts -1 lines +2 lines"), {
-    counts: "-1/+2 lines",
-  });
-  assert.deepEqual(summarizeAgyResult("edit", "diff: a.ts +1 lines"), { counts: "+1 line" });
-  assert.deepEqual(
-    summarizeAgyResult(
-      "edit",
-      "diff: a.ts -1 lines +2 lines\ndiff: a.ts -2 lines +1 lines\ndiff: a.ts +3 lines",
-    ),
-    { counts: "3 edits (-3/+6 lines)" },
+test("native tool cards show compact results and expand failure diagnostics", () => {
+  const compact = { expanded: false, isError: false };
+  const command = { ...compact, kind: "execute", durationSeconds: 1.5 };
+  assert.equal(formatAgyResult("exit 0", command, mockTheme), "exit 0 · 1.5s");
+  assert.equal(
+    formatAgyResult("Started\nElapsed: 1s\nlog", command, mockTheme),
+    "Started · Elapsed: 1s",
   );
-  assert.deepEqual(summarizeAgyResult("edit", "diff: a.ts\ndiff: b.ts"), { counts: "2 edits" });
-  assert.deepEqual(summarizeAgyResult("edit", "Edited file successfully"), {});
-  assert.deepEqual(summarizeAgyResult("read", "a.ts\nb.ts"), {});
+  const failed = { ...command, isError: true };
+  assert.equal(formatAgyResult("exit 1\nwhy", failed, mockTheme), "ERR:exit 1");
+  assert.equal(
+    formatAgyResult("exit 1\nwhy", { ...failed, expanded: true }, mockTheme),
+    "ERR:exit 1\nwhy",
+  );
+  assert.equal(formatAgyResult("a.ts\nb.ts", { ...compact, kind: "search" }, mockTheme), "2 lines");
+  const edit = { ...compact, kind: "edit" };
+  assert.equal(formatAgyResult("diff: a.ts +1 lines", edit, mockTheme), "+1 line");
+  assert.equal(
+    formatAgyResult("diff: a.ts -1 lines +2 lines\ndiff: b.ts +1 lines", edit, mockTheme),
+    "2 edits (-1/+3 lines)",
+  );
+  assert.equal(formatAgyResult("Edited successfully", edit, mockTheme), "Edited successfully");
 });
 
 test("AgyWorkingStatusTracker tracks in-flight standard ACP titles until completion or error", () => {
@@ -114,7 +128,7 @@ test("AgyWorkingStatusTracker tracks in-flight standard ACP titles until complet
     tracker.onActivity({
       type: "tool_update",
       callId: "c2",
-      title: "Inspect src/index.ts",
+      title: "Inspect src/index.ts…",
       kind: "read",
     }),
     "Inspect src/index.ts…",

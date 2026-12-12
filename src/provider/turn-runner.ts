@@ -110,9 +110,7 @@ export async function runWatchedPromptTurn(opts: {
   sessionId: string;
   outboundPrompt: AcpContentBlock[];
   guard: TurnGuard;
-  onThinkingDelta?: (activity: Extract<AgyActivity, { type: "thinking_delta" }>) => void;
-  onBeforeTextDelta?: () => void;
-  onTextDelta?: (activity: Extract<AgyActivity, { type: "text_delta" }>) => void;
+  onDelta?: () => void;
   onToolActivity?: (activity: AgyToolActivity) => void;
   onConfigOptionsUpdate?: (configOptions: AgyAcpConfigOption[]) => void;
   onBeforeExit?: () => void;
@@ -154,19 +152,11 @@ export async function runWatchedPromptTurn(opts: {
 
         noteFirstResponse();
 
-        if (activity.type === "thinking_delta") {
+        if (activity.type === "thinking_delta" || activity.type === "text_delta") {
           if (activity.messageId) lastMessageId = activity.messageId;
-          quotaTracker.noteThought();
-          opts.onThinkingDelta?.(activity);
-          controller.pushActivity(activity);
-          return;
-        }
-
-        if (activity.type === "text_delta") {
-          if (activity.messageId) lastMessageId = activity.messageId;
-          opts.onBeforeTextDelta?.();
-          quotaTracker.noteText(activity.text);
-          opts.onTextDelta?.(activity);
+          if (activity.type === "thinking_delta") quotaTracker.noteThought();
+          else quotaTracker.noteText(activity.text);
+          opts.onDelta?.();
           controller.pushActivity(activity);
           return;
         }

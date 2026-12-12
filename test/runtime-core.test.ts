@@ -363,7 +363,7 @@ test("multi-step cumulative PromptResponse.usage scales to usage_update.used wit
   }
 });
 
-test("native wrapper tool replay store preserves output, explicit failures, and background tool status", async () => {
+test("native tools replay once despite progress text and preserve failures and unfinished status", async () => {
   const replayStore = new AgyReplayStore();
   const workingStatuses: Array<string | undefined> = [];
   let promptCalls = 0;
@@ -385,6 +385,10 @@ test("native wrapper tool replay store preserves output, explicit failures, and 
             locations: [{ path: "a.txt" }],
             status: "in_progress",
             rawInput: { path: "a.txt" },
+          });
+          opts?.onUpdate?.({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Reading…" },
           });
           opts?.onUpdate?.({
             sessionUpdate: "tool_call_update",
@@ -436,10 +440,7 @@ test("native wrapper tool replay store preserves output, explicit failures, and 
   assertDeltasMatchPartial(events);
   const msg1 = await s.result();
   assert.equal(msg1.stopReason, "toolUse");
-  assert.equal(
-    msg1.content.some((b) => b.type === "text"),
-    false,
-  );
+  assert.deepEqual(msg1.content[0], { type: "text", text: "Reading…" });
   const calls = msg1.content.filter((b) => b.type === "toolCall");
   assert.equal(calls.length, 3);
   assert.equal(replayStore.take(calls[0].id)?.output, "line1");
@@ -480,7 +481,7 @@ test("native wrapper tool replay store preserves output, explicit failures, and 
   await runtime.dispose();
 });
 
-test("pending ACP tools settle naturally across turns while background tools flush before text and preserve same-turn completion", async () => {
+test("pending ACP tools settle on the following turn", async () => {
   const replayStore = new AgyReplayStore();
   let promptCalls = 0;
   const runtime = new AgyRuntime({
@@ -515,51 +516,18 @@ test("pending ACP tools settle naturally across turns while background tools flu
               usage: { inputTokens: 100, outputTokens: 25, totalTokens: 125 },
             };
           }
-          if (promptCalls === 2) {
-            opts?.onUpdate?.({
-              sessionUpdate: "tool_call_update",
-              toolCallId: "q1",
-              title: "Run ask_question",
-              kind: "other",
-              status: "completed",
-            });
-            opts?.onUpdate?.({
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "Agreed answer." },
-            });
-            return {
-              stopReason: "end_turn",
-              usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 },
-            };
-          }
-          opts?.onUpdate?.({
-            sessionUpdate: "tool_call",
-            toolCallId: "bg1",
-            title: "Run run_workflow",
-            kind: "other",
-            status: "in_progress",
-            rawInput: { Description: "bg job" },
-          });
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "Started in background." },
-          });
           opts?.onUpdate?.({
             sessionUpdate: "tool_call_update",
-            toolCallId: "bg1",
-            title: "Run run_workflow",
+            toolCallId: "q1",
+            title: "Run ask_question",
             kind: "other",
             status: "completed",
-            content: [{ type: "content", content: { type: "text", text: "workflow result: 42" } }],
           });
           opts?.onUpdate?.({
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "Final: 42." },
+            content: { type: "text", text: "Agreed answer." },
           });
-          return {
-            stopReason: "end_turn",
-            usage: { inputTokens: 140, outputTokens: 35, totalTokens: 175 },
-          };
+          return { stopReason: "end_turn" };
         },
       }),
   });
@@ -604,58 +572,7 @@ test("pending ACP tools settle naturally across turns while background tools flu
   assert.equal(msg2w2.stopReason, "stop");
   assert.deepEqual(msg2w2.content, [{ type: "text", text: "Agreed answer." }]);
 
-  const turn3Messages: unknown[] = [
-    ...t2Follow,
-    msg2w2,
-    { role: "user", content: "run bg", timestamp: 4 },
-  ];
-  const msg3w1 = await streamSimple(testModel(), makeTranscript(turn3Messages)).result();
-  assert.equal(msg3w1.stopReason, "toolUse");
-  const t3w1Calls = msg3w1.content.filter((b) => b.type === "toolCall");
-  assert.equal(replayStore.take(t3w1Calls[0].id)?.output, BACKGROUND_ACP_TOOL_MESSAGE);
-
-  const t3Follow1 = [
-    ...turn3Messages,
-    msg3w1,
-    {
-      role: "toolResult",
-      toolCallId: t3w1Calls[0].id,
-      toolName: "antigravity",
-      content: [{ type: "text", text: BACKGROUND_ACP_TOOL_MESSAGE }],
-      isError: false,
-      timestamp: 5,
-    },
-  ];
-  const msg3w2 = await streamSimple(testModel(), makeTranscript(t3Follow1)).result();
-  assert.equal(msg3w2.stopReason, "toolUse");
-  assert.equal(
-    msg3w2.content
-      .filter((b) => b.type === "text")
-      .map((b) => b.text)
-      .join(""),
-    "Started in background.",
-  );
-  const t3w2Calls = msg3w2.content.filter((b) => b.type === "toolCall");
-  assert.equal(replayStore.take(t3w2Calls[0].id)?.output, "workflow result: 42");
-
-  const msg3w3 = await streamSimple(
-    testModel(),
-    makeTranscript([
-      ...t3Follow1,
-      msg3w2,
-      {
-        role: "toolResult",
-        toolCallId: t3w2Calls[0].id,
-        toolName: "antigravity",
-        content: [{ type: "text", text: "workflow result: 42" }],
-        isError: false,
-        timestamp: 6,
-      },
-    ]),
-  ).result();
-  assert.equal(msg3w3.stopReason, "stop");
-  assert.deepEqual(msg3w3.content, [{ type: "text", text: "Final: 42." }]);
-  assert.equal(promptCalls, 3);
+  assert.equal(promptCalls, 2);
   await runtime.dispose();
 });
 

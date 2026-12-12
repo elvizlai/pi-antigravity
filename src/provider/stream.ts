@@ -374,8 +374,6 @@ export function createAntigravityStreamSimple(
           }
         }
 
-        let hasAnyToolCall = false;
-
         const waveResult = await turn.controller.drainWave(
           async (activity) => {
             if (options?.onProviderStreamEvent) {
@@ -416,40 +414,21 @@ export function createAntigravityStreamSimple(
               }
 
               case "bridge_call": {
-                hasAnyToolCall = true;
                 appendToolCall(activity.callId, activity.name, activity.args);
                 break;
               }
 
-              case "tool_done": {
-                const replayId = `agy_${randomUUID()}`;
-                deps.replayStore.record(replayId, {
-                  title: activity.title,
-                  kind: activity.kind,
-                  output: activity.output,
-                  durationSeconds: activity.durationSeconds,
-                });
-                hasAnyToolCall = true;
-                appendToolCall(replayId, WRAPPER_TOOL_NAME, {
-                  tool: activity.title,
-                  ...(activity.kind ? { kind: activity.kind } : {}),
-                  ...(activity.locations && activity.locations.length > 0
-                    ? { locations: activity.locations }
-                    : {}),
-                  input: activity.rawInput ?? {},
-                });
-                break;
-              }
-
+              case "tool_done":
               case "tool_error": {
                 const replayId = `agy_${randomUUID()}`;
                 deps.replayStore.record(replayId, {
                   title: activity.title,
                   kind: activity.kind,
-                  error: activity.message,
+                  ...(activity.type === "tool_error"
+                    ? { error: activity.message }
+                    : { output: activity.output }),
                   durationSeconds: activity.durationSeconds,
                 });
-                hasAnyToolCall = true;
                 appendToolCall(replayId, WRAPPER_TOOL_NAME, {
                   tool: activity.title,
                   ...(activity.kind ? { kind: activity.kind } : {}),
@@ -506,14 +485,6 @@ export function createAntigravityStreamSimple(
             deps.appendUsage?.(payload.modelId, usage);
           }
         });
-
-        if (hasAnyToolCall) {
-          activeTurnHandle?.onConsumed?.();
-          partial.stopReason = "toolUse";
-          stream.push({ type: "done", reason: "toolUse", message: partial });
-          stream.end(partial);
-          return;
-        }
 
         activeTurnHandle?.onConsumed?.();
         const reason = settled.stopReason === "max_tokens" ? "length" : "stop";

@@ -11,6 +11,7 @@ import {
   type ExtensionCommandContext,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { AgyActivity } from "../acp/events.ts";
 import { asRecord, isAbortError } from "../acp/shared.ts";
 import { type AgyUsageReport, formatAgyUsageReport } from "../acp/usage.ts";
@@ -32,6 +33,7 @@ export interface AcpCallRenderInput {
   kind?: string;
   locations?: ReadonlyArray<{ path: string; line?: number }>;
   input?: unknown;
+  expanded?: boolean;
 }
 
 function clipOneLine(value: string | undefined, max = 56): string | undefined {
@@ -111,6 +113,11 @@ export function formatAgyCall(call: AcpCallRenderInput, theme: Theme): string {
   if (locText) {
     parts.push(locText);
   } else if (!call.locations || call.locations.length === 0) {
+    // A descriptive execute title already names the command. Leave opaque
+    // execution parameters available on expansion instead of repeating them.
+    if (!call.expanded && normalizedKind === "execute" && title.toLowerCase() !== "execute") {
+      return parts.join(" ");
+    }
     const generic = formatGenericArgs(asRecord(call.input) ?? {}, theme);
     if (generic) parts.push(generic);
   }
@@ -118,31 +125,17 @@ export function formatAgyCall(call: AcpCallRenderInput, theme: Theme): string {
   return parts.join(" ");
 }
 
-export interface AgyResultSummary {
-  /** e.g. "10 lines". */
-  counts?: string;
-}
-
 const DIFF_LINE_RE = /^diff(?::\s+\S.*|\s|$)/;
 const DIFF_REMOVED_RE = /-(\d+)\s+lines?\b/;
 const DIFF_ADDED_RE = /\+(\d+)\s+lines?\b/;
 
 /** Derive a generic count summary for standard ACP `search` and `edit` tool results. */
-export function summarizeAgyResult(
-  kind: string | undefined,
-  output: string | undefined,
-): AgyResultSummary {
-  const normalizedKind = kind?.trim().toLowerCase();
-  const lines = (output ?? "").split("\n").filter((line) => line.trim());
-  if (normalizedKind === "search" && lines.length > 0) {
-    const count = lines.length;
-    return { counts: `${count} line${count === 1 ? "" : "s"}` };
-  }
-  if (
-    normalizedKind === "edit" &&
-    lines.length > 0 &&
-    lines.every((line) => DIFF_LINE_RE.test(line))
-  ) {
+function summarizeAgyResult(kind: string | undefined, output: string): string | undefined {
+  if (kind !== "search" && kind !== "edit") return;
+  const lines = output.split("\n").filter((line) => line.trim());
+  if (!lines.length) return;
+  if (kind === "search") return `${lines.length} line${lines.length === 1 ? "" : "s"}`;
+  if (lines.every((line) => DIFF_LINE_RE.test(line))) {
     let removed = 0;
     let added = 0;
     for (const line of lines) {
@@ -155,15 +148,38 @@ export function summarizeAgyResult(
       .filter(Boolean)
       .join("/");
     if (lines.length > 1) {
-      return {
-        counts: delta ? `${lines.length} edits (${delta} lines)` : `${lines.length} edits`,
-      };
+      return delta ? `${lines.length} edits (${delta} lines)` : `${lines.length} edits`;
     }
-    if (delta) {
-      return { counts: `${delta} line${removed + added === 1 ? "" : "s"}` };
-    }
+    if (delta) return `${delta} line${removed + added === 1 ? "" : "s"}`;
   }
-  return {};
+}
+
+export function formatAgyResult(
+  text: string,
+  options: { kind?: string; durationSeconds?: number; expanded: boolean; isError: boolean },
+  theme: Theme,
+): string {
+  const { expanded, isError, durationSeconds } = options;
+  const kind = options.kind?.trim().toLowerCase();
+  const [first = "", second] = text.split(/\r?\n/, 2);
+  if (isError) {
+    const message = (expanded ? text : first) || "Tool failed.";
+    return theme.fg("error", expanded ? message : truncateToWidth(message, 72));
+  }
+
+  // Background commands already report timing in their two-line status.
+  const commandHeader = kind === "execute" && second?.trim();
+  const counts = summarizeAgyResult(kind, text);
+  const duration =
+    !commandHeader && durationSeconds !== undefined ? `${durationSeconds.toFixed(1)}s` : "";
+  const meta = [counts, duration].filter(Boolean).join(" · ");
+  if (expanded) {
+    const header = meta ? `${theme.fg("muted", meta)}\n` : "";
+    return header + theme.fg("toolOutput", text);
+  }
+  if (kind !== "execute" && meta) return theme.fg("toolOutput", meta);
+  const preview = truncateToWidth(commandHeader ? `${first} · ${second}` : first, 72);
+  return theme.fg("toolOutput", [preview, duration].filter(Boolean).join(" · "));
 }
 
 /**
@@ -233,7 +249,7 @@ export class AgyWorkingStatusTracker {
     }
 
     const latest = [...this.#inFlight.values()].at(-1);
-    return latest ? `${latest}…` : undefined;
+    return latest && !latest.endsWith("…") ? `${latest}…` : latest;
   }
 }
 

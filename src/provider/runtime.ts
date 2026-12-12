@@ -12,7 +12,7 @@ import {
   isAcpInvalidParamsError,
   isAcpSessionNotFoundError,
 } from "../acp/client.ts";
-import { type AgyActivity, isBridgedMcpTool } from "../acp/events.ts";
+import { isBridgedMcpTool } from "../acp/events.ts";
 import type { AgyAcpConfigOption, AgyExecutionMode } from "../acp/models.ts";
 import {
   classifyAgyApiError,
@@ -1601,18 +1601,16 @@ export class AgyRuntime {
     };
 
     const flushBackgroundNativeTools = () => {
-      const canReplay = this.#deps.isWrapperToolActive?.() ?? true;
+      if (this.#deps.isWrapperToolActive?.() === false) return;
       for (const [callId, tool] of acpTools.entries()) {
         if (
           tool.status !== "in_progress" ||
           tool.finishedEmitted ||
-          tool.deferredEmitted ||
           isBridgedMcpTool(tool, bridgeServerName)
         ) {
           continue;
         }
-        tool.deferredEmitted = true;
-        const doneActivity: AgyActivity = {
+        controller.pushActivity({
           type: "tool_done",
           callId,
           title: tool.title,
@@ -1620,12 +1618,10 @@ export class AgyRuntime {
           ...(tool.kind ? { kind: tool.kind } : {}),
           ...(tool.locations ? { locations: tool.locations } : {}),
           ...(tool.rawInput ? { rawInput: tool.rawInput } : {}),
-          output: tool.output ?? BACKGROUND_ACP_TOOL_MESSAGE,
-        };
-        setWorkingStatus(workingTracker.onActivity(doneActivity));
-        if (canReplay) {
-          controller.pushActivity(doneActivity);
-        }
+          output: tool.output
+            ? `${BACKGROUND_ACP_TOOL_MESSAGE}\n${tool.output}`
+            : BACKGROUND_ACP_TOOL_MESSAGE,
+        });
       }
     };
 
@@ -1684,15 +1680,7 @@ export class AgyRuntime {
       sessionId,
       outboundPrompt,
       guard,
-      onThinkingDelta: (activity) => {
-        setWorkingStatus(workingTracker.onActivity(activity));
-        notifySiblingWaiters();
-      },
-      onBeforeTextDelta: flushBackgroundNativeTools,
-      onTextDelta: (activity) => {
-        setWorkingStatus(workingTracker.onActivity(activity));
-        notifySiblingWaiters();
-      },
+      onDelta: notifySiblingWaiters,
       onToolActivity: (activity) => {
         quotaTracker.noteToolActivity();
         if (!isBridgedMcpTool(activity, bridgeServerName)) {

@@ -41,9 +41,9 @@ import {
 import {
   formatAgyCall,
   formatAgyDoctorReport,
+  formatAgyResult,
   isStaleExtensionContextError,
   openAgyUsagePicker,
-  summarizeAgyResult,
   wrapperToolActiveAfterModelSwitch,
 } from "./src/provider/render.ts";
 import { AgyRuntime, type AgyRuntimeDeps } from "./src/provider/runtime.ts";
@@ -484,49 +484,20 @@ export function createAntigravityExtension(
           ...(recorded.error ? { isError: true } : {}),
         };
       },
-      renderCall(args, theme) {
-        return new Text(
-          formatAgyCall(
-            {
-              tool: args.tool,
-              kind: args.kind,
-              locations: args.locations,
-              input: args.input,
-            },
-            theme,
-          ),
-          0,
-          0,
-        );
+      renderCall(args, theme, { expanded }) {
+        return new Text(formatAgyCall({ ...args, expanded }, theme), 0, 0);
       },
-      renderResult(result, options, theme) {
-        const details = result.details as
-          | { title?: string; kind?: string; durationSeconds?: number }
-          | undefined;
-        const rawText = result.content
-          .filter((item): item is { type: "text"; text: string } => item.type === "text")
+      renderResult(result, { expanded }, theme, { isError }) {
+        const text = result.content
+          .filter((item) => item.type === "text")
           .map((item) => item.text)
           .join("\n")
           .trim();
-
-        if (result.isError) {
-          const line = rawText.split("\n", 1)[0] ?? "tool error";
-          return new Text(theme.fg("error", line), 0, 0);
-        }
-
-        const summary = summarizeAgyResult(details?.kind, rawText);
-        const meta: string[] = [];
-        if (summary.counts) meta.push(summary.counts);
-        if (details?.durationSeconds !== undefined) {
-          meta.push(`${details.durationSeconds.toFixed(1)}s`);
-        }
-
-        if (!options.expanded) {
-          const preview = meta.length > 0 ? meta.join(" · ") : (rawText.split("\n", 1)[0] ?? "");
-          return new Text(preview ? theme.fg("toolOutput", preview) : "", 0, 0);
-        }
-        const header = meta.length > 0 ? `${theme.fg("muted", meta.join(" · "))}\n` : "";
-        return new Text(`${header}${theme.fg("toolOutput", rawText)}`, 0, 0);
+        return new Text(
+          formatAgyResult(text, { ...result.details, expanded, isError }, theme),
+          0,
+          0,
+        );
       },
     });
 

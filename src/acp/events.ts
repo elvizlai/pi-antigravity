@@ -29,7 +29,6 @@ export interface AgyToolView {
   output?: string;
   startedAtMs: number;
   startedEmitted: boolean;
-  deferredEmitted: boolean;
   finishedEmitted: boolean;
 }
 
@@ -216,7 +215,6 @@ function mergeAgyAcpTool(
     output,
     startedAtMs: existing?.startedAtMs ?? now,
     startedEmitted: existing?.startedEmitted ?? false,
-    deferredEmitted: existing?.deferredEmitted ?? false,
     finishedEmitted: existing?.finishedEmitted ?? false,
   };
   tools.set(toolCallId, view);

@@ -29,8 +29,8 @@ export const BRIDGE_PENDING_TOOL_MESSAGE =
   "Started and still running at tool handoff. Unfinished commands may be cancelled when " +
   "the agy turn ends.";
 
-/** Status recorded when a native ACP tool continues running in the background after the turn ends. */
-export const BACKGROUND_ACP_TOOL_MESSAGE = "Started and continuing in the background.";
+/** ACP has not reported a final result; the task's lifetime beyond this turn is unknown. */
+export const BACKGROUND_ACP_TOOL_MESSAGE = "Still in progress when the turn ended.";
 
 /** Minimal prompt sent when Pi auto-retries after a mid-turn failure following completed tool calls. */
 export const RETRY_AFTER_TOOL_CONTINUATION_PROMPT =
