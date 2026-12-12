@@ -438,3 +438,66 @@ test("agy 1.5.29 counted remaining_amount buckets render cleanly and computeUsag
   assert.equal(computeUsageErrorBackoffMs(5), 900_000);
   assert.equal(computeUsageErrorBackoffMs(10), 900_000);
 });
+
+test("agy 1.5.30 informational-only quota groups and top-level description render cleanly", () => {
+  const informationalGroupsJson = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Shared Workspace Pool",
+            description: "Usage is shared across your Google Workspace organization.",
+            buckets: [],
+          },
+          {
+            name: "Other Pool",
+            buckets: [],
+          },
+        ],
+      },
+    },
+  });
+
+  const report = parseAgyUsageJson(informationalGroupsJson);
+  assert.equal(report.groups.length, 2);
+  assert.equal(
+    formatAgyUsageReport(report),
+    [
+      "Shared Workspace Pool",
+      "  Usage is shared across your Google Workspace organization.",
+      "",
+      "Other Pool",
+      "  quota info unavailable",
+    ].join("\n"),
+  );
+  assert.equal(formatAgyUsageShort(report, "gemini-4-neon"), "");
+
+  const topLevelDescriptionJson = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        description: "Shared enterprise pool; no per-model buckets apply.",
+        groups: [],
+      },
+    },
+  });
+
+  const topLevelReport = parseAgyUsageJson(topLevelDescriptionJson);
+  assert.equal(topLevelReport.groups.length, 0);
+  assert.equal(
+    formatAgyUsageReport(topLevelReport),
+    "Shared enterprise pool; no per-model buckets apply.",
+  );
+  assert.equal(formatAgyUsageShort(topLevelReport), "");
+
+  assert.throws(
+    () =>
+      parseAgyUsageJson(
+        JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [] } } }),
+      ),
+    /no quota groups/,
+  );
+});

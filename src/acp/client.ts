@@ -145,8 +145,8 @@ function selectPermissionOptionId(
   const pick = (predicate: (opt: AcpPermissionOption) => boolean) =>
     options.find(predicate)?.optionId;
   return (
-    pick((o) => o.kind === "allow_always" || o.optionId === "allow_always") ??
     pick((o) => o.kind === "allow_once" || o.optionId === "allow_once") ??
+    pick((o) => o.kind === "allow_always" || o.optionId === "allow_always") ??
     pick((o) => (o.kind ?? o.optionId ?? "").startsWith("allow"))
   );
 }
