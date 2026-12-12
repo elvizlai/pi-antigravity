@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
+import { isContextOverflow, isRetryableAssistantError, type Usage } from "@earendil-works/pi-ai";
 import {
   ACP_AUTH_REQUIRED_CODE,
   type AcpHttpMcpServer,
@@ -301,8 +301,10 @@ test("multi-step cumulative PromptResponse.usage scales to usage_update.used wit
       }),
   });
 
+  const extra: Usage[] = [];
   const streamSimple = createAntigravityStreamSimple({
     getRuntime: () => runtime,
+    appendUsage: (_, usage) => extra.push(usage),
     getSessionId: () => "pi-scaled-usage",
     getBranchEntries: () => [],
     replayStore: new AgyReplayStore(),
@@ -320,6 +322,12 @@ test("multi-step cumulative PromptResponse.usage scales to usage_update.used wit
     assert.equal(msg.usage.reasoning, 390);
     assert.equal(msg.usage.cacheRead, 62_629);
     assert.equal(msg.usage.input, 5_955);
+    assert.equal(extra.length, 1);
+    assert.equal(msg.usage.input + extra[0].input, 101_108);
+    assert.equal(msg.usage.output + extra[0].output, 22_608);
+    assert.equal(msg.usage.cacheRead + extra[0].cacheRead, 1_063_287);
+    assert.equal(msg.usage.reasoning + (extra[0].reasoning ?? 0), 6_619);
+    assert.equal(msg.usage.totalTokens + extra[0].totalTokens, 1_187_003);
     assert.equal(isContextOverflow(msg, 1_000_000), false);
 
     const singleStep = toPiUsage(
@@ -332,6 +340,7 @@ test("multi-step cumulative PromptResponse.usage scales to usage_update.used wit
       },
       model,
       7_802,
+      () => assert.fail("single-step usage must not be counted twice"),
     );
     assert.equal(singleStep.input, 3_113);
     assert.equal(singleStep.cacheRead, 4_662);

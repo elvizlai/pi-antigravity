@@ -4,6 +4,7 @@ import {
   type Api,
   type AssistantMessage,
   type AssistantMessageEventStream,
+  calculateCost,
   createAssistantMessageEventStream,
   getCurrentTools,
   type JsonObject,
@@ -40,6 +41,7 @@ export interface AgyStreamPayload {
 export interface AgyStreamDeps {
   getRuntime: () => AgyRuntime;
   getSessionId: () => string;
+  appendUsage?: (modelId: string, usage: Usage) => void;
   getBranchEntries: () => readonly SessionEntryLike[];
   getAllEntries?: () => readonly SessionEntryLike[];
   getPendingForkSource?: () => AgyForkSource | undefined;
@@ -65,6 +67,7 @@ export function toPiUsage(
   usage: AgyUsage | undefined,
   model: Model<Api>,
   contextTokens?: number,
+  recordRemainder?: (usage: Usage) => void,
 ): Usage {
   const hasContextTokens =
     typeof contextTokens === "number" && Number.isFinite(contextTokens) && contextTokens > 0;
@@ -103,7 +106,7 @@ export function toPiUsage(
       const promptScale = promptBudget / rawPrompt;
       cacheRead = Math.min(promptBudget, Math.round(rawCacheRead * promptScale));
       cacheWrite = Math.min(promptBudget - cacheRead, Math.round(rawCacheWrite * promptScale));
-      input = Math.max(0, promptBudget - cacheRead - cacheWrite);
+      input = Math.min(rawInput, Math.max(0, promptBudget - cacheRead - cacheWrite));
     } else {
       input = 0;
       cacheRead = 0;
@@ -113,27 +116,29 @@ export function toPiUsage(
       const scaledReasoning = rawReasoning > 0 ? Math.max(1, Math.round(rawReasoning * scale)) : 0;
       reasoning = rawReasoning <= rawOutput ? Math.min(output, scaledReasoning) : scaledReasoning;
     }
+    // Pi counts usage entries in session totals, but not in context or overflow checks.
+    const remainder = rawComponentSum - input - output - cacheRead - cacheWrite;
+    if (recordRemainder && remainder > 0) {
+      recordRemainder(
+        pricedUsage(model, {
+          input: rawInput - input,
+          output: rawOutput - output,
+          cacheRead: rawCacheRead - cacheRead,
+          cacheWrite: rawCacheWrite - cacheWrite,
+          totalTokens: remainder,
+          reasoning: rawReasoning === undefined ? undefined : rawReasoning - (reasoning ?? 0),
+        }),
+      );
+    }
   }
 
-  const costInput = (input / 1_000_000) * (model.cost?.input ?? 0);
-  const costOutput = (output / 1_000_000) * (model.cost?.output ?? 0);
-  const costCacheRead = (cacheRead / 1_000_000) * (model.cost?.cacheRead ?? 0);
-  const costCacheWrite = (cacheWrite / 1_000_000) * (model.cost?.cacheWrite ?? 0);
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    ...(reasoning !== undefined ? { reasoning } : {}),
-    totalTokens,
-    cost: {
-      input: costInput,
-      output: costOutput,
-      cacheRead: costCacheRead,
-      cacheWrite: costCacheWrite,
-      total: costInput + costOutput + costCacheRead + costCacheWrite,
-    },
-  };
+  return pricedUsage(model, { input, output, cacheRead, cacheWrite, totalTokens, reasoning });
+}
+
+function pricedUsage(model: Model<Api>, tokens: Omit<Usage, "cost">): Usage {
+  const usage = { ...zeroUsage(), ...tokens };
+  calculateCost(model, usage);
+  return usage;
 }
 
 /**
@@ -464,7 +469,11 @@ export function createAntigravityStreamSimple(
           return;
         }
 
-        partial.usage = toPiUsage(settled.usage, model, settled.contextTokens);
+        partial.usage = toPiUsage(settled.usage, model, settled.contextTokens, (usage) => {
+          if (!isEphemeral && !isAuxiliaryWithTools && mainSessionId === deps.getSessionId()) {
+            deps.appendUsage?.(payload.modelId, usage);
+          }
+        });
 
         if (hasAnyToolCall) {
           activeTurnHandle?.onConsumed?.();

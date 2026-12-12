@@ -411,6 +411,15 @@ export function createAntigravityExtension(
       },
       streamSimple: createAntigravityStreamSimple({
         getRuntime,
+        appendUsage: (model, usage) => {
+          if (isShutdown() || !activeCtx) return;
+          try {
+            pi.appendUsage({ kind: "acp-internal", provider: PROVIDER_ID, model, usage });
+          } catch (error) {
+            // A failed stats write must not turn a completed prompt into a retry.
+            notify(activeCtx, `Could not record Antigravity usage: ${error}`, "warning");
+          }
+        },
         getSessionId: () =>
           (!isShutdown() ? activeCtx?.sessionManager.getSessionId() : undefined) ?? "default",
         getBranchEntries: () =>
