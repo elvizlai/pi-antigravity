@@ -50,9 +50,9 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 
 ## Commands & Flags
 
-- `/agy-tools [pi|agy]` — Switch or inspect tool routing (persists to `~/.pi/agent/antigravity.json`)
+- `/agy-tools [pi|agy]` — Inspect tool routing at any time, or switch while Pi is idle (persists to `~/.pi/agent/antigravity.json`)
 - `/agy-plan [on|off]` — Toggle ACP `plan` execution mode vs `default`
-- `/agy-reset` — Reset the bound ACP conversation and start fresh on the next turn
+- `/agy-reset` — Reset the bound ACP conversation while Pi is idle and start fresh on the next turn
 - `/agy-doctor` — Verify `agy >= 1.5.28`, auth status, bridge server state, ACP connection, and quota status
 - `/agy-models` — Refresh available models from `agy models`
 - `/agy-usage` — Show Antigravity 5-hour and weekly model quotas (progress bars & reset times)

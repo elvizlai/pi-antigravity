@@ -121,6 +121,7 @@ function createMockPiExtension(options?: {
   };
 
   const mockCtx = {
+    isIdle: () => true,
     get hasUI() {
       assertNotStale();
       return options?.hasUI ?? true;
@@ -151,6 +152,7 @@ function createMockPiExtension(options?: {
       assertNotStale();
       return {
         theme: { fg: (_level: string, text: string) => text },
+        select: async () => undefined,
         setStatus: (_id: string, text: string | undefined) => {
           assertNotStale();
           statuses.push(text);
@@ -259,172 +261,119 @@ test("antigravityExtension defers CLI flag reads and adheres to Pi 1.9.0 wrapper
   }
 });
 
-test("in-flight refreshUsageSummary aborts cleanly across session_shutdown and stale ctx without unhandled rejections", async () => {
-  const unhandled: unknown[] = [];
-  const onUnhandled = (reason: unknown) => unhandled.push(reason);
-  process.on("unhandledRejection", onUnhandled);
-
-  try {
-    for (const outcome of ["resolve", "reject"] as const) {
-      const h = createMockPiExtension({
-        flags: { "agy-tools": "agy" },
-        sessionId: "pi-stale-test",
-      });
-      let capturedSignal: AbortSignal | undefined;
-      let resolveFetch!: (report: { groups: never[] }) => void;
-      let rejectFetch!: (error: Error) => void;
-      const warmupCalls: Array<AbortSignal | undefined> = [];
-
-      const ext = createAntigravityExtension({
-        fetchUsage: (opts) => {
-          capturedSignal = opts?.signal;
-          return new Promise((resolve, reject) => {
-            resolveFetch = resolve;
-            rejectFetch = reject;
-          });
-        },
-        createRuntime: (deps) =>
-          ({
-            warmupClient: async (params?: { signal?: AbortSignal }) => {
-              warmupCalls.push(params?.signal);
-            },
-            dispose: async () => {
-              deps.onWorkingStatus?.(undefined);
-            },
-            invalidateConversation: async () => {},
-            settleAfterAgentEnd: async () => {},
-          }) as unknown as AgyRuntime,
-      });
-
-      ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
-
-      await h.emit("session_start", {});
-      assert.ok(capturedSignal);
-      assert.equal(capturedSignal.aborted, false);
-      const statusCallsBeforeShutdown = h.statuses.length;
-
-      await h.emit("session_shutdown", {});
-      h.setInvalidated(true);
-      assert.equal(capturedSignal.aborted, true);
-
-      if (outcome === "resolve") resolveFetch({ groups: [] });
-      else rejectFetch(new Error("usage check aborted"));
-      await new Promise((r) => setTimeout(r, 15));
-
-      assert.equal(h.statuses.length, statusCallsBeforeShutdown);
-      assert.equal(unhandled.length, 0);
-      for (const sig of warmupCalls) assert.equal(sig?.aborted, true);
-    }
-  } finally {
-    process.off("unhandledRejection", onUnhandled);
-  }
+test("busy commands cannot detach the bridge or reset the conversation", async () => {
+  const h = createMockPiExtension({ flags: { "agy-tools": "pi" } });
+  antigravityExtension(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+  const busy = { ...h.mockCtx, isIdle: () => false };
+  await h.commands.get("agy-tools")?.handler("agy", busy);
+  await h.commands.get("agy-reset")?.handler("", busy);
+  assert.deepEqual(
+    h.notifications.map((n) => n.level),
+    ["warning", "warning"],
+  );
+  assert.equal(h.branchEntries.length, 0);
+  await h.commands.get("agy-tools")?.handler("", busy);
+  assert.match(h.notifications.at(-1)?.message ?? "", /acp:pi/);
 });
 
-test("agent_settled refreshUsageSummary tolerates stale ctx even without session_shutdown", async () => {
-  const unhandled: unknown[] = [];
-  const onUnhandled = (reason: unknown) => unhandled.push(reason);
-  process.on("unhandledRejection", onUnhandled);
-
-  try {
-    const h = createMockPiExtension({ flags: { "agy-tools": "agy" } });
-    let fetchCount = 0;
-    const ext = createAntigravityExtension({
-      fetchUsage: async () => {
-        fetchCount += 1;
-        return { groups: [] };
-      },
-      createRuntime: () =>
-        ({
-          warmupClient: async () => {},
-          dispose: async () => {},
-          invalidateConversation: async () => {},
-          settleAfterAgentEnd: async () => {},
-        }) as unknown as AgyRuntime,
-    });
-
-    ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
-    await h.emit("session_start", {});
-    await new Promise((r) => setTimeout(r, 10));
-    await h.emit("agent_settled", {});
-    assert.equal(fetchCount, 1);
-    h.setInvalidated(true);
-    await h.emit("agent_settled", {});
-
-    const h2 = createMockPiExtension({ flags: { "agy-tools": "agy" } });
-    let resolveFetch!: (report: { groups: never[] }) => void;
-    let fetchCalls2 = 0;
-    const ext2 = createAntigravityExtension({
-      fetchUsage: () => {
-        fetchCalls2 += 1;
-        return new Promise((resolve) => {
-          resolveFetch = resolve;
-        });
-      },
-      createRuntime: () =>
-        ({
-          warmupClient: async () => {},
-          dispose: async () => {},
-          invalidateConversation: async () => {},
-          settleAfterAgentEnd: async () => {},
-        }) as unknown as AgyRuntime,
-    });
-    ext2(h2.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
-    await h2.emit("agent_settled", {});
-    await h2.emit("session_start", {});
-    assert.equal(fetchCalls2, 1);
-    const beforeCount = h2.statuses.length;
-    h2.setInvalidated(true);
-    resolveFetch({ groups: [] });
-    await new Promise((r) => setTimeout(r, 15));
-
-    assert.equal(h2.statuses.length, beforeCount);
-    assert.equal(unhandled.length, 0);
-  } finally {
-    process.off("unhandledRejection", onUnhandled);
-  }
-});
-
-test("refreshUsageSummary backs off after failure and resets backoff after /agy-usage success", async () => {
+function usageHarness(fetchUsage: typeof import("../src/acp/usage.ts").fetchAgyUsage) {
   const h = createMockPiExtension({ flags: { "agy-tools": "agy" } });
-  let fetchCalls = 0;
-  let shouldFail = true;
-
-  const ext = createAntigravityExtension({
-    fetchUsage: async () => {
-      fetchCalls += 1;
-      if (shouldFail) throw new Error("Please sign in to view account usage.");
-      return { groups: [] };
-    },
+  createAntigravityExtension({
+    fetchUsage,
     createRuntime: () =>
       ({
         warmupClient: async () => {},
         dispose: async () => {},
-        invalidateConversation: async () => {},
-        settleAfterAgentEnd: async () => {},
       }) as unknown as AgyRuntime,
+  })(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+  return h;
+}
+
+test("a new session refreshes immediately and ignores late usage from the previous session", async () => {
+  const requests: Array<{ signal?: AbortSignal; finish: (percent: number) => void }> = [];
+  const h = usageHarness(
+    (opts) =>
+      new Promise((resolve) => {
+        requests.push({
+          signal: opts?.signal,
+          finish: (percent) =>
+            resolve({
+              groups: [
+                {
+                  name: "Gemini",
+                  buckets: [
+                    { id: "1", name: "quota", window: "5h", remainingFraction: percent / 100 },
+                  ],
+                },
+              ],
+            }),
+        });
+      }),
+  );
+  await h.emit("session_start", {});
+  await h.emit("session_shutdown", {});
+  assert.ok(requests[0].signal?.aborted);
+  await h.emit("session_start", {});
+  assert.equal(requests.length, 2);
+  requests[1].finish(75);
+  requests[0].finish(12);
+  await Promise.resolve();
+  await h.emit("model_select", {});
+  assert.match(h.statuses.at(-1) ?? "", /75%/);
+  await h.emit("session_shutdown", {});
+});
+
+test("manual usage refresh supersedes background work", async () => {
+  let finish!: () => void;
+  let calls = 0;
+  const h = usageHarness(() => {
+    if (++calls === 1)
+      return new Promise((resolve) => {
+        finish = () => resolve({ groups: [] });
+      });
+    return Promise.resolve({ groups: [] });
   });
+  await h.emit("session_start", {});
+  await h.commands.get("agy-usage")?.handler("", h.mockCtx);
+  assert.equal(calls, 2);
+  const before = h.statuses.length;
+  finish();
+  await h.emit("agent_settled", {});
+  assert.equal(h.statuses.length, before);
+  await h.emit("session_shutdown", {});
+});
 
-  ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+test("usage completion ignores a stale context even before shutdown", async () => {
+  let finish!: () => void;
+  const h = usageHarness(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ groups: [] });
+      }),
+  );
+  await h.emit("session_start", {});
+  const before = h.statuses.length;
+  h.setInvalidated(true);
+  finish();
+  await h.emit("agent_settled", {});
+  assert.equal(h.statuses.length, before);
+  await h.emit("session_shutdown", {});
+});
 
-  try {
-    await h.emit("session_start", {});
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(fetchCalls, 1);
-
-    await h.emit("agent_settled", {});
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(fetchCalls, 1);
-
-    shouldFail = false;
-    await h.commands.get("agy-usage")?.handler("", h.mockCtx);
-    assert.equal(fetchCalls, 2);
-
-    await h.emit("agent_settled", {});
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(fetchCalls, 2);
-  } finally {
-    await h.emit("session_shutdown", {});
-  }
+test("usage failures back off; /agy-usage retries immediately and caches success", async () => {
+  let calls = 0;
+  const h = usageHarness(async () => {
+    if (++calls === 1) throw new Error("Please sign in to view account usage.");
+    return { groups: [] };
+  });
+  await h.emit("session_start", {});
+  await h.emit("agent_settled", {});
+  assert.equal(calls, 1);
+  await h.commands.get("agy-usage")?.handler("", h.mockCtx);
+  await h.emit("agent_settled", {});
+  assert.equal(calls, 2);
+  assert.deepEqual(h.notifications, []);
+  await h.emit("session_shutdown", {});
 });
 
 test("background warmup cancels on shutdown and session_shutdown awaits in-flight model_select dispose", async () => {

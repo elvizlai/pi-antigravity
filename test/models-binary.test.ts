@@ -61,59 +61,61 @@ test("parseAgyVersion and checkAgyBinary enforce >= 1.5.28 and cache per binary 
     assert.equal(info1.version, "1.5.28");
     assert.equal(info2.version, "1.5.28");
     assert.equal(runs, 1);
+    await assert.rejects(checkAgyBinary({ binaryPath: fakeBin, signal: AbortSignal.abort() }), {
+      name: "AbortError",
+    });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     resetAgyBinaryCache();
   }
 });
 
-test("checkAgyBinary coalesces concurrent probes and isolates caller abort", async () => {
+test("version checks isolate cancellation and never reuse a pending probe after upgrade", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-upgrade-"));
+  t.after(() => {
+    resetAgyBinaryCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const binaryPath = path.join(dir, "agy");
+  fs.writeFileSync(binaryPath, "old");
+  const abort = new AbortController();
+  let finish!: (output: string) => void;
+  let calls = 0;
+  const runner = async () => {
+    if (++calls > 1) return "1.5.30";
+    return new Promise<string>((resolve) => {
+      finish = resolve;
+      queueMicrotask(() => abort.abort());
+    });
+  };
+  await assert.rejects(checkAgyBinary({ binaryPath, runner, signal: abort.signal }), {
+    name: "AbortError",
+  });
+  const old = checkAgyBinary({ binaryPath, runner });
+  finish("1.5.28");
+  assert.equal((await old).version, "1.5.28");
+  assert.equal(calls, 1);
+
   resetAgyBinaryCache();
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-coalesce-"));
-  const counterFile = path.join(tmpDir, "count.txt");
-  const fakeBin = path.join(tmpDir, "agy");
-  fs.writeFileSync(
-    fakeBin,
-    `#!/usr/bin/env node
-const fs = require("node:fs");
-const countPath = ${JSON.stringify(counterFile)};
-const prev = fs.existsSync(countPath) ? Number(fs.readFileSync(countPath, "utf8")) : 0;
-fs.writeFileSync(countPath, String(prev + 1));
-setTimeout(() => console.log("agy 1.5.28"), 40);
-`,
-    { mode: 0o755 },
-  );
-
-  try {
-    const abort1 = new AbortController();
-    const p1 = checkAgyBinary({ binaryPath: fakeBin, signal: abort1.signal });
-    const p2 = checkAgyBinary({ binaryPath: fakeBin });
-    abort1.abort();
-
-    await assert.rejects(
-      () => p1,
-      (err: unknown) => err instanceof Error && err.name === "AbortError",
-    );
-    const info2 = await p2;
-    assert.equal(info2.version, "1.5.28");
-    assert.equal(fs.readFileSync(counterFile, "utf8"), "1");
-
-    // When a sole waiter aborts, a fresh caller immediately starts a clean probe instead of receiving AbortError.
-    resetAgyBinaryCache();
-    const abort2 = new AbortController();
-    const p3 = checkAgyBinary({ binaryPath: fakeBin, signal: abort2.signal });
-    abort2.abort();
-    await assert.rejects(
-      () => p3,
-      (err: unknown) => err instanceof Error && err.name === "AbortError",
-    );
-    const info3 = await checkAgyBinary({ binaryPath: fakeBin });
-    assert.equal(info3.version, "1.5.28");
-    assert.equal(fs.readFileSync(counterFile, "utf8"), "2");
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    resetAgyBinaryCache();
-  }
+  let started!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const pending = checkAgyBinary({
+    binaryPath,
+    runner: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+        started();
+      }),
+  });
+  await ready;
+  fs.writeFileSync(binaryPath, "upgraded");
+  assert.equal((await checkAgyBinary({ binaryPath, runner })).version, "1.5.30");
+  finish("1.5.28");
+  await pending;
+  assert.equal((await checkAgyBinary({ binaryPath, runner })).version, "1.5.30");
+  assert.equal(calls, 2);
 });
 
 test("model parsing, fallback merge, effort stripping, and config planning", () => {

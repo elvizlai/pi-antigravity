@@ -82,19 +82,14 @@ export interface AgyBinaryInfo {
   version: string;
 }
 
-type VersionRunner = (binary: string, signal?: AbortSignal) => Promise<string>;
-
-const verifiedCache = new Map<string, { fingerprint: string; info: AgyBinaryInfo }>();
-const inFlightChecks = new Map<string, Promise<AgyBinaryInfo>>();
+const versionChecks = new Map<string, { fingerprint: string; result: Promise<AgyBinaryInfo> }>();
 
 export function resetAgyBinaryCache(): void {
-  verifiedCache.clear();
-  inFlightChecks.clear();
+  versionChecks.clear();
 }
 
-async function defaultVersionRunner(binary: string, signal?: AbortSignal): Promise<string> {
+async function defaultVersionRunner(binary: string): Promise<string> {
   const res = await execAgyCommand(binary, ["--version"], {
-    signal,
     timeoutMs: AGY_PROBE_TIMEOUT_MS,
     abortMessage: "Antigravity version probe aborted.",
     timeoutMessage: `Timed out waiting for \`${binary} --version\` after ${AGY_PROBE_TIMEOUT_MS}ms.`,
@@ -110,7 +105,7 @@ async function defaultVersionRunner(binary: string, signal?: AbortSignal): Promi
 async function binaryFingerprint(binary: string): Promise<string> {
   try {
     const st = await fs.stat(binary);
-    return `${st.size}:${Math.trunc(st.mtimeMs)}`;
+    return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
   } catch {
     return "unknown";
   }
@@ -120,18 +115,17 @@ async function binaryFingerprint(binary: string): Promise<string> {
 export async function checkAgyBinary(options?: {
   binaryPath?: string;
   signal?: AbortSignal;
-  runner?: VersionRunner;
+  runner?: typeof defaultVersionRunner;
 }): Promise<AgyBinaryInfo> {
+  const { signal, runner = defaultVersionRunner } = options ?? {};
+  const aborted = () => makeAbortError("Antigravity version probe aborted.");
+  if (signal?.aborted) throw aborted();
   const binary = getAgyBinary(options?.binaryPath);
   const fingerprint = await binaryFingerprint(binary);
-  const cached = verifiedCache.get(binary);
-  if (cached && cached.fingerprint === fingerprint) {
-    return cached.info;
-  }
+  if (signal?.aborted) throw aborted();
 
-  const runProbe = async (probeSignal?: AbortSignal): Promise<AgyBinaryInfo> => {
-    const runVersion = options?.runner ?? defaultVersionRunner;
-    const output = await runVersion(binary, probeSignal);
+  async function probe(): Promise<AgyBinaryInfo> {
+    const output = await runner(binary);
     const version = parseAgyVersion(output);
     if (!version) {
       throw new AgyCompatibilityError(
@@ -146,48 +140,26 @@ export async function checkAgyBinary(options?: {
       );
     }
 
-    const info: AgyBinaryInfo = { binary, version };
-    verifiedCache.set(binary, { fingerprint, info });
-    return info;
-  };
-
-  if (options?.runner) {
-    return runProbe(options.signal);
-  }
-  if (options?.signal?.aborted) {
-    throw makeAbortError("Antigravity version probe aborted.");
+    return { binary, version };
   }
 
-  let promise = inFlightChecks.get(binary);
-  if (!promise) {
-    promise = runProbe().finally(() => {
-      if (inFlightChecks.get(binary) === promise) {
-        inFlightChecks.delete(binary);
-      }
+  // Share both pending and successful probes, never a failure or a caller's cancellation.
+  let check = versionChecks.get(binary);
+  if (check?.fingerprint !== fingerprint) {
+    const result = probe().catch((error) => {
+      if (versionChecks.get(binary)?.result === result) versionChecks.delete(binary);
+      throw error;
     });
-    inFlightChecks.set(binary, promise);
+    check = { fingerprint, result };
+    versionChecks.set(binary, check);
   }
 
-  const signal = options?.signal;
-  if (!signal) {
-    return promise;
-  }
-
+  const { result } = check;
+  if (!signal) return result;
   return new Promise<AgyBinaryInfo>((resolve, reject) => {
-    const onCallerAbort = () => {
-      reject(makeAbortError("Antigravity version probe aborted."));
-    };
-    signal.addEventListener("abort", onCallerAbort, { once: true });
-    promise.then(
-      (info) => {
-        signal.removeEventListener("abort", onCallerAbort);
-        resolve(info);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onCallerAbort);
-        reject(err);
-      },
-    );
+    const onAbort = () => reject(aborted());
+    signal.addEventListener("abort", onAbort, { once: true });
+    result.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
 

@@ -188,7 +188,7 @@ export function createAntigravityExtension(
     let pendingCloneFork: { piSessionId: string; source: AgyForkSource } | undefined;
     let runtime: AgyRuntime | undefined;
     let usageReport: AgyUsageReport | undefined;
-    let usageFetchInFlight = false;
+    let usageRequest: { signal: AbortSignal } | undefined;
     let nextUsageFetchAt = 0;
     let usageFailureCount = 0;
     let privateSkills: SkillLite[] = [];
@@ -269,39 +269,44 @@ export function createAntigravityExtension(
       }
     };
 
-    const refreshUsageSummary = async (ctx: ExtensionContext | undefined, force = false) => {
-      const signal = lifecycleAbort.signal;
-      if (signal.aborted || !ctx) return;
+    // A manual refresh supersedes background work. Only the latest live request
+    // may update the footer or its retry deadline.
+    const loadUsage = async (signal = lifecycleAbort.signal) => {
+      const request = { signal };
+      usageRequest = request;
       try {
-        if (!ctx.hasUI || ctx.model?.provider !== PROVIDER_ID) return;
-      } catch (error) {
-        if (isStaleExtensionContextError(error)) return;
-        throw error;
-      }
-      if (usageFetchInFlight || (!force && Date.now() < nextUsageFetchAt)) return;
-      usageFetchInFlight = true;
-      try {
-        usageReport = await fetchUsage({ signal });
-        if (!signal.aborted) {
+        const report = await fetchUsage({ signal });
+        if (!signal.aborted && usageRequest === request) {
+          usageReport = report;
           usageFailureCount = 0;
           nextUsageFetchAt = Date.now() + USAGE_SUMMARY_TTL_MS;
+          updateStatus(activeCtx);
         }
-      } catch {
-        if (!signal.aborted) {
-          usageFailureCount += 1;
+        return report;
+      } catch (error) {
+        if (!signal.aborted && usageRequest === request) {
           nextUsageFetchAt =
             Date.now() +
             computeUsageErrorBackoffMs(
-              usageFailureCount,
+              ++usageFailureCount,
               USAGE_ERROR_BACKOFF_MS,
               USAGE_MAX_ERROR_BACKOFF_MS,
             );
         }
+        throw error;
       } finally {
-        usageFetchInFlight = false;
+        if (usageRequest === request) usageRequest = undefined;
       }
-      if (signal.aborted) return;
-      updateStatus(activeCtx);
+    };
+
+    const refreshUsageSummary = (ctx: ExtensionContext | undefined, force = false) => {
+      if (isShutdown() || (usageRequest && !usageRequest.signal.aborted)) return;
+      if (!force && Date.now() < nextUsageFetchAt) return;
+      try {
+        if (ctx?.hasUI && ctx.model?.provider === PROVIDER_ID) void loadUsage().catch(() => {});
+      } catch (error) {
+        if (!isStaleExtensionContextError(error)) throw error;
+      }
     };
 
     const syncWrapperTool = (ctx: ExtensionContext) => {
@@ -541,9 +546,13 @@ export function createAntigravityExtension(
           notify(ctx, `Invalid tool mode "${action.raw}". Use: pi | agy`, "warning");
           return;
         }
+        if (!ctx.isIdle()) {
+          notify(ctx, "Wait for Pi to finish before switching Antigravity tools.", "warning");
+          return;
+        }
+        saveAgySettings({ toolMode: action.mode });
         toolMode = action.mode;
         runtime?.abortWarmup();
-        saveAgySettings({ toolMode });
         bridge.refreshTools();
         if (toolMode !== "pi") {
           const signal = lifecycleAbort.signal;
@@ -588,6 +597,14 @@ export function createAntigravityExtension(
       description: "Reset the active Antigravity ACP conversation",
       async handler(_args, ctx) {
         const signal = lifecycleAbort.signal;
+        if (!ctx.isIdle()) {
+          notify(
+            ctx,
+            "Wait for Pi to finish before resetting the Antigravity conversation.",
+            "warning",
+          );
+          return;
+        }
         await runtime?.resetConversation();
         if (signal.aborted) return;
         pendingState = undefined;
@@ -686,20 +703,7 @@ export function createAntigravityExtension(
           notify(ctx, "Usage: /agy-usage", "warning");
           return;
         }
-        const signal = lifecycleAbort.signal;
-        await openAgyUsagePicker(
-          ctx,
-          async (pickerSignal) => {
-            const report = await fetchUsage({ signal: pickerSignal });
-            if (isShutdown() || pickerSignal?.aborted) return report;
-            usageReport = report;
-            usageFailureCount = 0;
-            nextUsageFetchAt = Date.now() + USAGE_SUMMARY_TTL_MS;
-            updateStatus(ctx);
-            return report;
-          },
-          signal,
-        );
+        await openAgyUsagePicker(ctx, loadUsage, lifecycleAbort.signal);
       },
     });
 
@@ -746,7 +750,7 @@ export function createAntigravityExtension(
       bridge.refreshTools();
       updateStatus(ctx);
       if (ctx.model?.provider === PROVIDER_ID) {
-        void refreshUsageSummary(ctx).catch(() => {});
+        refreshUsageSummary(ctx);
         if (event.reason === "fork") {
           const piSessionId = ctx.sessionManager.getSessionId();
           const source = await resolveForkableParentAgyConversation({
@@ -771,7 +775,7 @@ export function createAntigravityExtension(
       syncWrapperTool(ctx);
       updateStatus(ctx);
       if (ctx.model?.provider === PROVIDER_ID) {
-        void refreshUsageSummary(ctx).catch(() => {});
+        refreshUsageSummary(ctx);
         triggerBackgroundWarmup(ctx);
       } else if (runtime) {
         const prev = runtime;
@@ -909,14 +913,7 @@ export function createAntigravityExtension(
     });
 
     pi.on("agent_settled", () => {
-      if (isShutdown() || !activeCtx) return;
-      try {
-        if (activeCtx.model?.provider === PROVIDER_ID) {
-          void refreshUsageSummary(activeCtx, Boolean(runtime?.lastQuotaError)).catch(() => {});
-        }
-      } catch (error) {
-        if (!isStaleExtensionContextError(error)) throw error;
-      }
+      refreshUsageSummary(activeCtx, Boolean(runtime?.lastQuotaError));
     });
 
     pi.on("session_shutdown", async () => {
