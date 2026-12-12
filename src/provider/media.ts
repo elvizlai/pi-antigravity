@@ -301,6 +301,57 @@ async function readHandleBounded(
   return chunks.length === 1 && chunks[0] ? chunks[0] : Buffer.concat(chunks);
 }
 
+async function openAndSniffMedia(
+  rawPath: string,
+  cwd: string,
+  options?: { firstText?: string; minBytes?: number },
+): Promise<
+  | {
+      handle: FileHandle;
+      resolvedPath: string;
+      size: number;
+      detected: { mimeType: string; kind: Exclude<BridgedMediaKind, "image"> };
+    }
+  | undefined
+> {
+  if (!isCandidateMediaRead(rawPath, options?.firstText)) {
+    return undefined;
+  }
+
+  const opened = await openLocalReadTarget(rawPath, cwd);
+  if (!opened) return undefined;
+
+  const { handle, resolvedPath } = opened;
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile() || stats.size < (options?.minBytes ?? 1)) {
+      await handle.close().catch(() => {});
+      return undefined;
+    }
+
+    const header = Buffer.allocUnsafe(Math.min(HEADER_SNIFF_BYTES, stats.size));
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead <= 0) {
+      await handle.close().catch(() => {});
+      return undefined;
+    }
+
+    const detected = detectMediaFromHeader(
+      header.subarray(0, bytesRead),
+      path.extname(resolvedPath).toLowerCase(),
+    );
+    if (!detected) {
+      await handle.close().catch(() => {});
+      return undefined;
+    }
+
+    return { handle, resolvedPath, size: stats.size, detected };
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
+  }
+}
+
 /**
  * Pre-flight check for `tool_call` before Pi's `read` tool executes: rejects
  * verified PDF/audio/video files above the ACP 20 MB ceiling without streaming
@@ -311,34 +362,13 @@ export async function probeOversizedReadMedia(
   cwd: string,
   options?: { maxItemBytes?: number },
 ): Promise<string | undefined> {
-  if (!isCandidateMediaRead(rawPath)) {
-    return undefined;
-  }
-
-  const opened = await openLocalReadTarget(rawPath, cwd);
-  if (!opened) return undefined;
-
-  const { handle, resolvedPath } = opened;
+  const maxItemBytes = options?.maxItemBytes ?? MAX_ACP_INLINE_MEDIA_ITEM_BYTES;
+  const sniffed = await openAndSniffMedia(rawPath, cwd, { minBytes: maxItemBytes + 1 });
+  if (!sniffed) return undefined;
   try {
-    const stats = await handle.stat();
-    const maxItemBytes = options?.maxItemBytes ?? MAX_ACP_INLINE_MEDIA_ITEM_BYTES;
-    if (!stats.isFile() || stats.size <= maxItemBytes) {
-      return undefined;
-    }
-
-    const header = Buffer.allocUnsafe(Math.min(HEADER_SNIFF_BYTES, stats.size));
-    const { bytesRead } = await handle.read(header, 0, header.length, 0);
-    if (bytesRead <= 0) return undefined;
-
-    const detected = detectMediaFromHeader(
-      header.subarray(0, bytesRead),
-      path.extname(resolvedPath).toLowerCase(),
-    );
-    if (!detected) return undefined;
-
-    return formatMediaSummary(detected.kind, detected.mimeType, stats.size, true);
+    return formatMediaSummary(sniffed.detected.kind, sniffed.detected.mimeType, sniffed.size, true);
   } finally {
-    await handle.close().catch(() => {});
+    await sniffed.handle.close().catch(() => {});
   }
 }
 
@@ -351,36 +381,19 @@ export async function loadReadToolMedia(
   cwd: string,
   options?: { firstText?: string; maxItemBytes?: number },
 ): Promise<LoadedReadMediaResult | undefined> {
-  if (!isCandidateMediaRead(rawPath, options?.firstText)) {
-    return undefined;
-  }
+  const sniffed = await openAndSniffMedia(rawPath, cwd, { firstText: options?.firstText });
+  if (!sniffed) return undefined;
 
-  const opened = await openLocalReadTarget(rawPath, cwd);
-  if (!opened) return undefined;
-
-  const { handle, resolvedPath } = opened;
+  const { handle, resolvedPath, size, detected } = sniffed;
   try {
-    const stats = await handle.stat();
-    if (!stats.isFile() || stats.size <= 0) return undefined;
-
-    const header = Buffer.allocUnsafe(Math.min(HEADER_SNIFF_BYTES, stats.size));
-    const { bytesRead } = await handle.read(header, 0, header.length, 0);
-    if (bytesRead <= 0) return undefined;
-
-    const detected = detectMediaFromHeader(
-      header.subarray(0, bytesRead),
-      path.extname(resolvedPath).toLowerCase(),
-    );
-    if (!detected) return undefined;
-
     const maxItemBytes = options?.maxItemBytes ?? MAX_ACP_INLINE_MEDIA_ITEM_BYTES;
-    if (stats.size > maxItemBytes) {
+    if (size > maxItemBytes) {
       return {
         status: "oversized",
         mimeType: detected.mimeType,
-        byteLength: stats.size,
+        byteLength: size,
         kind: detected.kind,
-        summary: formatMediaSummary(detected.kind, detected.mimeType, stats.size, true),
+        summary: formatMediaSummary(detected.kind, detected.mimeType, size, true),
       };
     }
 

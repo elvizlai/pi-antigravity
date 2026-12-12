@@ -185,6 +185,7 @@ export function createAntigravityExtension(
     const replayStore = new AgyReplayStore();
     let activeCtx: ExtensionContext | undefined;
     let pendingState: AgyConversationState | undefined;
+    let pendingCloneFork: { piSessionId: string; source: AgyForkSource } | undefined;
     let runtime: AgyRuntime | undefined;
     let usageReport: AgyUsageReport | undefined;
     let usageFetchInFlight = false;
@@ -348,6 +349,7 @@ export function createAntigravityExtension(
         ensureBridge: () => ensureBridgeStarted((msg) => notify(activeCtx, msg, "warning")),
         onPersistedState: (state) => {
           pendingState = state;
+          pendingCloneFork = undefined;
         },
         onWorkingStatus: (message) => setWorkingMessage(activeCtx, message),
       });
@@ -410,6 +412,12 @@ export function createAntigravityExtension(
           (!isShutdown() ? activeCtx?.sessionManager.getBranch() : undefined) ?? [],
         getAllEntries: () =>
           (!isShutdown() ? activeCtx?.sessionManager.getEntries() : undefined) ?? [],
+        getPendingForkSource: () =>
+          !isShutdown() &&
+          activeCtx &&
+          pendingCloneFork?.piSessionId === activeCtx.sessionManager.getSessionId()
+            ? pendingCloneFork.source
+            : undefined,
         requireMatchingSessionId: () => !isShutdown() && activeCtx !== undefined,
         getExecutionMode: () => executionMode,
         getMainToolNames: () => (isShutdown() ? [] : pi.getAllTools().map((t) => t.name)),
@@ -583,6 +591,7 @@ export function createAntigravityExtension(
         await runtime?.resetConversation();
         if (signal.aborted) return;
         pendingState = undefined;
+        pendingCloneFork = undefined;
         pi.appendEntry(AGY_STATE_ENTRY_TYPE, {
           version: 1,
           kind: "reset",
@@ -694,14 +703,11 @@ export function createAntigravityExtension(
       },
     });
 
-    const triggerBackgroundWarmup = (
-      ctx: ExtensionContext,
-      fork?: { piSessionId: string; source: AgyForkSource },
-    ) => {
+    const triggerBackgroundWarmup = (ctx: ExtensionContext) => {
       const signal = lifecycleAbort.signal;
       if (signal.aborted) return;
       try {
-        if ((!ctx.hasUI && !fork) || ctx.model?.provider !== PROVIDER_ID) return;
+        if (!ctx.hasUI || ctx.model?.provider !== PROVIDER_ID) return;
       } catch (error) {
         if (isStaleExtensionContextError(error)) return;
         throw error;
@@ -716,31 +722,7 @@ export function createAntigravityExtension(
           if (!ready || signal.aborted) return;
         }
         if (signal.aborted) return;
-        await getRuntime().warmupClient({
-          signal,
-          ...(fork
-            ? {
-                fork: {
-                  piSessionId: fork.piSessionId,
-                  source: fork.source,
-                  onForked: (state) => {
-                    if (signal.aborted || !activeCtx) return;
-                    try {
-                      if (
-                        activeCtx.model?.provider !== PROVIDER_ID ||
-                        activeCtx.sessionManager.getSessionId() !== state.sessionId
-                      ) {
-                        return;
-                      }
-                      pi.appendEntry(AGY_STATE_ENTRY_TYPE, state);
-                    } catch (error) {
-                      if (!isStaleExtensionContextError(error)) throw error;
-                    }
-                  },
-                },
-              }
-            : {}),
-        });
+        await getRuntime().warmupClient({ signal });
       })().catch(() => {});
     };
 
@@ -752,6 +734,7 @@ export function createAntigravityExtension(
       const signal = lifecycleAbort.signal;
       activeCtx = ctx;
       pendingState = undefined;
+      pendingCloneFork = undefined;
       void sweepDeadPiToolsAgents();
       if (runtime) {
         const prev = runtime;
@@ -764,7 +747,6 @@ export function createAntigravityExtension(
       updateStatus(ctx);
       if (ctx.model?.provider === PROVIDER_ID) {
         void refreshUsageSummary(ctx).catch(() => {});
-        let forkInfo: { piSessionId: string; source: AgyForkSource } | undefined;
         if (event.reason === "fork") {
           const piSessionId = ctx.sessionManager.getSessionId();
           const source = await resolveForkableParentAgyConversation({
@@ -776,10 +758,10 @@ export function createAntigravityExtension(
           });
           if (signal.aborted) return;
           if (source) {
-            forkInfo = { piSessionId, source };
+            pendingCloneFork = { piSessionId, source };
           }
         }
-        triggerBackgroundWarmup(ctx, forkInfo);
+        triggerBackgroundWarmup(ctx);
       }
     });
 
@@ -802,6 +784,7 @@ export function createAntigravityExtension(
       const signal = lifecycleAbort.signal;
       activeCtx = ctx;
       pendingState = undefined;
+      pendingCloneFork = undefined;
       await runtime?.invalidateConversation();
       if (signal.aborted) return;
       syncWrapperTool(ctx);
@@ -812,6 +795,7 @@ export function createAntigravityExtension(
       const signal = lifecycleAbort.signal;
       activeCtx = ctx;
       pendingState = undefined;
+      pendingCloneFork = undefined;
       await runtime?.invalidateConversation();
       if (signal.aborted) return;
       updateStatus(ctx);
@@ -826,6 +810,7 @@ export function createAntigravityExtension(
         ctx.cwd,
       );
       if (ctx.model?.provider !== PROVIDER_ID) {
+        pendingCloneFork = undefined;
         return;
       }
       if (toolMode === "pi") {
@@ -938,6 +923,7 @@ export function createAntigravityExtension(
       lifecycleAbort.abort();
       activeCtx = undefined;
       pendingState = undefined;
+      pendingCloneFork = undefined;
       const currentRuntime = runtime;
       runtime = undefined;
       bridge.cancelPendingCalls(

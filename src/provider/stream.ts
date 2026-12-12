@@ -25,7 +25,7 @@ import {
   extractTrailingUserPrompt,
 } from "./prompt.ts";
 import type { AgyRuntime } from "./runtime.ts";
-import type { SessionEntryLike } from "./state.ts";
+import type { AgyForkSource, SessionEntryLike } from "./state.ts";
 import type { AgyReplayStore } from "./turn.ts";
 
 export interface AgyStreamPayload {
@@ -41,6 +41,7 @@ export interface AgyStreamDeps {
   getSessionId: () => string;
   getBranchEntries: () => readonly SessionEntryLike[];
   getAllEntries?: () => readonly SessionEntryLike[];
+  getPendingForkSource?: () => AgyForkSource | undefined;
   requireMatchingSessionId?: () => boolean;
   getExecutionMode?: () => AgyExecutionMode;
   getMainToolNames?: () => readonly string[];
@@ -308,6 +309,7 @@ export function createAntigravityStreamSimple(
                 allEntries: deps.getAllEntries?.(),
                 getBranchEntries: deps.getBranchEntries,
                 getAllEntries: deps.getAllEntries,
+                forkSource: deps.getPendingForkSource?.(),
                 env: options?.env,
                 timeoutMs: options?.timeoutMs,
                 signal: options?.signal,

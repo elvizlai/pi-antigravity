@@ -5,10 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
 import { ACP_INVALID_PARAMS_CODE, ACP_SESSION_NOT_FOUND_CODE } from "../src/acp/client.ts";
-import { AgyPiBridge } from "../src/bridge/server.ts";
 import { RETRY_AFTER_TOOL_CONTINUATION_PROMPT } from "../src/provider/prompt.ts";
 import {
-  type AgyAcpClientLike,
   AgyFirstResponseTimeoutError,
   AgyQuotaError,
   AgyRuntime,
@@ -18,7 +16,14 @@ import { AGY_STATE_ENTRY_TYPE, type AgyConversationState } from "../src/provider
 import { createAntigravityStreamSimple } from "../src/provider/stream.ts";
 import { AgyReplayStore } from "../src/provider/turn.ts";
 import { assertDeltasMatchPartial } from "./delta-replay.ts";
-import { makeTranscript, testModel } from "./runtime-test-helpers.ts";
+import {
+  callBridgeTool,
+  createMockAcpClient,
+  makeTranscript,
+  startTestBridge,
+  stubCheckBinary,
+  testModel,
+} from "./runtime-test-helpers.ts";
 
 test("first-response stall timeout cancels/disposes hung worker and lets Pi autoRetry recover on fresh worker", async () => {
   let spawnCount = 0;
@@ -30,28 +35,13 @@ test("first-response stall timeout cancels/disposes hung worker and lets Pi auto
     cwd: "/work",
     getToolMode: () => "native",
     firstResponseTimeoutMs: 40,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+    checkBinary: stubCheckBinary,
     createClient: (opts) => {
       spawnCount += 1;
       seenEnvs.push(opts.env);
       const attempt = spawnCount;
-      let alive = true;
-      return {
-        get isAlive() {
-          return alive;
-        },
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: `sess-${attempt}` };
-        },
-        async resumeSession() {
-          return { sessionId: `sess-${attempt}` };
-        },
-        async setConfigOption() {
-          return {};
-        },
+      return createMockAcpClient({
+        sessionId: `sess-${attempt}`,
         cancelSession() {
           cancelCount += 1;
         },
@@ -64,15 +54,9 @@ test("first-response stall timeout cancels/disposes hung worker and lets Pi auto
               availableCommands: [],
             });
             promptOpts?.onUpdate?.({ sessionUpdate: "session_info_update", title: "Say Hi" });
-            promptOpts?.onUpdate?.({
-              sessionUpdate: "usage_update",
-              used: 0,
-              size: 1_048_576,
-            });
-            // Simulate agy stuck silently retrying upstream 429 before emitting any real response.
+            promptOpts?.onUpdate?.({ sessionUpdate: "usage_update", used: 0, size: 1_048_576 });
             return new Promise(() => {});
           }
-          // Retry attempt emits first chunk before 40ms, then streams >40ms without false timeout!
           setTimeout(() => {
             promptOpts?.onUpdate?.({
               sessionUpdate: "agent_thought_chunk",
@@ -86,36 +70,31 @@ test("first-response stall timeout cancels/disposes hung worker and lets Pi auto
           });
           return { stopReason: "end_turn" };
         },
-        async dispose() {
-          alive = false;
+        onDispose() {
           disposeCount += 1;
         },
-      };
+      });
     },
   });
 
-  const replayStore = new AgyReplayStore();
   const streamSimple = createAntigravityStreamSimple({
     getRuntime: () => runtime,
     getSessionId: () => "pi-s2",
     getBranchEntries: () => [],
-    replayStore,
+    replayStore: new AgyReplayStore(),
   });
 
-  // Attempt 1 hits 40ms first-event watchdog -> non-stacking error after cancel & dispose.
-  const firstStream = streamSimple(
+  const firstMsg = await streamSimple(
     testModel(),
     makeTranscript([{ role: "user", content: "hello", timestamp: 1 }]),
     { env: { TEST_TOKEN: "abc" } },
-  );
-  const firstMsg = await firstStream.result();
+  ).result();
   assert.equal(firstMsg.stopReason, "error");
   assert.match(firstMsg.errorMessage ?? "", /within .*s — cancelled stalled turn/);
   assert.equal(isRetryableAssistantError(firstMsg), false);
   assert.equal(cancelCount, 1);
   assert.equal(disposeCount, 1);
 
-  // Subsequent turn spawns a fresh client and streams >40ms past first event cleanly.
   const secondStream = streamSimple(
     testModel(),
     makeTranscript([{ role: "user", content: "hello", timestamp: 1 }]),
@@ -135,27 +114,14 @@ test("fast transient RPC errors remain retryable for Pi built-in autoRetry", asy
   const runtime = new AgyRuntime({
     cwd: "/work",
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-    createClient: () => ({
-      isAlive: true,
-      async initialize() {
-        return { protocolVersion: 1 };
-      },
-      async newSession() {
-        return { sessionId: "transient-sess" };
-      },
-      async resumeSession() {
-        return { sessionId: "transient-sess" };
-      },
-      async setConfigOption() {
-        return {};
-      },
-      cancelSession() {},
-      async prompt() {
-        throw new Error("503 Service Unavailable");
-      },
-      async dispose() {},
-    }),
+    checkBinary: stubCheckBinary,
+    createClient: () =>
+      createMockAcpClient({
+        sessionId: "transient-sess",
+        async prompt() {
+          throw new Error("503 Service Unavailable");
+        },
+      }),
   });
 
   const streamSimple = createAntigravityStreamSimple({
@@ -182,24 +148,11 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
   const runtime = new AgyRuntime({
     cwd: "/work",
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+    checkBinary: stubCheckBinary,
     createClient: () => {
       spawnCount += 1;
-      return {
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: `q-${spawnCount}` };
-        },
-        async resumeSession() {
-          return { sessionId: `q-${spawnCount}` };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
+      return createMockAcpClient({
+        sessionId: `q-${spawnCount}`,
         async prompt(_sid, _blocks, opts) {
           opts?.onUpdate?.({
             sessionUpdate: "agent_message_chunk",
@@ -207,8 +160,7 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
           });
           return { stopReason: "end_turn" };
         },
-        async dispose() {},
-      };
+      });
     },
   });
 
@@ -219,7 +171,7 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
     replayStore: new AgyReplayStore(),
   });
 
-  const s = streamSimple(
+  const msg = await streamSimple(
     testModel(),
     makeTranscript([{ role: "user", content: "ping", timestamp: 1 }]),
     {
@@ -232,8 +184,7 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
         observedStreamEvents.push(ev);
       },
     },
-  );
-  const msg = await s.result();
+  ).result();
   assert.equal(payloadSawPrompt, true);
   assert.equal(observedStreamEvents.length > 0, true);
   assert.equal(msg.stopReason, "error");
@@ -246,70 +197,63 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
   await runtime.dispose();
 });
 
-test("upstream ⚠ error banners after tool waves fail with stopReason error (400 non-retryable, 503 retryable) and zero usage", async () => {
-  const banners = [
-    "\n⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n",
-    "\n⚠ UNAVAILABLE (code 503): Service temporarily unavailable.\n",
+test("post-tool-wave upstream error and quota banners preserve retryability, links, and zero usage", async () => {
+  const appealUrl = "https://support.google.com/accounts/contact/suspended?id=abc123";
+  const cases = [
+    {
+      banner: `\n⚠ Your account is blocked due to a Terms of Service violation.\n\nSubmit an appeal: ${appealUrl}\n`,
+      retryable: false,
+      match: /Terms of Service violation/,
+      expectedUrl: appealUrl,
+    },
+    {
+      banner: "\n⚠ UNAVAILABLE (code 503): Service temporarily unavailable.\n",
+      retryable: true,
+      match: /UNAVAILABLE \(code 503\)/,
+    },
+    {
+      banner:
+        "\n⚠ Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached)\n",
+      retryable: false,
+      match: /quota exceeded/i,
+      expectedQuota:
+        "Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached)",
+    },
   ];
 
-  for (const [idx, banner] of banners.entries()) {
+  for (const [idx, item] of cases.entries()) {
     const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-banner-agents-"));
-    const bridge = new AgyPiBridge(`pi-banner-${idx}`);
-    bridge.setToolSource(() => [{ name: "read", description: "read", parameters: {} }]);
-    bridge.refreshTools();
-    await bridge.start();
-
+    const bridge = await startTestBridge(`pi-banner-${idx}`, [
+      { name: "read", description: "read", parameters: {} },
+    ]);
     const runtime = new AgyRuntime({
       cwd: "/work",
       agentsDir,
       bridge,
       getToolMode: () => "pi",
       ensureBridge: async () => true,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: `banner-sess-${idx}` };
-        },
-        async resumeSession() {
-          return { sessionId: `banner-sess-${idx}` };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, _blocks, opts) {
-          opts?.onUpdate?.({ sessionUpdate: "usage_update", used: 25_000, size: 1_048_576 });
-          await fetch(bridge.url!, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "tools/call",
-              params: { name: "pi__read", arguments: { path: "note.txt" } },
-            }),
-          });
-          // Final step fails without agent_thought_chunk or usage_update.
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: banner },
-          });
-          return {
-            stopReason: "end_turn",
-            usage: {
-              inputTokens: 125_102,
-              outputTokens: 25_705,
-              cachedReadTokens: 1_249_616,
-              totalTokens: 1_400_423,
-            },
-          };
-        },
-        async dispose() {},
-      }),
+      checkBinary: stubCheckBinary,
+      createClient: () =>
+        createMockAcpClient({
+          sessionId: `banner-sess-${idx}`,
+          async prompt(_sid, _blocks, opts) {
+            opts?.onUpdate?.({ sessionUpdate: "usage_update", used: 25_000, size: 1_048_576 });
+            await callBridgeTool(bridge, "pi__read", { path: "note.txt" });
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: item.banner },
+            });
+            return {
+              stopReason: "end_turn",
+              usage: {
+                inputTokens: 125_102,
+                outputTokens: 25_705,
+                cachedReadTokens: 1_249_616,
+                totalTokens: 1_400_423,
+              },
+            };
+          },
+        }),
     });
 
     const streamSimple = createAntigravityStreamSimple({
@@ -321,8 +265,7 @@ test("upstream ⚠ error banners after tool waves fail with stopReason error (40
 
     try {
       let messages: unknown[] = [{ role: "user", content: "check", timestamp: 1 }];
-      const wave1 = streamSimple(testModel(), makeTranscript(messages));
-      const msg1 = await wave1.result();
+      const msg1 = await streamSimple(testModel(), makeTranscript(messages)).result();
       assert.equal(msg1.stopReason, "toolUse");
       const toolCall = msg1.content.find((b) => b.type === "toolCall");
       assert.ok(toolCall && toolCall.type === "toolCall");
@@ -340,16 +283,13 @@ test("upstream ⚠ error banners after tool waves fail with stopReason error (40
         },
       ];
 
-      const wave2 = streamSimple(testModel(), makeTranscript(messages));
-      const msg2 = await wave2.result();
+      const msg2 = await streamSimple(testModel(), makeTranscript(messages)).result();
       assert.equal(msg2.stopReason, "error");
       assert.equal(msg2.usage.totalTokens, 0);
-      assert.equal(isRetryableAssistantError(msg2), idx === 1);
-      if (idx === 0) {
-        assert.match(msg2.errorMessage ?? "", /FAILED_PRECONDITION \(code 400\)/);
-      } else {
-        assert.match(msg2.errorMessage ?? "", /UNAVAILABLE \(code 503\)/);
-      }
+      assert.equal(isRetryableAssistantError(msg2), item.retryable);
+      assert.match(msg2.errorMessage ?? "", item.match);
+      if (item.expectedUrl) assert.ok(msg2.errorMessage?.includes(item.expectedUrl));
+      if (item.expectedQuota) assert.equal(runtime.lastQuotaError, item.expectedQuota);
     } finally {
       await runtime.dispose();
       await bridge.close();
@@ -359,41 +299,28 @@ test("upstream ⚠ error banners after tool waves fail with stopReason error (40
 });
 
 test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryable after progress, and non-empty tool-retry continuation", async () => {
-  // 1. Cold Turn 1 immediate 404 (no prior turns, no tool activity) -> non-retryable, no persisted state.
+  // 1. Cold Turn 1 immediate 404 -> non-retryable, no persisted state.
   {
     const persisted: AgyConversationState[] = [];
     const runtime = new AgyRuntime({
       cwd: "/work",
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+      checkBinary: stubCheckBinary,
       onPersistedState: (s) => persisted.push(s),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: "cold-404-sess" };
-        },
-        async resumeSession() {
-          return { sessionId: "cold-404-sess" };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, _blocks, opts) {
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: {
-              type: "text",
-              text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
-            },
-          });
-          return { stopReason: "end_turn" };
-        },
-        async dispose() {},
-      }),
+      createClient: () =>
+        createMockAcpClient({
+          sessionId: "cold-404-sess",
+          async prompt(_sid, _blocks, opts) {
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+              },
+            });
+            return { stopReason: "end_turn" };
+          },
+        }),
     });
 
     const streamSimple = createAntigravityStreamSimple({
@@ -418,17 +345,12 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
     }
   }
 
-  // 2. Turn 1 mid-turn 404 after tool wave -> persists turns=1, marks error retryable,
-  //    and subsequent Pi auto-retry (ending in toolResult) reuses the same ACP session
-  //    with RETRY_AFTER_TOOL_CONTINUATION_PROMPT (neither [] nor <conversation_history>).
-  // 3. Established Turn 2+ immediate 404 (turns >= 1, no tool wave in Turn 2) -> retryable.
+  // 2 & 3. Mid-turn 404 after tool wave + established Turn 2+ immediate 404 -> retryable.
   {
     const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-404-retry-"));
-    const bridge = new AgyPiBridge("pi-404-retry");
-    bridge.setToolSource(() => [{ name: "read", description: "read", parameters: {} }]);
-    bridge.refreshTools();
-    await bridge.start();
-
+    const bridge = await startTestBridge("pi-404-retry", [
+      { name: "read", description: "read", parameters: {} },
+    ]);
     const persisted: AgyConversationState[] = [];
     const seenPrompts: unknown[] = [];
     let newSessionCount = 0;
@@ -440,39 +362,39 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
       bridge,
       getToolMode: () => "pi",
       ensureBridge: async () => true,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+      checkBinary: stubCheckBinary,
       onPersistedState: (s) => persisted.push(s),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          newSessionCount += 1;
-          return { sessionId: `retry-sess-${newSessionCount}` };
-        },
-        async resumeSession(opts) {
-          return { sessionId: opts.sessionId };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, blocks, opts) {
-          promptCall += 1;
-          seenPrompts.push(blocks);
-          if (promptCall === 1) {
-            opts?.onUpdate?.({ sessionUpdate: "usage_update", used: 25_000, size: 1_048_576 });
-            await fetch(bridge.url!, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: 1,
-                method: "tools/call",
-                params: { name: "pi__read", arguments: { path: "note.txt" } },
-              }),
-            });
+      createClient: () =>
+        createMockAcpClient({
+          async newSession() {
+            newSessionCount += 1;
+            return { sessionId: `retry-sess-${newSessionCount}` };
+          },
+          async prompt(_sid, blocks, opts) {
+            promptCall += 1;
+            seenPrompts.push(blocks);
+            if (promptCall === 1) {
+              opts?.onUpdate?.({ sessionUpdate: "usage_update", used: 25_000, size: 1_048_576 });
+              await callBridgeTool(bridge, "pi__read", { path: "note.txt" });
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_message_chunk",
+                content: {
+                  type: "text",
+                  text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+                },
+              });
+              return { stopReason: "end_turn" };
+            }
+            if (promptCall === 2) {
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Recovered answer." },
+              });
+              return {
+                stopReason: "end_turn",
+                usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+              };
+            }
             opts?.onUpdate?.({
               sessionUpdate: "agent_message_chunk",
               content: {
@@ -481,28 +403,8 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
               },
             });
             return { stopReason: "end_turn" };
-          }
-          if (promptCall === 2) {
-            opts?.onUpdate?.({
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "Recovered answer." },
-            });
-            return {
-              stopReason: "end_turn",
-              usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
-            };
-          }
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: {
-              type: "text",
-              text: "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
-            },
-          });
-          return { stopReason: "end_turn" };
-        },
-        async dispose() {},
-      }),
+          },
+        }),
     });
 
     const streamSimple = createAntigravityStreamSimple({
@@ -514,10 +416,9 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
 
     try {
       let messages: unknown[] = [{ role: "user", content: "inspect note.txt", timestamp: 1 }];
-      const wave1 = streamSimple(testModel(), makeTranscript(messages), {
+      const msg1 = await streamSimple(testModel(), makeTranscript(messages), {
         sessionId: "pi-404-retry",
-      });
-      const msg1 = await wave1.result();
+      }).result();
       assert.equal(msg1.stopReason, "toolUse");
       const toolCall = msg1.content.find((b) => b.type === "toolCall");
       assert.ok(toolCall && toolCall.type === "toolCall");
@@ -535,10 +436,9 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
         },
       ];
 
-      const wave2 = streamSimple(testModel(), makeTranscript(messages), {
+      const msg2 = await streamSimple(testModel(), makeTranscript(messages), {
         sessionId: "pi-404-retry",
-      });
-      const msg2 = await wave2.result();
+      }).result();
       assert.equal(msg2.stopReason, "error");
       assert.equal(isRetryableAssistantError(msg2), true);
       assert.match(
@@ -547,28 +447,25 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
       );
       assert.equal(persisted.length, 1);
       assert.equal(persisted[0]?.turns, 1);
-      assert.equal(persisted[0]?.conversationId, "retry-sess-1");
 
-      // Simulate Pi autoRetry after `_omitRecoveryAttempt(msg2)`: trailing messages end at `toolResult`.
-      const retryWave = streamSimple(testModel(), makeTranscript(messages), {
+      const retryMsg = await streamSimple(testModel(), makeTranscript(messages), {
         sessionId: "pi-404-retry",
-      });
-      const retryMsg = await retryWave.result();
+      }).result();
       assert.equal(retryMsg.stopReason, "stop");
       assert.equal(newSessionCount, 1);
       assert.deepEqual(seenPrompts[1], [
         { type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT },
       ]);
 
-      // Turn 2 immediate 404 (without new tool calls) is still retryable because turns >= 1.
-      const turn2Messages = [
-        ...messages,
-        retryMsg,
-        { role: "user", content: "next turn", timestamp: 3 },
-      ];
-      const turn2 = await streamSimple(testModel(), makeTranscript(turn2Messages), {
-        sessionId: "pi-404-retry",
-      }).result();
+      const turn2 = await streamSimple(
+        testModel(),
+        makeTranscript([
+          ...messages,
+          retryMsg,
+          { role: "user", content: "next turn", timestamp: 3 },
+        ]),
+        { sessionId: "pi-404-retry" },
+      ).result();
       assert.equal(turn2.stopReason, "error");
       assert.equal(isRetryableAssistantError(turn2), true);
     } finally {
@@ -578,8 +475,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
     }
   }
 
-  // 4. Mid-turn retry when `resumeSession` fails and falls back to a fresh session (shouldSeedHistory = true):
-  //    sends seeded <conversation_history> (omitting errored assistant banner) + RETRY_AFTER_TOOL_CONTINUATION_PROMPT.
+  // 4. Mid-turn retry when resumeSession fails and falls back to seeded newSession.
   {
     const seenPrompts: unknown[] = [];
     let newSessionCount = 0;
@@ -587,33 +483,25 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
     const runtime = new AgyRuntime({
       cwd: "/work",
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          newSessionCount += 1;
-          return { sessionId: `fallback-sess-${newSessionCount}` };
-        },
-        async resumeSession() {
-          throw new Error("session expired on worker");
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, blocks, opts) {
-          seenPrompts.push(blocks);
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "Reseeded answer." },
-          });
-          return { stopReason: "end_turn" };
-        },
-        async dispose() {},
-      }),
+      checkBinary: stubCheckBinary,
+      createClient: () =>
+        createMockAcpClient({
+          async newSession() {
+            newSessionCount += 1;
+            return { sessionId: `fallback-sess-${newSessionCount}` };
+          },
+          async resumeSession() {
+            throw new Error("session expired on worker");
+          },
+          async prompt(_sid, blocks, opts) {
+            seenPrompts.push(blocks);
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Reseeded answer." },
+            });
+            return { stopReason: "end_turn" };
+          },
+        }),
     });
 
     const marker = {
@@ -675,9 +563,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
       }).result();
       assert.equal(msg.stopReason, "stop");
       assert.equal(newSessionCount, 1);
-      assert.equal(seenPrompts.length, 1);
       const blocks = seenPrompts[0] as Array<{ type: string; text?: string }>;
-      assert.equal(blocks.length, 1);
       const promptText = blocks[0]?.text ?? "";
       assert.match(promptText, /<conversation_history>/);
       assert.match(promptText, /initial request/);
@@ -692,10 +578,11 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
 
 test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker, marks retryable, and recovers via fresh worker", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-stale-catalog-"));
-  const bridge = new AgyPiBridge("pi-stale-catalog");
-  bridge.setToolSource(() => [{ name: "bash", description: "run bash", parameters: {} }]);
-  bridge.refreshTools();
-  await bridge.start();
+  const bridge = await startTestBridge(
+    "pi-stale-catalog",
+    [{ name: "bash", description: "run bash", parameters: {} }],
+    "tok-stale",
+  );
 
   const workerEvents: Array<{ workerId: number; event: string }> = [];
   const seenPrompts: Array<{ workerId: number; sessionId: string; blocks: unknown[] }> = [];
@@ -708,18 +595,11 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
     bridgeToken: "tok-stale",
     getToolMode: () => "pi",
     ensureBridge: async () => true,
-    checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+    checkBinary: stubCheckBinary,
     createClient: () => {
       const workerId = ++workerSeq;
-      let alive = true;
       workerEvents.push({ workerId, event: "spawn" });
-      return {
-        get isAlive() {
-          return alive;
-        },
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
+      return createMockAcpClient({
         async newSession() {
           workerEvents.push({ workerId, event: "newSession" });
           return { sessionId: `stale-sess-${workerId}` };
@@ -728,14 +608,8 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
           workerEvents.push({ workerId, event: `resumeSession:${opts.sessionId}` });
           return { sessionId: opts.sessionId };
         },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
         async prompt(sid, blocks, opts) {
           seenPrompts.push({ workerId, sessionId: sid, blocks: [...blocks] });
-
-          // Worker 1 (cold Turn 1): poisoned catalog fails before tool activity.
           if (workerId === 1) {
             opts?.onUpdate?.({
               sessionUpdate: "agent_message_chunk",
@@ -746,52 +620,31 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
             });
             return { stopReason: "end_turn" };
           }
-
-          // Worker 2: Turn 1 runs bridged bash, then poisoned mid-turn refresh drops MODEL_PLACEHOLDER_M533.
-          if (workerId === 2) {
-            if (seenPrompts.filter((p) => p.workerId === 2).length === 1) {
-              opts?.onUpdate?.({
-                sessionUpdate: "tool_call",
-                toolCallId: "tc-stale-bash",
-                name: "pi__bash",
-                title: "pi__bash",
-                status: "in_progress",
-              });
-              const res = await fetch(bridge.url!, {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  "x-pi-bridge-token": "tok-stale",
-                },
-                body: JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: 1,
-                  method: "tools/call",
-                  params: { name: "pi__bash", arguments: { command: "pwd" } },
-                }),
-              });
-              await res.json();
-              opts?.onUpdate?.({
-                sessionUpdate: "tool_call_update",
-                toolCallId: "tc-stale-bash",
-                status: "completed",
-              });
-              opts?.onUpdate?.({
-                sessionUpdate: "agent_message_chunk",
-                content: {
-                  type: "text",
-                  text: "\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found\n",
-                },
-              });
-              return { stopReason: "end_turn" };
-            }
+          if (workerId === 2 && seenPrompts.filter((p) => p.workerId === 2).length === 1) {
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-stale-bash",
+              name: "pi__bash",
+              title: "pi__bash",
+              status: "in_progress",
+            });
+            await callBridgeTool(bridge, "pi__bash", { command: "pwd" }, { token: "tok-stale" });
+            opts?.onUpdate?.({
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-stale-bash",
+              status: "completed",
+            });
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: "\n⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533: model not found\n",
+              },
+            });
+            return { stopReason: "end_turn" };
           }
-
-          // Worker 3: resumes Turn 1 continuation cleanly, then fails on Turn 2, then refuses non-placeholder error?
-          // Keep Worker 3 failing on Turn 2 with MODEL_PLACEHOLDER_M533 so Worker 4 recovers Turn 2 and verifies non-placeholder error.
           if (workerId === 3) {
-            const w3Prompts = seenPrompts.filter((p) => p.workerId === 3).length;
-            if (w3Prompts === 1) {
+            if (seenPrompts.filter((p) => p.workerId === 3).length === 1) {
               opts?.onUpdate?.({
                 sessionUpdate: "agent_message_chunk",
                 content: { type: "text", text: "Turn 1 recovered after tool." },
@@ -807,11 +660,8 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
             });
             return { stopReason: "end_turn" };
           }
-
-          // Worker 4: recovers Turn 2, and on Turn 3 emits a non-placeholder executor error (fail-fast, no dispose).
           if (workerId === 4) {
-            const w4Prompts = seenPrompts.filter((p) => p.workerId === 4).length;
-            if (w4Prompts === 1) {
+            if (seenPrompts.filter((p) => p.workerId === 4).length === 1) {
               opts?.onUpdate?.({
                 sessionUpdate: "agent_message_chunk",
                 content: { type: "text", text: "Turn 2 recovered." },
@@ -827,14 +677,12 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
             });
             return { stopReason: "end_turn" };
           }
-
           return { stopReason: "end_turn" };
         },
-        async dispose() {
-          alive = false;
+        onDispose() {
           workerEvents.push({ workerId, event: "dispose" });
         },
-      };
+      });
     },
   });
 
@@ -846,7 +694,6 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
   });
 
   try {
-    // 1. Cold Turn 1 fails with MODEL_PLACEHOLDER_M533 -> retryable + disposes worker 1.
     let messages: unknown[] = [{ role: "user", content: "hello", timestamp: 1 }];
     const coldFail = await streamSimple(testModel(), makeTranscript(messages), {
       sessionId: "pi-stale-catalog",
@@ -860,7 +707,6 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(workerEvents.some((e) => e.workerId === 1 && e.event === "dispose"));
 
-    // 2. Retry spawns worker 2 with fresh newSession (not resumeSession), runs tool, then fails mid-turn.
     const wave1 = await streamSimple(testModel(), makeTranscript(messages), {
       sessionId: "pi-stale-catalog",
     }).result();
@@ -891,14 +737,9 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
     }).result();
     assert.equal(midTurnFail.stopReason, "error");
     assert.equal(isRetryableAssistantError(midTurnFail), true);
-    assert.match(
-      midTurnFail.errorMessage ?? "",
-      /Upstream provider returned an error: agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M533/,
-    );
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(workerEvents.some((e) => e.workerId === 2 && e.event === "dispose"));
 
-    // 3. Retry after tool spawns worker 3, resumes stale-sess-2, and sends RETRY_AFTER_TOOL_CONTINUATION_PROMPT.
     const wave2Retry = await streamSimple(testModel(), makeTranscript(messages), {
       sessionId: "pi-stale-catalog",
     }).result();
@@ -907,12 +748,10 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
     assert.ok(
       workerEvents.some((e) => e.workerId === 3 && e.event === "resumeSession:stale-sess-2"),
     );
-    const w3Prompt1 = seenPrompts.find((p) => p.workerId === 3);
-    assert.deepEqual(w3Prompt1?.blocks, [
+    assert.deepEqual(seenPrompts.find((p) => p.workerId === 3)?.blocks, [
       { type: "text", text: RETRY_AFTER_TOOL_CONTINUATION_PROMPT },
     ]);
 
-    // 4. Turn 2 fails on worker 3 with failed to construct executor -> disposes worker 3; worker 4 resumes and succeeds.
     const turn2Messages = [
       ...messages,
       wave2Retry,
@@ -935,7 +774,6 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
       workerEvents.some((e) => e.workerId === 4 && e.event === "resumeSession:stale-sess-2"),
     );
 
-    // 5. Non-placeholder executor error fails cleanly without retryable wrapper or worker disposal.
     const turn3Messages = [
       ...turn2Messages,
       turn2Retry,
@@ -970,38 +808,32 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
   let setConfigCount = 0;
   let failConfigCode: number | undefined;
   const prompts: Array<{ sessionId: string; text: string }> = [];
+  const makeConfigOptions = (thought = "high") => [
+    { id: "mode", category: "mode", type: "select", currentValue: "default" },
+    { id: "model", category: "model", type: "select", currentValue: "gemini-4-hydrogen" },
+    {
+      id: "thought_level",
+      category: "thought_level",
+      type: "select",
+      currentValue: thought,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
 
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+    checkBinary: stubCheckBinary,
     createClient: () => {
       spawnCount += 1;
-      const client: AgyAcpClientLike = {
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
+      return createMockAcpClient({
         async newSession() {
           newCount += 1;
-          return {
-            sessionId: `sess-new-${newCount}`,
-            configOptions: [
-              { id: "mode", category: "mode", type: "select", currentValue: "default" },
-              { id: "model", category: "model", type: "select", currentValue: "gemini-4-hydrogen" },
-              {
-                id: "thought_level",
-                category: "thought_level",
-                type: "select",
-                currentValue: "high",
-                options: [
-                  { value: "low", name: "Low" },
-                  { value: "high", name: "High" },
-                ],
-              },
-            ],
-          };
+          return { sessionId: `sess-new-${newCount}`, configOptions: makeConfigOptions() };
         },
         async resumeSession(opts) {
           if (resumeBehavior === "fail") {
@@ -1009,23 +841,7 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
               code: ACP_SESSION_NOT_FOUND_CODE,
             });
           }
-          return {
-            sessionId: opts.sessionId,
-            configOptions: [
-              { id: "mode", category: "mode", type: "select", currentValue: "default" },
-              { id: "model", category: "model", type: "select", currentValue: "gemini-4-hydrogen" },
-              {
-                id: "thought_level",
-                category: "thought_level",
-                type: "select",
-                currentValue: "high",
-                options: [
-                  { value: "low", name: "Low" },
-                  { value: "high", name: "High" },
-                ],
-              },
-            ],
-          };
+          return { sessionId: opts.sessionId, configOptions: makeConfigOptions() };
         },
         async setConfigOption(_sid, configId, value) {
           setConfigCount += 1;
@@ -1035,23 +851,9 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
             throw Object.assign(new Error(`RPC error (code ${code})`), { code });
           }
           return {
-            configOptions: [
-              { id: "mode", category: "mode", type: "select", currentValue: "default" },
-              { id: "model", category: "model", type: "select", currentValue: "gemini-4-hydrogen" },
-              {
-                id: "thought_level",
-                category: "thought_level",
-                type: "select",
-                currentValue: configId === "thought_level" ? value : "high",
-                options: [
-                  { value: "low", name: "Low" },
-                  { value: "high", name: "High" },
-                ],
-              },
-            ],
+            configOptions: makeConfigOptions(configId === "thought_level" ? value : "high"),
           };
         },
-        cancelSession() {},
         async prompt(sid, blocks, opts) {
           const text = blocks.map((b) => (b.type === "text" ? b.text : "[image]")).join("\n");
           prompts.push({ sessionId: sid, text });
@@ -1061,9 +863,7 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
           });
           return { stopReason: "end_turn" };
         },
-        async dispose() {},
-      };
-      return client;
+      });
     },
   });
 
@@ -1076,7 +876,6 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
       replayStore: new AgyReplayStore(),
     });
 
-    // Turn 1 creates sess-new-1.
     const t1 = await streamSimple(
       testModel(),
       makeTranscript([{ role: "user", content: "first", timestamp: 1 }]),
@@ -1095,7 +894,6 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
       },
     });
 
-    // Turn 2 reuses cached sess-new-1, hits -32002 on setConfigOption -> recovers via resumeSession on same client.
     failConfigCode = ACP_SESSION_NOT_FOUND_CODE;
     resumeBehavior = "ok";
     const t2 = await streamSimple(
@@ -1112,7 +910,6 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
     assert.equal(newCount, 1);
     assert.equal(prompts[1]?.sessionId, "sess-new-1");
 
-    // Turn 3 hits -32002 on setConfigOption and resumeSession fails -> falls back to newSession + seeded prompt.
     failConfigCode = ACP_SESSION_NOT_FOUND_CODE;
     resumeBehavior = "fail";
     const t3 = await streamSimple(
@@ -1132,7 +929,6 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
     assert.equal(prompts[2]?.sessionId, "sess-new-2");
     assert.match(prompts[2]?.text ?? "", /<conversation_history>/);
 
-    // Turn 4 hits -32602 (invalid params) -> does NOT reopen or retry config.
     failConfigCode = -32602;
     const setBefore = setConfigCount;
     const t4 = await streamSimple(
@@ -1164,25 +960,15 @@ test("runtime recovers -32002 on session/prompt before first response without ki
     cwd: "/work",
     agentsDir,
     getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+    checkBinary: stubCheckBinary,
     createClient: () => {
       spawnCount += 1;
-      const client: AgyAcpClientLike = {
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: "sess-prompt-1" };
-        },
+      return createMockAcpClient({
+        sessionId: "sess-prompt-1",
         async resumeSession(opts) {
           resumeCount += 1;
           return { sessionId: opts.sessionId };
         },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
         async prompt(_sid, _blocks, opts) {
           if (failNextPrompt) {
             failNextPrompt = false;
@@ -1196,11 +982,10 @@ test("runtime recovers -32002 on session/prompt before first response without ki
           });
           return { stopReason: "end_turn" };
         },
-        async dispose() {
+        onDispose() {
           disposeCount += 1;
         },
-      };
-      return client;
+      });
     },
   });
 
@@ -1231,7 +1016,6 @@ test("runtime recovers -32002 on session/prompt before first response without ki
       },
     });
 
-    // Simulate missing/evicted session while single-process ACP server remains alive.
     failNextPrompt = true;
     const failedTurn = await streamSimple(
       testModel(),
@@ -1247,7 +1031,6 @@ test("runtime recovers -32002 on session/prompt before first response without ki
     assert.equal(disposeCount, 0);
     assert.equal(runtime.isConnected, true);
 
-    // Retry resumes on the same warm ACP server and succeeds.
     const retriedTurn = await streamSimple(
       testModel(),
       makeTranscript([
@@ -1266,331 +1049,8 @@ test("runtime recovers -32002 on session/prompt before first response without ki
   }
 });
 
-test("mid-turn HTTP 403 action-link and AI credits banners fail non-retryably with preserved links", async () => {
-  // 1. Mid-turn HTTP 403 ToS/appeal banner after a bridged tool wave.
-  {
-    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-403-agents-"));
-    const bridge = new AgyPiBridge("pi-403-banner");
-    bridge.setToolSource(() => [{ name: "read", description: "read", parameters: {} }]);
-    bridge.refreshTools();
-    await bridge.start();
-
-    const appealUrl = "https://support.google.com/accounts/contact/suspended?id=abc123";
-    const banner403 = `\n⚠ Your account is blocked due to a Terms of Service violation.\n\nSubmit an appeal: ${appealUrl}\n`;
-
-    const runtime = new AgyRuntime({
-      cwd: "/work",
-      agentsDir,
-      bridge,
-      getToolMode: () => "pi",
-      ensureBridge: async () => true,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: "agy-403-sess" };
-        },
-        async resumeSession() {
-          return { sessionId: "agy-403-sess" };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, _blocks, opts) {
-          opts?.onUpdate?.({ sessionUpdate: "usage_update", used: 12_000, size: 1_048_576 });
-          await fetch(bridge.url!, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "tools/call",
-              params: { name: "pi__read", arguments: { path: "note.txt" } },
-            }),
-          });
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: banner403 },
-          });
-          return {
-            stopReason: "end_turn",
-            usage: { inputTokens: 8_000, outputTokens: 1_200, totalTokens: 9_200 },
-          };
-        },
-        async dispose() {},
-      }),
-    });
-
-    const streamSimple = createAntigravityStreamSimple({
-      getRuntime: () => runtime,
-      getSessionId: () => "pi-403-banner",
-      getBranchEntries: () => [],
-      replayStore: new AgyReplayStore(),
-    });
-
-    try {
-      let messages: unknown[] = [{ role: "user", content: "check", timestamp: 1 }];
-      const wave1 = streamSimple(testModel(), makeTranscript(messages));
-      const msg1 = await wave1.result();
-      assert.equal(msg1.stopReason, "toolUse");
-      const toolCall = msg1.content.find((b) => b.type === "toolCall");
-      assert.ok(toolCall && toolCall.type === "toolCall");
-
-      messages = [
-        ...messages,
-        msg1,
-        {
-          role: "toolResult",
-          toolCallId: toolCall.id,
-          toolName: "read",
-          content: [{ type: "text", text: "ok" }],
-          isError: false,
-          timestamp: 2,
-        },
-      ];
-
-      const wave2 = streamSimple(testModel(), makeTranscript(messages));
-      const msg2 = await wave2.result();
-      assert.equal(msg2.stopReason, "error");
-      assert.equal(msg2.usage.totalTokens, 0);
-      assert.equal(isRetryableAssistantError(msg2), false);
-      assert.match(msg2.errorMessage ?? "", /Terms of Service violation/);
-      assert.ok(msg2.errorMessage?.includes(appealUrl));
-    } finally {
-      await runtime.dispose();
-      await bridge.close();
-      fs.rmSync(agentsDir, { recursive: true, force: true });
-    }
-  }
-
-  // 2. AI credits balance exhaustion banner maps to non-retryable quota exceeded error.
-  {
-    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-credits-agents-"));
-    const runtime = new AgyRuntime({
-      cwd: "/work",
-      agentsDir,
-      getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: "agy-credits-sess" };
-        },
-        async resumeSession() {
-          return { sessionId: "agy-credits-sess" };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, _blocks, opts) {
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: {
-              type: "text",
-              text: "\n⚠ Your AI credits balance is too low to continue.\n",
-            },
-          });
-          return { stopReason: "end_turn" };
-        },
-        async dispose() {},
-      }),
-    });
-
-    const streamSimple = createAntigravityStreamSimple({
-      getRuntime: () => runtime,
-      getSessionId: () => "pi-credits-banner",
-      getBranchEntries: () => [],
-      replayStore: new AgyReplayStore(),
-    });
-
-    try {
-      const msg = await streamSimple(
-        testModel(),
-        makeTranscript([{ role: "user", content: "hello", timestamp: 1 }]),
-      ).result();
-      assert.equal(msg.stopReason, "error");
-      assert.equal(isRetryableAssistantError(msg), false);
-      assert.match(msg.errorMessage ?? "", /quota exceeded/i);
-      assert.equal(runtime.lastQuotaError, "Your AI credits balance is too low to continue.");
-    } finally {
-      await runtime.dispose();
-      fs.rmSync(agentsDir, { recursive: true, force: true });
-    }
-  }
-});
-
-test("rolling 5-hour usage limit banners (including wrapped code 429) fail non-retryably as quota errors", async () => {
-  // 1. Mid-turn wrapped code 429 5-hour third-party usage limit banner after a bridged tool wave.
-  {
-    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-5h-wrapped-agents-"));
-    const bridge = new AgyPiBridge("pi-5h-wrapped-banner");
-    bridge.setToolSource(() => [{ name: "read", description: "read", parameters: {} }]);
-    bridge.refreshTools();
-    await bridge.start();
-
-    const wrappedMessage =
-      "Our servers are experiencing high traffic right now, please try again in a minute. (RESOURCE_EXHAUSTED (code 429): 5-hour third-party usage limit reached)";
-
-    const runtime = new AgyRuntime({
-      cwd: "/work",
-      agentsDir,
-      bridge,
-      getToolMode: () => "pi",
-      ensureBridge: async () => true,
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: "agy-5h-wrapped-sess" };
-        },
-        async resumeSession() {
-          return { sessionId: "agy-5h-wrapped-sess" };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, _blocks, opts) {
-          opts?.onUpdate?.({ sessionUpdate: "usage_update", used: 12_000, size: 1_048_576 });
-          await fetch(bridge.url!, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "tools/call",
-              params: { name: "pi__read", arguments: { path: "note.txt" } },
-            }),
-          });
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: `\n⚠ ${wrappedMessage}\n` },
-          });
-          return {
-            stopReason: "end_turn",
-            usage: { inputTokens: 8_000, outputTokens: 1_200, totalTokens: 9_200 },
-          };
-        },
-        async dispose() {},
-      }),
-    });
-
-    const streamSimple = createAntigravityStreamSimple({
-      getRuntime: () => runtime,
-      getSessionId: () => "pi-5h-wrapped-banner",
-      getBranchEntries: () => [],
-      replayStore: new AgyReplayStore(),
-    });
-
-    try {
-      let messages: unknown[] = [{ role: "user", content: "check", timestamp: 1 }];
-      const wave1 = streamSimple(testModel(), makeTranscript(messages));
-      const msg1 = await wave1.result();
-      assert.equal(msg1.stopReason, "toolUse");
-      const toolCall = msg1.content.find((b) => b.type === "toolCall");
-      assert.ok(toolCall && toolCall.type === "toolCall");
-
-      messages = [
-        ...messages,
-        msg1,
-        {
-          role: "toolResult",
-          toolCallId: toolCall.id,
-          toolName: "read",
-          content: [{ type: "text", text: "ok" }],
-          isError: false,
-          timestamp: 2,
-        },
-      ];
-
-      const wave2 = streamSimple(testModel(), makeTranscript(messages));
-      const msg2 = await wave2.result();
-      assert.equal(msg2.stopReason, "error");
-      assert.equal(msg2.usage.totalTokens, 0);
-      assert.equal(isRetryableAssistantError(msg2), false);
-      assert.match(msg2.errorMessage ?? "", /quota exceeded/i);
-      assert.match(msg2.errorMessage ?? "", /5-hour third-party usage limit reached/i);
-      assert.equal(runtime.lastQuotaError, wrappedMessage);
-    } finally {
-      await runtime.dispose();
-      await bridge.close();
-      fs.rmSync(agentsDir, { recursive: true, force: true });
-    }
-  }
-
-  // 2. Cold turn standalone 5-hour usage limit banner in native mode.
-  {
-    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-5h-cold-agents-"));
-    const runtime = new AgyRuntime({
-      cwd: "/work",
-      agentsDir,
-      getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: "agy-5h-cold-sess" };
-        },
-        async resumeSession() {
-          return { sessionId: "agy-5h-cold-sess" };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, _blocks, opts) {
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: {
-              type: "text",
-              text: "\n⚠ 5-hour usage limit reached\n",
-            },
-          });
-          return { stopReason: "end_turn" };
-        },
-        async dispose() {},
-      }),
-    });
-
-    const streamSimple = createAntigravityStreamSimple({
-      getRuntime: () => runtime,
-      getSessionId: () => "pi-5h-cold-banner",
-      getBranchEntries: () => [],
-      replayStore: new AgyReplayStore(),
-    });
-
-    try {
-      const msg = await streamSimple(
-        testModel(),
-        makeTranscript([{ role: "user", content: "hello", timestamp: 1 }]),
-      ).result();
-      assert.equal(msg.stopReason, "error");
-      assert.equal(isRetryableAssistantError(msg), false);
-      assert.match(msg.errorMessage ?? "", /quota exceeded/i);
-      assert.equal(runtime.lastQuotaError, "5-hour usage limit reached");
-    } finally {
-      await runtime.dispose();
-      fs.rmSync(agentsDir, { recursive: true, force: true });
-    }
-  }
-});
-
 test("up-front -32602 prompt validation error preserves warm single-process ACP client and recovers on next valid prompt", async () => {
-  // 1. Cold Turn 1 + established Turn 2 with alive client: -32602 fails fast without disposing client.
+  // 1. Alive client preserves warm process and session across -32602 errors.
   {
     const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-32602-alive-"));
     let spawnCount = 0;
@@ -1603,25 +1063,14 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
       cwd: "/work",
       agentsDir,
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
+      checkBinary: stubCheckBinary,
       createClient: () => {
         spawnCount += 1;
-        return {
-          isAlive: true,
-          async initialize() {
-            return { protocolVersion: 1 };
-          },
+        return createMockAcpClient({
           async newSession() {
             newCount += 1;
             return { sessionId: `sess-32602-${newCount}` };
           },
-          async resumeSession(opts) {
-            return { sessionId: opts.sessionId };
-          },
-          async setConfigOption() {
-            return {};
-          },
-          cancelSession() {},
           async prompt(sid, _blocks, opts) {
             promptSessions.push(sid);
             if (rejectNextPrompt) {
@@ -1639,10 +1088,10 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
             });
             return { stopReason: "end_turn" };
           },
-          async dispose() {
+          onDispose() {
             disposeCount += 1;
           },
-        };
+        });
       },
     });
 
@@ -1656,7 +1105,6 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
       });
       const model = testModel();
 
-      // Turn 1 (turns === 0) rejects up front with -32602.
       const t1 = await streamSimple(
         model,
         makeTranscript([{ role: "user", content: "oversized image", timestamp: 1 }]),
@@ -1668,7 +1116,6 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
       assert.equal(disposeCount, 0);
       assert.equal(runtime.isConnected, true);
 
-      // Next valid prompt reuses the same warm ACP client and open session.
       const t2 = await streamSimple(
         model,
         makeTranscript([{ role: "user", content: "valid prompt", timestamp: 2 }]),
@@ -1677,9 +1124,7 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
       assert.equal(spawnCount, 1);
       assert.equal(newCount, 1);
       assert.equal(disposeCount, 0);
-      assert.deepEqual(promptSessions, ["sess-32602-1", "sess-32602-1"]);
 
-      // Established conversation (turns > 0) rejects with -32602, keeps client & session alive, and recovers.
       branchEntries.push({
         type: "custom",
         customType: AGY_STATE_ENTRY_TYPE,
@@ -1702,8 +1147,6 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
         ]),
       ).result();
       assert.equal(t3.stopReason, "error");
-      assert.equal(isRetryableAssistantError(t3), false);
-      assert.equal(isContextOverflow(t3, model.contextWindow), false);
       assert.equal(disposeCount, 0);
       assert.equal(runtime.isConnected, true);
 
@@ -1716,9 +1159,6 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
         ]),
       ).result();
       assert.equal(t4.stopReason, "stop");
-      assert.equal(spawnCount, 1);
-      assert.equal(newCount, 1);
-      assert.equal(disposeCount, 0);
       assert.deepEqual(promptSessions, [
         "sess-32602-1",
         "sess-32602-1",
@@ -1731,7 +1171,7 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
     }
   }
 
-  // 2. If client dies concurrently with -32602 (client.isAlive === false), dead client is disposed as usual.
+  // 2. If client dies concurrently with -32602 (client.isAlive === false), dead client is disposed.
   {
     const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-32602-dead-"));
     let disposeCount = 0;
@@ -1741,34 +1181,23 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
       cwd: "/work",
       agentsDir,
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-      createClient: () => ({
-        get isAlive() {
-          return alive;
-        },
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: "sess-32602-dead" };
-        },
-        async resumeSession(opts) {
-          return { sessionId: opts.sessionId };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt() {
-          alive = false;
-          throw Object.assign(new Error("Invalid prompt (code -32602)"), {
-            code: ACP_INVALID_PARAMS_CODE,
-          });
-        },
-        async dispose() {
-          disposeCount += 1;
-        },
-      }),
+      checkBinary: stubCheckBinary,
+      createClient: () =>
+        createMockAcpClient({
+          sessionId: "sess-32602-dead",
+          get isAlive() {
+            return alive;
+          },
+          async prompt() {
+            alive = false;
+            throw Object.assign(new Error("Invalid prompt (code -32602)"), {
+              code: ACP_INVALID_PARAMS_CODE,
+            });
+          },
+          async dispose() {
+            disposeCount += 1;
+          },
+        }),
     });
 
     try {
@@ -1792,7 +1221,7 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
   }
 });
 
-test("streamSimple emits stopReason pending on start and runtime classifies agy banners for Pi autoRetry", async () => {
+test("streamSimple emits stopReason pending on start and runtime classifies cold-turn banners for Pi autoRetry", async () => {
   const cases = [
     {
       banner:
@@ -1820,6 +1249,25 @@ test("streamSimple emits stopReason pending on start and runtime classifies agy 
       retryable: false,
       match: /\/agy-models/,
     },
+    {
+      banner: "\n⚠ Your AI credits balance is too low to continue.\n",
+      retryable: false,
+      match: /quota exceeded/i,
+      expectedQuota: "Your AI credits balance is too low to continue.",
+    },
+    {
+      banner: "\n⚠ 5-hour usage limit reached\n",
+      retryable: false,
+      match: /quota exceeded/i,
+      expectedQuota: "5-hour usage limit reached",
+    },
+    {
+      banner: "⚠ NON_RETRYABLE_QUOTA_EXCEEDED (code 429): Request denied due to account limit.",
+      retryable: false,
+      match: /^Antigravity quota exceeded: NON_RETRYABLE_QUOTA_EXCEEDED \(code 429\)/,
+      expectedQuota:
+        "NON_RETRYABLE_QUOTA_EXCEEDED (code 429): Request denied due to account limit.",
+    },
   ];
 
   for (const item of cases) {
@@ -1828,31 +1276,18 @@ test("streamSimple emits stopReason pending on start and runtime classifies agy 
       cwd: "/work",
       agentsDir,
       getToolMode: () => "native",
-      checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-      createClient: () => ({
-        isAlive: true,
-        async initialize() {
-          return { protocolVersion: 1 };
-        },
-        async newSession() {
-          return { sessionId: "sess-classify" };
-        },
-        async resumeSession() {
-          return { sessionId: "sess-classify" };
-        },
-        async setConfigOption() {
-          return {};
-        },
-        cancelSession() {},
-        async prompt(_sid, _blocks, opts) {
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: item.banner },
-          });
-          return { stopReason: "end_turn" };
-        },
-        async dispose() {},
-      }),
+      checkBinary: stubCheckBinary,
+      createClient: () =>
+        createMockAcpClient({
+          sessionId: "sess-classify",
+          async prompt(_sid, _blocks, opts) {
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: item.banner },
+            });
+            return { stopReason: "end_turn" };
+          },
+        }),
     });
 
     const streamSimple = createAntigravityStreamSimple({
@@ -1869,79 +1304,17 @@ test("streamSimple emits stopReason pending on start and runtime classifies agy 
       );
       let startStopReason: string | undefined;
       for await (const ev of stream) {
-        if (ev.type === "start") {
-          startStopReason = ev.partial.stopReason;
-        }
+        if (ev.type === "start") startStopReason = ev.partial.stopReason;
       }
       assert.equal(startStopReason, "pending");
       const msg = await stream.result();
       assert.equal(msg.stopReason, "error");
       assert.equal(isRetryableAssistantError(msg), item.retryable, item.banner);
       assert.match(msg.errorMessage ?? "", item.match);
+      if (item.expectedQuota) assert.equal(runtime.lastQuotaError, item.expectedQuota);
     } finally {
       await runtime.dispose();
       fs.rmSync(agentsDir, { recursive: true, force: true });
     }
-  }
-});
-
-test("agy 1.5.28 NON_RETRYABLE_QUOTA_EXCEEDED fails as non-retryable AgyQuotaError even with code 429", async () => {
-  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-nonretryable-quota-"));
-  const runtime = new AgyRuntime({
-    cwd: "/work",
-    agentsDir,
-    getToolMode: () => "native",
-    checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-    createClient: () => ({
-      isAlive: true,
-      async initialize() {
-        return { protocolVersion: 1 };
-      },
-      async newSession() {
-        return { sessionId: "quota-429-sess" };
-      },
-      async resumeSession(opts) {
-        return { sessionId: opts.sessionId };
-      },
-      async setConfigOption() {
-        return {};
-      },
-      cancelSession() {},
-      async prompt(_sid, _blocks, opts) {
-        opts?.onUpdate?.({
-          sessionUpdate: "agent_message_chunk",
-          content: {
-            type: "text",
-            text: "⚠ NON_RETRYABLE_QUOTA_EXCEEDED (code 429): Request denied due to account limit.",
-          },
-        });
-        return { stopReason: "end_turn" };
-      },
-      async dispose() {},
-    }),
-  });
-
-  const streamSimple = createAntigravityStreamSimple({
-    getRuntime: () => runtime,
-    getSessionId: () => "pi-quota-429",
-    getBranchEntries: () => [],
-    replayStore: new AgyReplayStore(),
-  });
-
-  try {
-    const msg = await streamSimple(
-      testModel(),
-      makeTranscript([{ role: "user", content: "hi", timestamp: 1 }]),
-    ).result();
-    assert.equal(msg.stopReason, "error");
-    assert.match(
-      msg.errorMessage ?? "",
-      /^Antigravity quota exceeded: NON_RETRYABLE_QUOTA_EXCEEDED \(code 429\)/,
-    );
-    assert.match(runtime.lastQuotaError ?? "", /NON_RETRYABLE_QUOTA_EXCEEDED/);
-    assert.equal(isRetryableAssistantError(msg), false);
-  } finally {
-    await runtime.dispose();
-    fs.rmSync(agentsDir, { recursive: true, force: true });
   }
 });

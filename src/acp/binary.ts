@@ -85,16 +85,10 @@ export interface AgyBinaryInfo {
 type VersionRunner = (binary: string, signal?: AbortSignal) => Promise<string>;
 
 const verifiedCache = new Map<string, { fingerprint: string; info: AgyBinaryInfo }>();
-const inFlightChecks = new Map<
-  string,
-  { promise: Promise<AgyBinaryInfo>; waiters: number; abort: AbortController }
->();
+const inFlightChecks = new Map<string, Promise<AgyBinaryInfo>>();
 
 export function resetAgyBinaryCache(): void {
   verifiedCache.clear();
-  for (const entry of inFlightChecks.values()) {
-    entry.abort.abort();
-  }
   inFlightChecks.clear();
 }
 
@@ -164,63 +158,33 @@ export async function checkAgyBinary(options?: {
     throw makeAbortError("Antigravity version probe aborted.");
   }
 
-  let entry = inFlightChecks.get(binary);
-  if (!entry) {
-    const abort = new AbortController();
-    const promise = runProbe(abort.signal).finally(() => {
-      if (inFlightChecks.get(binary) === entry) {
+  let promise = inFlightChecks.get(binary);
+  if (!promise) {
+    promise = runProbe().finally(() => {
+      if (inFlightChecks.get(binary) === promise) {
         inFlightChecks.delete(binary);
       }
     });
-    entry = { promise, waiters: 0, abort };
-    inFlightChecks.set(binary, entry);
+    inFlightChecks.set(binary, promise);
   }
 
-  entry.waiters += 1;
-  const releaseWaiter = () => {
-    entry.waiters -= 1;
-    if (entry.waiters <= 0) {
-      if (inFlightChecks.get(binary) === entry) {
-        inFlightChecks.delete(binary);
-      }
-      entry.abort.abort();
-    }
-  };
   const signal = options?.signal;
   if (!signal) {
-    try {
-      return await entry.promise;
-    } finally {
-      releaseWaiter();
-    }
+    return promise;
   }
 
   return new Promise<AgyBinaryInfo>((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      signal.removeEventListener("abort", onCallerAbort);
-    };
     const onCallerAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      releaseWaiter();
       reject(makeAbortError("Antigravity version probe aborted."));
     };
     signal.addEventListener("abort", onCallerAbort, { once: true });
-    entry.promise.then(
+    promise.then(
       (info) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        releaseWaiter();
+        signal.removeEventListener("abort", onCallerAbort);
         resolve(info);
       },
       (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        releaseWaiter();
+        signal.removeEventListener("abort", onCallerAbort);
         reject(err);
       },
     );

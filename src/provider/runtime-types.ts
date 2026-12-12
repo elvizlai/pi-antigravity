@@ -165,15 +165,10 @@ export interface StartTurnParams {
   allEntries?: readonly SessionEntryLike[];
   getBranchEntries?: () => readonly SessionEntryLike[];
   getAllEntries?: () => readonly SessionEntryLike[];
+  forkSource?: AgyForkSource;
   env?: Record<string, string>;
   timeoutMs?: number;
   signal?: AbortSignal;
-}
-
-export interface AgyWarmupForkOptions {
-  piSessionId: string;
-  source: AgyForkSource;
-  onForked?: (state: AgyConversationState) => void;
 }
 
 export interface StartEphemeralTurnParams {

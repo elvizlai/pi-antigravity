@@ -8,16 +8,36 @@ import type { AgyPiBridge } from "../src/bridge/server.ts";
 import { AgyRuntime } from "../src/provider/runtime.ts";
 import { AGY_STATE_ENTRY_TYPE, type AgyConversationState } from "../src/provider/state.ts";
 import type { createAntigravityStreamSimple } from "../src/provider/stream.ts";
-import { makeTranscript, testModel } from "./runtime-test-helpers.ts";
+import {
+  callBridgeTool,
+  createMockAcpClient,
+  makeTranscript,
+  stubCheckBinary,
+  testModel,
+} from "./runtime-test-helpers.ts";
 
-test("antigravityExtension defers CLI flag reads and adheres to Pi 1.9.0 wrapper/lifecycle hooks", async () => {
-  const flagValues = new Map<string, unknown>();
+const STALE_EXTENSION_CTX_ERROR =
+  "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
+
+function createMockPiExtension(options?: {
+  flags?: Record<string, unknown>;
+  activeTools?: string[];
+  allTools?: Array<{ name: string; description: string; parameters: unknown; exposure?: string }>;
+  sessionId?: string;
+  cwd?: string;
+  hasUI?: boolean;
+  model?: { provider: string; id: string; input?: string[] };
+  branchEntries?: unknown[];
+}) {
+  const flagValues = new Map<string, unknown>(Object.entries(options?.flags ?? {}));
   const handlers = new Map<
     string,
     Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
   >();
   const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
-  let activeTools: string[] = ["read", "bash"];
+  const branchEntries = [...(options?.branchEntries ?? [])];
+  let activeTools = [...(options?.activeTools ?? ["read", "bash"])];
+  let invalidated = false;
   let registeredTool:
     | {
         exposure?: string;
@@ -28,33 +48,53 @@ test("antigravityExtension defers CLI flag reads and adheres to Pi 1.9.0 wrapper
         ) => Promise<{ terminate?: boolean }>;
       }
     | undefined;
-
-  let registeredProviderConfig:
+  let providerConfig:
     | {
         models?: Array<{
           id: string;
           thinkingLevelMap?: Record<string, string | null | undefined>;
         }>;
+        refreshModels?: (context: {
+          allowNetwork: boolean;
+          force: boolean;
+          signal: AbortSignal;
+        }) => Promise<Array<{ id: string }>>;
+        streamSimple: ReturnType<typeof createAntigravityStreamSimple>;
       }
     | undefined;
 
+  const assertNotStale = () => {
+    if (invalidated) throw new Error(STALE_EXTENSION_CTX_ERROR);
+  };
+
+  const statuses: Array<string | undefined> = [];
+  const workingMessages: Array<string | undefined> = [];
+  const notifications: Array<{ message: string; level?: string }> = [];
+
+  const allTools = options?.allTools ?? [
+    { name: "read", description: "Read", parameters: {} },
+    { name: "bash", description: "Bash", parameters: {} },
+    { name: "antigravity", description: "", parameters: {}, exposure: "model-only" },
+  ];
+
   const mockPi = {
     registerFlag() {},
-    getFlag(name: string) {
-      return flagValues.get(name);
+    getFlag: (name: string) => flagValues.get(name),
+    getAllTools() {
+      assertNotStale();
+      return allTools;
     },
-    getAllTools: () => [
-      { name: "read", description: "Read", parameters: {} },
-      { name: "bash", description: "Bash", parameters: {} },
-      { name: "antigravity", description: "", parameters: {}, exposure: "model-only" },
-    ],
-    getActiveTools: () => [...activeTools],
+    getActiveTools() {
+      assertNotStale();
+      return [...activeTools];
+    },
     setActiveTools(next: string[]) {
+      assertNotStale();
       activeTools = [...next];
     },
     getCommands: () => [],
-    registerProvider(_id: string, config: typeof registeredProviderConfig) {
-      registeredProviderConfig = config;
+    registerProvider(_id: string, config: typeof providerConfig) {
+      providerConfig = config;
     },
     registerTool(def: typeof registeredTool) {
       registeredTool = def;
@@ -68,165 +108,44 @@ test("antigravityExtension defers CLI flag reads and adheres to Pi 1.9.0 wrapper
       list.push(handler);
       handlers.set(event, list);
     },
-    appendEntry() {},
-  };
-
-  antigravityExtension(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
-
-  assert.ok(registeredProviderConfig?.models);
-  const regById = new Map(registeredProviderConfig.models.map((m) => [m.id, m]));
-  assert.equal(regById.get("gemini-4-neon")?.thinkingLevelMap?.xhigh, "xhigh");
-  assert.equal(regById.get("gemini-4-hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
-  assert.equal(regById.get("gemini-4-carbon")?.thinkingLevelMap?.xhigh, undefined);
-
-  assert.ok(registeredTool);
-  assert.equal(registeredTool.exposure, "model-only");
-  assert.equal(registeredTool.defaultActive, false);
-  assert.ok((handlers.get("agent_settled")?.length ?? 0) >= 1);
-  const missingToolRes = await registeredTool.execute("missing-id", { tool: "Read a", input: {} });
-  assert.equal(missingToolRes.terminate, undefined);
-
-  // Pi populates CLI flag values after extension factory execution.
-  flagValues.set("agy-tools", "agy");
-  flagValues.set("agy-plan", true);
-
-  const statuses: Array<string | undefined> = [];
-  const notifications: string[] = [];
-  const mockCtx = {
-    hasUI: true,
-    cwd: "/work",
-    model: { provider: "antigravity", id: "gemini-4-hydrogen" },
-    sessionManager: {
-      getSessionId: () => "pi-flag-test",
-      getBranch: () => [],
-      getEntries: () => [],
-    },
-    ui: {
-      theme: { fg: (_level: string, text: string) => text },
-      setStatus: (_id: string, text: string | undefined) => statuses.push(text),
-      notify: (msg: string) => notifications.push(msg),
+    appendEntry(customType: string, data: unknown) {
+      assertNotStale();
+      branchEntries.push({
+        type: "custom",
+        id: `entry-${branchEntries.length + 1}`,
+        parentId: null,
+        customType,
+        data,
+      });
     },
   };
-
-  try {
-    for (const handler of handlers.get("session_start") ?? []) {
-      await handler({}, { ...mockCtx, hasUI: false, model: { provider: "other", id: "m" } });
-    }
-    assert.equal(activeTools.includes("antigravity"), false);
-
-    await commands.get("agy-doctor")?.handler("", mockCtx);
-    const doctorReport = notifications[0] ?? "";
-    assert.match(doctorReport, /- Tool mode: acp:agy/);
-    assert.match(doctorReport, /- Execution mode: plan/);
-
-    const statusHandler = commands.get("agy-tools")?.handler;
-    notifications.length = 0;
-    await statusHandler?.("", mockCtx);
-    assert.match(notifications[0] ?? "", /acp:agy/);
-
-    // session_tree re-syncs antigravity wrapper tool after Pi restores transcript tools.
-    activeTools = ["read", "bash"];
-    for (const handler of handlers.get("session_tree") ?? []) {
-      await handler({}, mockCtx);
-    }
-    assert.equal(activeTools.includes("antigravity"), true);
-
-    // before_agent_start with a non-Antigravity model (e.g. virtual router) does not throw or strip active wrapper.
-    for (const handler of handlers.get("before_agent_start") ?? []) {
-      await handler(
-        { systemPromptOptions: { skills: [] } },
-        { ...mockCtx, model: { provider: "virtual-router", id: "auto" } },
-      );
-    }
-
-    // Non-antigravity status update is cleared; antigravity renders acp:agy plan.
-    for (const handler of handlers.get("model_select") ?? []) {
-      await handler({}, { ...mockCtx, model: { provider: "other", id: "m" } });
-    }
-    assert.equal(statuses.at(-1), undefined);
-    assert.equal(activeTools.includes("antigravity"), false);
-  } finally {
-    for (const handler of handlers.get("session_shutdown") ?? []) {
-      await handler({}, mockCtx);
-    }
-  }
-});
-
-const STALE_EXTENSION_CTX_ERROR =
-  "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
-
-function createStaleAwareExtensionHarness() {
-  const flagValues = new Map<string, unknown>([["agy-tools", "agy"]]);
-  const handlers = new Map<
-    string,
-    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
-  >();
-  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
-  let activeTools: string[] = ["read", "bash"];
-  let invalidated = false;
-
-  const assertNotStale = () => {
-    if (invalidated) throw new Error(STALE_EXTENSION_CTX_ERROR);
-  };
-
-  const mockPi = {
-    registerFlag() {},
-    getFlag(name: string) {
-      return flagValues.get(name);
-    },
-    getAllTools() {
-      assertNotStale();
-      return [
-        { name: "read", description: "Read", parameters: {} },
-        { name: "bash", description: "Bash", parameters: {} },
-        { name: "antigravity", description: "", parameters: {}, exposure: "model-only" },
-      ];
-    },
-    getActiveTools() {
-      assertNotStale();
-      return [...activeTools];
-    },
-    setActiveTools(next: string[]) {
-      assertNotStale();
-      activeTools = [...next];
-    },
-    getCommands: () => [],
-    registerProvider() {},
-    registerTool() {},
-    registerEntryRenderer() {},
-    registerCommand(name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) {
-      commands.set(name, def);
-    },
-    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
-      const list = handlers.get(event) ?? [];
-      list.push(handler);
-      handlers.set(event, list);
-    },
-    appendEntry() {
-      assertNotStale();
-    },
-  };
-
-  const setStatusCalls: Array<string | undefined> = [];
-  const workingMessageCalls: Array<string | undefined> = [];
-  const notifyCalls: Array<{ message: string; level?: string }> = [];
 
   const mockCtx = {
     get hasUI() {
       assertNotStale();
-      return true;
+      return options?.hasUI ?? true;
     },
     get cwd() {
       assertNotStale();
-      return "/work";
+      return options?.cwd ?? "/work";
     },
     get model() {
       assertNotStale();
-      return { provider: "antigravity", id: "gemini-4-hydrogen" };
+      return (
+        options?.model ?? {
+          provider: "antigravity",
+          id: "gemini-4-hydrogen",
+          input: ["text", "image"],
+        }
+      );
     },
     get sessionManager() {
       assertNotStale();
-      return { getSessionId: () => "pi-stale-test", getBranch: () => [], getEntries: () => [] };
+      return {
+        getSessionId: () => options?.sessionId ?? "pi-ext-test",
+        getBranch: () => branchEntries,
+        getEntries: () => branchEntries,
+      };
     },
     get ui() {
       assertNotStale();
@@ -234,39 +153,111 @@ function createStaleAwareExtensionHarness() {
         theme: { fg: (_level: string, text: string) => text },
         setStatus: (_id: string, text: string | undefined) => {
           assertNotStale();
-          setStatusCalls.push(text);
+          statuses.push(text);
         },
         setWorkingMessage: (message: string | undefined) => {
           assertNotStale();
-          workingMessageCalls.push(message);
+          workingMessages.push(message);
         },
         notify: (message: string, level?: string) => {
           assertNotStale();
-          notifyCalls.push({ message, level });
+          notifications.push({ message, level });
         },
       };
     },
   };
 
   const emit = async (event: string, payload: unknown, ctx: unknown = mockCtx) => {
+    let last: unknown;
     for (const handler of handlers.get(event) ?? []) {
-      await handler(payload, ctx);
+      last = await handler(payload, ctx);
     }
+    return last;
   };
 
   return {
     mockPi,
     mockCtx,
-    emit,
+    flagValues,
     commands,
+    branchEntries,
+    statuses,
+    workingMessages,
+    notifications,
+    emit,
     setInvalidated: (next: boolean) => {
       invalidated = next;
     },
-    setStatusCalls,
-    workingMessageCalls,
-    notifyCalls,
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => {
+      activeTools = [...next];
+    },
+    getRegisteredTool: () => registeredTool,
+    getProviderConfig: () => providerConfig,
+    getStreamSimple: () => providerConfig?.streamSimple,
+    getHandlers: (event: string) => handlers.get(event) ?? [],
   };
 }
+
+test("antigravityExtension defers CLI flag reads and adheres to Pi 1.9.0 wrapper/lifecycle hooks", async () => {
+  const h = createMockPiExtension({ sessionId: "pi-flag-test" });
+  antigravityExtension(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+  const models = h.getProviderConfig()?.models;
+  assert.ok(models);
+  const regById = new Map(models.map((m) => [m.id, m]));
+  assert.equal(regById.get("gemini-4-neon")?.thinkingLevelMap?.xhigh, "xhigh");
+  assert.equal(regById.get("gemini-4-hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
+  assert.equal(regById.get("gemini-4-carbon")?.thinkingLevelMap?.xhigh, undefined);
+
+  const tool = h.getRegisteredTool();
+  assert.ok(tool);
+  assert.equal(tool.exposure, "model-only");
+  assert.equal(tool.defaultActive, false);
+  assert.ok(h.getHandlers("agent_settled").length >= 1);
+  assert.equal(
+    (await tool.execute("missing-id", { tool: "Read a", input: {} })).terminate,
+    undefined,
+  );
+
+  // Pi populates CLI flag values after extension factory execution.
+  h.flagValues.set("agy-tools", "agy");
+  h.flagValues.set("agy-plan", true);
+
+  try {
+    await h.emit(
+      "session_start",
+      {},
+      { ...h.mockCtx, hasUI: false, model: { provider: "other", id: "m" } },
+    );
+    assert.equal(h.getActiveTools().includes("antigravity"), false);
+
+    await h.commands.get("agy-doctor")?.handler("", h.mockCtx);
+    const doctorReport = h.notifications[0]?.message ?? "";
+    assert.match(doctorReport, /- Tool mode: acp:agy/);
+    assert.match(doctorReport, /- Execution mode: plan/);
+
+    h.notifications.length = 0;
+    await h.commands.get("agy-tools")?.handler("", h.mockCtx);
+    assert.match(h.notifications[0]?.message ?? "", /acp:agy/);
+
+    h.setActiveTools(["read", "bash"]);
+    await h.emit("session_tree", {});
+    assert.equal(h.getActiveTools().includes("antigravity"), true);
+
+    await h.emit(
+      "before_agent_start",
+      { systemPromptOptions: { skills: [] } },
+      { ...h.mockCtx, model: { provider: "virtual-router", id: "auto" } },
+    );
+
+    await h.emit("model_select", {}, { ...h.mockCtx, model: { provider: "other", id: "m" } });
+    assert.equal(h.statuses.at(-1), undefined);
+    assert.equal(h.getActiveTools().includes("antigravity"), false);
+  } finally {
+    await h.emit("session_shutdown", {});
+  }
+});
 
 test("in-flight refreshUsageSummary aborts cleanly across session_shutdown and stale ctx without unhandled rejections", async () => {
   const unhandled: unknown[] = [];
@@ -275,7 +266,10 @@ test("in-flight refreshUsageSummary aborts cleanly across session_shutdown and s
 
   try {
     for (const outcome of ["resolve", "reject"] as const) {
-      const harness = createStaleAwareExtensionHarness();
+      const h = createMockPiExtension({
+        flags: { "agy-tools": "agy" },
+        sessionId: "pi-stale-test",
+      });
       let capturedSignal: AbortSignal | undefined;
       let resolveFetch!: (report: { groups: never[] }) => void;
       let rejectFetch!: (error: Error) => void;
@@ -302,29 +296,24 @@ test("in-flight refreshUsageSummary aborts cleanly across session_shutdown and s
           }) as unknown as AgyRuntime,
       });
 
-      ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+      ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
-      await harness.emit("session_start", {});
+      await h.emit("session_start", {});
       assert.ok(capturedSignal);
       assert.equal(capturedSignal.aborted, false);
-      const statusCallsBeforeShutdown = harness.setStatusCalls.length;
+      const statusCallsBeforeShutdown = h.statuses.length;
 
-      await harness.emit("session_shutdown", {});
-      harness.setInvalidated(true);
+      await h.emit("session_shutdown", {});
+      h.setInvalidated(true);
       assert.equal(capturedSignal.aborted, true);
 
-      if (outcome === "resolve") {
-        resolveFetch({ groups: [] });
-      } else {
-        rejectFetch(new Error("usage check aborted"));
-      }
+      if (outcome === "resolve") resolveFetch({ groups: [] });
+      else rejectFetch(new Error("usage check aborted"));
       await new Promise((r) => setTimeout(r, 15));
 
-      assert.equal(harness.setStatusCalls.length, statusCallsBeforeShutdown);
+      assert.equal(h.statuses.length, statusCallsBeforeShutdown);
       assert.equal(unhandled.length, 0);
-      for (const sig of warmupCalls) {
-        assert.equal(sig?.aborted, true);
-      }
+      for (const sig of warmupCalls) assert.equal(sig?.aborted, true);
     }
   } finally {
     process.off("unhandledRejection", onUnhandled);
@@ -337,19 +326,12 @@ test("agent_settled refreshUsageSummary tolerates stale ctx even without session
   process.on("unhandledRejection", onUnhandled);
 
   try {
-    const harness = createStaleAwareExtensionHarness();
-    let resolveFetch!: (report: { groups: never[] }) => void;
+    const h = createMockPiExtension({ flags: { "agy-tools": "agy" } });
     let fetchCount = 0;
-
     const ext = createAntigravityExtension({
-      fetchUsage: () => {
+      fetchUsage: async () => {
         fetchCount += 1;
-        if (fetchCount === 1) {
-          return Promise.resolve({ groups: [] });
-        }
-        return new Promise((resolve) => {
-          resolveFetch = resolve;
-        });
+        return { groups: [] };
       },
       createRuntime: () =>
         ({
@@ -360,17 +342,16 @@ test("agent_settled refreshUsageSummary tolerates stale ctx even without session
         }) as unknown as AgyRuntime,
     });
 
-    ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
-    await harness.emit("session_start", {});
+    ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+    await h.emit("session_start", {});
     await new Promise((r) => setTimeout(r, 10));
-
-    await harness.emit("agent_settled", {});
+    await h.emit("agent_settled", {});
     assert.equal(fetchCount, 1);
-    harness.setInvalidated(true);
-    await harness.emit("agent_settled", {});
+    h.setInvalidated(true);
+    await h.emit("agent_settled", {});
 
-    // Also verify in-flight fetch resolves after ctx is invalidated without session_shutdown.
-    const harness2 = createStaleAwareExtensionHarness();
+    const h2 = createMockPiExtension({ flags: { "agy-tools": "agy" } });
+    let resolveFetch!: (report: { groups: never[] }) => void;
     let fetchCalls2 = 0;
     const ext2 = createAntigravityExtension({
       fetchUsage: () => {
@@ -387,16 +368,16 @@ test("agent_settled refreshUsageSummary tolerates stale ctx even without session
           settleAfterAgentEnd: async () => {},
         }) as unknown as AgyRuntime,
     });
-    ext2(harness2.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
-    await harness2.emit("agent_settled", {}); // activeCtx is undefined -> no-op
-    await harness2.emit("session_start", {});
+    ext2(h2.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+    await h2.emit("agent_settled", {});
+    await h2.emit("session_start", {});
     assert.equal(fetchCalls2, 1);
-    const beforeCount = harness2.setStatusCalls.length;
-    harness2.setInvalidated(true);
+    const beforeCount = h2.statuses.length;
+    h2.setInvalidated(true);
     resolveFetch({ groups: [] });
     await new Promise((r) => setTimeout(r, 15));
 
-    assert.equal(harness2.setStatusCalls.length, beforeCount);
+    assert.equal(h2.statuses.length, beforeCount);
     assert.equal(unhandled.length, 0);
   } finally {
     process.off("unhandledRejection", onUnhandled);
@@ -404,16 +385,14 @@ test("agent_settled refreshUsageSummary tolerates stale ctx even without session
 });
 
 test("refreshUsageSummary backs off after failure and resets backoff after /agy-usage success", async () => {
-  const harness = createStaleAwareExtensionHarness();
+  const h = createMockPiExtension({ flags: { "agy-tools": "agy" } });
   let fetchCalls = 0;
   let shouldFail = true;
 
   const ext = createAntigravityExtension({
     fetchUsage: async () => {
       fetchCalls += 1;
-      if (shouldFail) {
-        throw new Error("Please sign in to view account usage.");
-      }
+      if (shouldFail) throw new Error("Please sign in to view account usage.");
       return { groups: [] };
     },
     createRuntime: () =>
@@ -425,28 +404,26 @@ test("refreshUsageSummary backs off after failure and resets backoff after /agy-
       }) as unknown as AgyRuntime,
   });
 
-  ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+  ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
   try {
-    await harness.emit("session_start", {});
+    await h.emit("session_start", {});
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(fetchCalls, 1);
 
-    // Subsequent agent_settled while in error backoff must not immediately re-run fetchUsage.
-    await harness.emit("agent_settled", {});
+    await h.emit("agent_settled", {});
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(fetchCalls, 1);
 
-    // Manual /agy-usage (non-tui ctx.mode === undefined -> direct fetch) succeeds and resets backoff + refreshes TTL.
     shouldFail = false;
-    await harness.commands.get("agy-usage")?.handler("", harness.mockCtx);
+    await h.commands.get("agy-usage")?.handler("", h.mockCtx);
     assert.equal(fetchCalls, 2);
 
-    await harness.emit("agent_settled", {});
+    await h.emit("agent_settled", {});
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(fetchCalls, 2);
   } finally {
-    await harness.emit("session_shutdown", {});
+    await h.emit("session_shutdown", {});
   }
 });
 
@@ -456,7 +433,7 @@ test("background warmup cancels on shutdown and session_shutdown awaits in-fligh
   process.on("unhandledRejection", onUnhandled);
 
   try {
-    const harness = createStaleAwareExtensionHarness();
+    const h = createMockPiExtension({ flags: { "agy-tools": "agy" } });
     let warmupCount = 0;
     let resolveDispose!: () => void;
     let disposeFinished = false;
@@ -486,40 +463,31 @@ test("background warmup cancels on shutdown and session_shutdown awaits in-fligh
       },
     });
 
-    ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+    ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
-    // (a) session_shutdown before microtask prevents warmupClient from running.
-    const startTask = harness.emit("session_start", {});
-    const shutdownTask = harness.emit("session_shutdown", {});
-    await Promise.all([startTask, shutdownTask]);
+    await Promise.all([h.emit("session_start", {}), h.emit("session_shutdown", {})]);
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(warmupCount, 0);
     assert.equal(runtimeCreated, false);
 
-    // (b) Re-start session, allow warmup to create runtime, switch model out (triggering async prev.dispose()),
-    // then run session_shutdown and invalidate ctx while dispose() is in flight.
-    harness.setInvalidated(false);
-    await harness.emit("session_start", {});
+    h.setInvalidated(false);
+    await h.emit("session_start", {});
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(warmupCount, 1);
     assert.equal(runtimeCreated, true);
 
     blockDispose = true;
-    await harness.emit(
+    await h.emit(
       "model_select",
       {},
-      {
-        ...harness.mockCtx,
-        hasUI: true,
-        model: { provider: "other", id: "other-model" },
-      },
+      { ...h.mockCtx, hasUI: true, model: { provider: "other", id: "other-model" } },
     );
 
     let shutdownResolved = false;
-    const shutdownPromise = harness.emit("session_shutdown", {}).then(() => {
+    const shutdownPromise = h.emit("session_shutdown", {}).then(() => {
       shutdownResolved = true;
     });
-    harness.setInvalidated(true);
+    h.setInvalidated(true);
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(shutdownResolved, false);
     assert.equal(disposeFinished, false);
@@ -528,7 +496,7 @@ test("background warmup cancels on shutdown and session_shutdown awaits in-fligh
     await shutdownPromise;
     assert.equal(shutdownResolved, true);
     assert.equal(disposeFinished, true);
-    assert.equal(harness.workingMessageCalls.length, 0);
+    assert.equal(h.workingMessages.length, 0);
     assert.equal(unhandled.length, 0);
   } finally {
     process.off("unhandledRejection", onUnhandled);
@@ -541,23 +509,7 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
   process.env.PI_CODING_AGENT_DIR = agentDir;
 
   try {
-    const harness = createStaleAwareExtensionHarness();
-    let registeredConfig:
-      | {
-          refreshModels?: (context: {
-            allowNetwork: boolean;
-            force: boolean;
-            signal: AbortSignal;
-          }) => Promise<Array<{ id: string }>>;
-        }
-      | undefined;
-    const mockPi = {
-      ...harness.mockPi,
-      registerProvider(_id: string, config: typeof registeredConfig) {
-        registeredConfig = config;
-      },
-    };
-
+    const h = createMockPiExtension();
     const probeCalls: Array<{ timeoutMs?: number }> = [];
     let mode: "throw" | "empty" = "throw";
 
@@ -568,13 +520,12 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
         return [];
       },
     });
-    ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+    ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
-    const refreshModels = registeredConfig?.refreshModels;
+    const refreshModels = h.getProviderConfig()?.refreshModels;
     assert.ok(refreshModels);
     const controller = new AbortController();
 
-    // Background refresh uses 5s timeout and swallows probe errors, returning cached models.
     const bgResult = await refreshModels({
       allowNetwork: true,
       force: false,
@@ -583,7 +534,6 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
     assert.ok(bgResult.length > 0);
     assert.deepEqual(probeCalls, [{ timeoutMs: 5_000 }]);
 
-    // Forced refresh (/agy-models) uses probeAgyModels default timeout and surfaces errors.
     probeCalls.length = 0;
     await assert.rejects(
       () => refreshModels({ allowNetwork: true, force: true, signal: controller.signal }),
@@ -591,7 +541,6 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
     );
     assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
 
-    // Forced refresh returning [] also surfaces an explicit error instead of silently keeping stale models.
     mode = "empty";
     probeCalls.length = 0;
     await assert.rejects(
@@ -600,101 +549,15 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
     );
     assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
   } finally {
-    if (prevAgentDir === undefined) {
-      delete process.env.PI_CODING_AGENT_DIR;
-    } else {
-      process.env.PI_CODING_AGENT_DIR = prevAgentDir;
-    }
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     fs.rmSync(agentDir, { recursive: true, force: true });
   }
 });
 
-test("session_start(reason: fork) uses ACP session/fork for /clone and falls back safely otherwise", async () => {
+test("session_start(reason: fork) runs Turn-1 ACP session/fork for /clone and /tree+/clone, falling back safely", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-fork-ext-"));
   const tmpSessionsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-fork-jsonl-"));
-
-  function createForkExtensionHarness(initialBranch: unknown[], sessionId = "pi-clone-1") {
-    const handlers = new Map<
-      string,
-      Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
-    >();
-    const branchEntries = [...initialBranch];
-    let activeTools = ["read", "bash"];
-    let registeredProvider:
-      | {
-          streamSimple: ReturnType<typeof createAntigravityStreamSimple>;
-        }
-      | undefined;
-
-    const mockPi = {
-      registerFlag() {},
-      getFlag(name: string) {
-        return name === "agy-tools" ? "agy" : undefined;
-      },
-      getAllTools: () => [
-        { name: "read", description: "Read", parameters: {} },
-        { name: "bash", description: "Bash", parameters: {} },
-        { name: "antigravity", description: "", parameters: {}, exposure: "model-only" },
-      ],
-      getActiveTools: () => [...activeTools],
-      setActiveTools: (next: string[]) => {
-        activeTools = [...next];
-      },
-      getCommands: () => [],
-      registerProvider(
-        _id: string,
-        config: { streamSimple: typeof createAntigravityStreamSimple },
-      ) {
-        registeredProvider = config as unknown as typeof registeredProvider;
-      },
-      registerTool() {},
-      registerEntryRenderer() {},
-      registerCommand() {},
-      on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
-        const list = handlers.get(event) ?? [];
-        list.push(handler);
-        handlers.set(event, list);
-      },
-      appendEntry(customType: string, data: unknown) {
-        branchEntries.push({
-          type: "custom",
-          id: `entry-${branchEntries.length + 1}`,
-          parentId: null,
-          customType,
-          data,
-        });
-      },
-    };
-
-    const mockCtx = {
-      hasUI: true,
-      cwd: "/work",
-      model: { provider: "antigravity", id: "gemini-4-hydrogen" },
-      sessionManager: {
-        getSessionId: () => sessionId,
-        getBranch: () => branchEntries,
-        getEntries: () => branchEntries,
-      },
-      ui: {
-        theme: { fg: (_level: string, text: string) => text },
-        setStatus() {},
-        setWorkingMessage() {},
-        notify() {},
-      },
-    };
-
-    return {
-      mockPi,
-      mockCtx,
-      branchEntries,
-      getStreamSimple: () => registeredProvider?.streamSimple,
-      emit: async (event: string, payload: unknown) => {
-        for (const handler of handlers.get(event) ?? []) {
-          await handler(payload, mockCtx);
-        }
-      },
-    };
-  }
 
   const parentState: AgyConversationState = {
     version: 1,
@@ -748,277 +611,156 @@ test("session_start(reason: fork) uses ACP session/fork for /clone and falls bac
       .join("\n"),
   );
 
-  try {
-    // 1. Eager warmup forks during session_start(reason: "fork") and Turn 1 reuses forked session without seeding.
+  const forkTranscript = [
+    { role: "user", content: "old", timestamp: 1 },
     {
+      role: "assistant",
+      content: [{ type: "text", text: "old reply" }],
+      api: "antigravity-acp",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      usage: {} as never,
+      stopReason: "stop",
+      timestamp: 2,
+    },
+    { role: "user", content: "follow-up on clone", timestamp: 3 },
+  ];
+
+  try {
+    // 1. Direct /clone and /tree+/clone: warmup uses listSessions only; Turn 1 runs forkSession once without seeding.
+    for (const variant of ["direct-clone", "tree-plus-clone"] as const) {
       const calls: string[] = [];
       const prompts: Array<{ sessionId: string; text: string }> = [];
-      const harness = createForkExtensionHarness(parentEntries, "pi-clone-eager");
+      const h = createMockPiExtension({
+        flags: { "agy-tools": "agy" },
+        sessionId: `pi-${variant}`,
+        branchEntries: variant === "tree-plus-clone" ? parentEntries.slice(0, 2) : parentEntries,
+      });
       const ext = createAntigravityExtension({
         fetchUsage: async () => ({ groups: [] }),
         createRuntime: (deps) =>
           new AgyRuntime({
             ...deps,
             agentsDir,
-            checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-            createClient: () => ({
-              isAlive: true,
-              async initialize() {
-                calls.push("init");
-                return {
-                  protocolVersion: 1,
-                  agentCapabilities: { sessionCapabilities: { fork: {} } },
-                };
-              },
-              async newSession() {
-                calls.push("new");
-                return { sessionId: "agy-new-unexpected" };
-              },
-              async resumeSession(opts) {
-                calls.push(`resume:${opts.sessionId}`);
-                return { sessionId: opts.sessionId };
-              },
-              async forkSession(opts) {
-                calls.push(`fork:${opts.sessionId}:${opts.messageId}`);
-                return { sessionId: "agy-forked-1" };
-              },
-              async setConfigOption() {
-                return {};
-              },
-              cancelSession() {},
-              async prompt(sid, blocks, opts) {
-                const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
-                prompts.push({ sessionId: sid, text });
-                opts?.onUpdate?.({
-                  sessionUpdate: "agent_message_chunk",
-                  content: { type: "text", text: "fork-ok" },
-                });
-                return { stopReason: "end_turn" };
-              },
-              async dispose() {},
-            }),
+            checkBinary: stubCheckBinary,
+            createClient: () =>
+              createMockAcpClient({
+                async initialize() {
+                  calls.push("init");
+                  return {
+                    protocolVersion: 1,
+                    agentCapabilities: { sessionCapabilities: { fork: {} } },
+                  };
+                },
+                async listSessions() {
+                  calls.push("list");
+                  return { sessions: [] };
+                },
+                async newSession() {
+                  calls.push("new");
+                  return { sessionId: "agy-new-unexpected" };
+                },
+                async resumeSession(opts) {
+                  calls.push(`resume:${opts.sessionId}`);
+                  return { sessionId: opts.sessionId };
+                },
+                async forkSession(opts) {
+                  calls.push(`fork:${opts.sessionId}:${opts.messageId}`);
+                  return { sessionId: "agy-forked-1" };
+                },
+                async prompt(sid, blocks, opts) {
+                  prompts.push({
+                    sessionId: sid,
+                    text: blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n"),
+                  });
+                  opts?.onUpdate?.({
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "fork-ok" },
+                  });
+                  return { stopReason: "end_turn" };
+                },
+              }),
           }),
       });
-      ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+      ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
-      await harness.emit("session_start", {
+      await h.emit("session_start", {
         type: "session_start",
         reason: "fork",
         previousSessionFile: cleanParentFile,
       });
-      await new Promise((r) => setTimeout(r, 25));
-      assert.deepEqual(calls, ["init", "fork:agy-parent-1:step-4"]);
-      const forkedMarker = harness.branchEntries.at(-1) as { data?: AgyConversationState };
-      assert.equal(forkedMarker?.data?.conversationId, "agy-forked-1");
-      assert.equal(forkedMarker?.data?.turns, 2);
-      assert.equal(forkedMarker?.data?.lastMessageId, "step-4");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(calls, ["init", "list"]);
 
-      const streamSimple = harness.getStreamSimple();
-      assert.ok(streamSimple);
-      const res = await streamSimple(
-        testModel(),
-        makeTranscript([
-          { role: "user", content: "old", timestamp: 1 },
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "old reply" }],
-            api: "antigravity-acp",
-            provider: "antigravity",
-            model: "gemini-4-hydrogen",
-            usage: {} as never,
-            stopReason: "stop",
-            timestamp: 2,
-          },
-          { role: "user", content: "follow-up on clone", timestamp: 3 },
-        ]),
-        { sessionId: "pi-clone-eager" },
-      ).result();
+      const res = await h.getStreamSimple()!(testModel(), makeTranscript(forkTranscript), {
+        sessionId: `pi-${variant}`,
+      }).result();
       assert.equal(res.stopReason, "stop");
-      await harness.emit("agent_end", {});
+      await h.emit("agent_end", {});
+      assert.deepEqual(calls, ["init", "list", "fork:agy-parent-1:step-4"]);
       assert.deepEqual(prompts, [{ sessionId: "agy-forked-1", text: "follow-up on clone" }]);
-      const postTurnMarker = harness.branchEntries.at(-1) as { data?: AgyConversationState };
-      assert.equal(postTurnMarker?.data?.turns, 3);
-      await harness.emit("session_shutdown", {});
+      const marker = h.branchEntries.at(-1) as { data?: AgyConversationState };
+      assert.equal(marker?.data?.conversationId, "agy-forked-1");
+      assert.equal(marker?.data?.turns, 3);
+      await h.emit("session_shutdown", {});
     }
 
-    // 2. Turn 1 racing an in-flight background fork awaits warmup and reuses forked session without seeding.
-    {
-      let resolveFork!: (val: { sessionId: string }) => void;
-      const prompts: Array<{ sessionId: string; text: string }> = [];
-      let seenMessageId: string | undefined;
-      let newCount = 0;
-      const harness = createForkExtensionHarness(parentEntries, "pi-clone-inflight");
-      const ext = createAntigravityExtension({
-        fetchUsage: async () => ({ groups: [] }),
-        createRuntime: (deps) =>
-          new AgyRuntime({
-            ...deps,
-            agentsDir,
-            checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-            createClient: () => ({
-              isAlive: true,
-              async initialize() {
-                return {
-                  protocolVersion: 1,
-                  agentCapabilities: { sessionCapabilities: { fork: {} } },
-                };
-              },
-              async newSession() {
-                newCount += 1;
-                return { sessionId: "agy-new-unexpected" };
-              },
-              async resumeSession(opts) {
-                return { sessionId: opts.sessionId };
-              },
-              async forkSession(opts) {
-                seenMessageId = opts.messageId;
-                return await new Promise<{ sessionId: string }>((resolve) => {
-                  resolveFork = resolve;
-                });
-              },
-              async setConfigOption() {
-                return {};
-              },
-              cancelSession() {},
-              async prompt(sid, blocks, opts) {
-                const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
-                prompts.push({ sessionId: sid, text });
-                opts?.onUpdate?.({
-                  sessionUpdate: "agent_message_chunk",
-                  content: { type: "text", text: "inflight-ok" },
-                });
-                return { stopReason: "end_turn" };
-              },
-              async dispose() {},
-            }),
-          }),
-      });
-      ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
-
-      await harness.emit("session_start", {
-        type: "session_start",
-        reason: "fork",
-        previousSessionFile: cleanParentFile,
-      });
-      // Let microtask start warmupClient and enter forkSession before sending Turn 1.
-      await Promise.resolve();
-      await Promise.resolve();
-
-      const streamSimple = harness.getStreamSimple();
-      assert.ok(streamSimple);
-      const turnPromise = streamSimple(
-        testModel(),
-        makeTranscript([
-          { role: "user", content: "old", timestamp: 1 },
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "old reply" }],
-            api: "antigravity-acp",
-            provider: "antigravity",
-            model: "gemini-4-hydrogen",
-            usage: {} as never,
-            stopReason: "stop",
-            timestamp: 2,
-          },
-          { role: "user", content: "fast prompt", timestamp: 3 },
-        ]),
-        { sessionId: "pi-clone-inflight" },
-      ).result();
-
-      await new Promise((r) => setTimeout(r, 10));
-      resolveFork({ sessionId: "agy-forked-inflight" });
-      const res = await turnPromise;
-      assert.equal(res.stopReason, "stop");
-      assert.equal(newCount, 0);
-      assert.equal(seenMessageId, "step-4");
-      assert.deepEqual(prompts, [{ sessionId: "agy-forked-inflight", text: "fast prompt" }]);
-      await harness.emit("session_shutdown", {});
-    }
-
-    // 3. Fork RPC failure (-32002) and markers lacking lastMessageId both fall back cleanly to seeded newSession.
+    // 2. Fork RPC failure (-32002) and markers lacking lastMessageId both fall back cleanly to seeded newSession.
     for (const variant of ["fork-error", "missing-message-id"] as const) {
       let forkCount = 0;
       const prompts: Array<{ sessionId: string; text: string }> = [];
-      const harness = createForkExtensionHarness(
-        variant === "missing-message-id" ? noMessageIdEntries : parentEntries,
-        `pi-${variant}`,
-      );
+      const h = createMockPiExtension({
+        flags: { "agy-tools": "agy" },
+        sessionId: `pi-${variant}`,
+        branchEntries: variant === "missing-message-id" ? noMessageIdEntries : parentEntries,
+      });
       const ext = createAntigravityExtension({
         fetchUsage: async () => ({ groups: [] }),
         createRuntime: (deps) =>
           new AgyRuntime({
             ...deps,
             agentsDir,
-            checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-            createClient: () => ({
-              isAlive: true,
-              async initialize() {
-                return { protocolVersion: 1 };
-              },
-              async newSession() {
-                return { sessionId: `agy-seeded-${variant}` };
-              },
-              async resumeSession(opts) {
-                return { sessionId: opts.sessionId };
-              },
-              async forkSession() {
-                forkCount += 1;
-                throw Object.assign(new Error("Session not found (code -32002)"), {
-                  code: -32002,
-                });
-              },
-              async setConfigOption() {
-                return {};
-              },
-              cancelSession() {},
-              async prompt(sid, blocks, opts) {
-                const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
-                prompts.push({ sessionId: sid, text });
-                opts?.onUpdate?.({
-                  sessionUpdate: "agent_message_chunk",
-                  content: { type: "text", text: "fallback-ok" },
-                });
-                return { stopReason: "end_turn" };
-              },
-              async dispose() {},
-            }),
+            checkBinary: stubCheckBinary,
+            createClient: () =>
+              createMockAcpClient({
+                sessionId: `agy-seeded-${variant}`,
+                async forkSession() {
+                  forkCount += 1;
+                  throw Object.assign(new Error("Session not found (code -32002)"), {
+                    code: -32002,
+                  });
+                },
+                async prompt(sid, blocks, opts) {
+                  prompts.push({
+                    sessionId: sid,
+                    text: blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n"),
+                  });
+                  opts?.onUpdate?.({
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "fallback-ok" },
+                  });
+                  return { stopReason: "end_turn" };
+                },
+              }),
           }),
       });
-      ext(harness.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+      ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
-      await harness.emit("session_start", {
+      await h.emit("session_start", {
         type: "session_start",
         reason: "fork",
         previousSessionFile:
           variant === "missing-message-id" ? noMessageIdParentFile : cleanParentFile,
       });
-      await new Promise((r) => setTimeout(r, 20));
-      const streamSimple = harness.getStreamSimple();
-      assert.ok(streamSimple);
-      const res = await streamSimple(
-        testModel(),
-        makeTranscript([
-          { role: "user", content: "old", timestamp: 1 },
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "old reply" }],
-            api: "antigravity-acp",
-            provider: "antigravity",
-            model: "gemini-4-hydrogen",
-            usage: {} as never,
-            stopReason: "stop",
-            timestamp: 2,
-          },
-          { role: "user", content: "seeded fallback prompt", timestamp: 3 },
-        ]),
-        { sessionId: `pi-${variant}` },
-      ).result();
+      const res = await h.getStreamSimple()!(testModel(), makeTranscript(forkTranscript), {
+        sessionId: `pi-${variant}`,
+      }).result();
       assert.equal(res.stopReason, "stop");
       assert.equal(forkCount, variant === "fork-error" ? 1 : 0);
       assert.equal(prompts[0]?.sessionId, `agy-seeded-${variant}`);
       assert.match(prompts[0]?.text ?? "", /<conversation_history>/);
-      assert.match(prompts[0]?.text ?? "", /seeded fallback prompt$/);
-      await harness.emit("session_shutdown", {});
+      assert.match(prompts[0]?.text ?? "", /follow-up on clone$/);
+      await h.emit("session_shutdown", {});
     }
   } finally {
     fs.rmSync(agentsDir, { recursive: true, force: true });
@@ -1039,70 +781,17 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
   fs.ftruncateSync(hugeFd, 21 * 1024 * 1024);
   fs.closeSync(hugeFd);
 
-  const handlers = new Map<
-    string,
-    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
-  >();
-  const flagValues = new Map<string, unknown>();
-  let activeTools = ["read", "bash"];
-  let registeredProvider:
-    | {
-        streamSimple: ReturnType<typeof createAntigravityStreamSimple>;
-      }
-    | undefined;
-  let capturedBridge: AgyPiBridge | undefined;
-  const seenPrompts: Array<ReadonlyArray<{ type: string; text?: string; resource?: unknown }>> = [];
-  let releasePrompt1: (() => void) | undefined;
-  let capturedToolCallId = "";
-
-  const mockPi = {
-    registerFlag() {},
-    getFlag: (name: string) => flagValues.get(name),
-    getAllTools: () => [
+  const h = createMockPiExtension({
+    cwd: tmpDir,
+    sessionId: "pi-ext-toolres",
+    allTools: [
       { name: "read", description: "read file", parameters: {} },
       { name: "bash", description: "bash", parameters: {} },
     ],
-    getActiveTools: () => [...activeTools],
-    setActiveTools(next: string[]) {
-      activeTools = [...next];
-    },
-    getCommands: () => [],
-    registerProvider(_id: string, config: typeof registeredProvider) {
-      registeredProvider = config;
-    },
-    registerTool() {},
-    registerEntryRenderer() {},
-    registerCommand() {},
-    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
-      const list = handlers.get(event) ?? [];
-      list.push(handler);
-      handlers.set(event, list);
-    },
-    appendEntry() {},
-  };
-
-  const mockCtx = {
-    hasUI: true,
-    cwd: tmpDir,
-    model: { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text", "image"] },
-    sessionManager: {
-      getSessionId: () => "pi-ext-toolres",
-      getBranch: () => [],
-      getEntries: () => [],
-    },
-    ui: {
-      theme: { fg: (_level: string, text: string) => text },
-      setStatus() {},
-      setWorkingMessage() {},
-      notify() {},
-    },
-  };
-
-  const emitToolResult = async (event: Record<string, unknown>, ctx: unknown = mockCtx) => {
-    const list = handlers.get("tool_result") ?? [];
-    assert.equal(list.length, 1);
-    return await list[0]!(event, ctx);
-  };
+  });
+  let capturedBridge: AgyPiBridge | undefined;
+  const seenPrompts: Array<ReadonlyArray<{ type: string; text?: string; resource?: unknown }>> = [];
+  let releasePrompt1: (() => void) | undefined;
 
   const ext = createAntigravityExtension({
     fetchUsage: async () => ({ groups: [] }),
@@ -1111,81 +800,57 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
       return new AgyRuntime({
         ...deps,
         agentsDir,
-        checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-        createClient: () => ({
-          isAlive: true,
-          async initialize() {
-            return { protocolVersion: 1 };
-          },
-          async newSession() {
-            return { sessionId: "ext-media-sess" };
-          },
-          async resumeSession() {
-            return { sessionId: "ext-media-sess" };
-          },
-          async setConfigOption() {
-            return {};
-          },
-          cancelSession() {
-            releasePrompt1?.();
-          },
-          async prompt(_sid, blocks, opts) {
-            seenPrompts.push(blocks as (typeof seenPrompts)[number]);
-            if (seenPrompts.length === 1) {
-              opts?.signal?.addEventListener("abort", () => releasePrompt1?.(), { once: true });
+        checkBinary: stubCheckBinary,
+        createClient: () =>
+          createMockAcpClient({
+            sessionId: "ext-media-sess",
+            cancelSession() {
+              releasePrompt1?.();
+            },
+            async prompt(_sid, blocks, opts) {
+              seenPrompts.push(blocks as (typeof seenPrompts)[number]);
+              if (seenPrompts.length === 1) {
+                opts?.signal?.addEventListener("abort", () => releasePrompt1?.(), { once: true });
+                opts?.onUpdate?.({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-ext-1",
+                  name: "pi__read",
+                  title: "pi__read",
+                  status: "in_progress",
+                });
+                await callBridgeTool(
+                  capturedBridge!,
+                  "pi__read",
+                  { path: "guide.pdf" },
+                  { token: deps.bridgeToken ?? "" },
+                );
+                opts?.onUpdate?.({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc-ext-1",
+                  status: "completed",
+                });
+                await new Promise<void>((resolve) => {
+                  releasePrompt1 = resolve;
+                });
+                return { stopReason: "cancelled" };
+              }
               opts?.onUpdate?.({
-                sessionUpdate: "tool_call",
-                toolCallId: "tc-ext-1",
-                name: "pi__read",
-                title: "pi__read",
-                status: "in_progress",
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "ext-pdf-ok" },
               });
-              const res = await fetch(capturedBridge!.url!, {
-                method: "POST",
-                headers: {
-                  "content-type": "application/json",
-                  "x-pi-bridge-token": deps.bridgeToken ?? "",
-                },
-                body: JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: 1,
-                  method: "tools/call",
-                  params: { name: "pi__read", arguments: { path: "guide.pdf" } },
-                }),
-              });
-              await res.json();
-              opts?.onUpdate?.({
-                sessionUpdate: "tool_call_update",
-                toolCallId: "tc-ext-1",
-                status: "completed",
-              });
-              await new Promise<void>((resolve) => {
-                releasePrompt1 = resolve;
-              });
-              return { stopReason: "cancelled" };
-            }
-            opts?.onUpdate?.({
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "ext-pdf-ok" },
-            });
-            return { stopReason: "end_turn" };
-          },
-          async dispose() {},
-        }),
+              return { stopReason: "end_turn" };
+            },
+          }),
       });
     },
   });
 
-  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+  ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
   try {
-    flagValues.set("agy-tools", "pi");
-    for (const handler of handlers.get("before_agent_start") ?? []) {
-      await handler({ systemPromptOptions: { skills: [] } }, mockCtx);
-    }
-    const streamSimple = registeredProvider?.streamSimple;
-    assert.ok(streamSimple);
-
+    h.flagValues.set("agy-tools", "pi");
+    await h.emit("before_agent_start", { systemPromptOptions: { skills: [] } });
+    const streamSimple = h.getStreamSimple()!;
     const model = testModel();
     let messages: unknown[] = [{ role: "user", content: "read guide.pdf", timestamp: 1 }];
     const msg1 = await streamSimple(model, makeTranscript(messages), {
@@ -1193,62 +858,56 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
     }).result();
     const call = msg1.content.find((b) => b.type === "toolCall");
     assert.ok(call && call.type === "toolCall");
-    capturedToolCallId = call.id;
+    const capturedToolCallId = call.id;
 
-    // Excluded cases must all return undefined without modifying content.
-    assert.equal(
-      await emitToolResult({
-        toolCallId: "not-pending",
-        toolName: "read",
-        input: { path: "guide.pdf" },
-        content: [{ type: "text", text: "%PDF-1.4..." }],
-        isError: false,
-      }),
-      undefined,
-    );
-    assert.equal(
-      await emitToolResult({
-        toolCallId: capturedToolCallId,
-        toolName: "read",
-        input: { path: "guide.pdf", offset: 1, limit: 10 },
-        content: [{ type: "text", text: "%PDF-1.4..." }],
-        isError: false,
-      }),
-      undefined,
-    );
-    assert.equal(
-      await emitToolResult({
-        toolCallId: capturedToolCallId,
-        toolName: "read",
-        parentToolCallId: "codemode-parent-1",
-        input: { path: "guide.pdf" },
-        content: [{ type: "text", text: "%PDF-1.4..." }],
-        isError: false,
-      }),
-      undefined,
-    );
-    assert.equal(
-      await emitToolResult({
-        toolCallId: capturedToolCallId,
-        toolName: "read",
-        input: { path: "guide.pdf" },
-        content: [{ type: "text", text: "error" }],
-        isError: true,
-      }),
-      undefined,
-    );
-    assert.equal(
-      await emitToolResult({
-        toolCallId: capturedToolCallId,
-        toolName: "read",
-        input: { path: "guide.pdf" },
-        content: [{ type: "image", data: "aW1n", mimeType: "image/png" }],
-        isError: false,
-      }),
-      undefined,
-    );
-    assert.equal(
-      await emitToolResult(
+    const excludedPayloads = [
+      [
+        {
+          toolCallId: "not-pending",
+          toolName: "read",
+          input: { path: "guide.pdf" },
+          content: [{ type: "text", text: "%PDF-1.4..." }],
+          isError: false,
+        },
+      ],
+      [
+        {
+          toolCallId: capturedToolCallId,
+          toolName: "read",
+          input: { path: "guide.pdf", offset: 1, limit: 10 },
+          content: [{ type: "text", text: "%PDF-1.4..." }],
+          isError: false,
+        },
+      ],
+      [
+        {
+          toolCallId: capturedToolCallId,
+          toolName: "read",
+          parentToolCallId: "codemode-parent-1",
+          input: { path: "guide.pdf" },
+          content: [{ type: "text", text: "%PDF-1.4..." }],
+          isError: false,
+        },
+      ],
+      [
+        {
+          toolCallId: capturedToolCallId,
+          toolName: "read",
+          input: { path: "guide.pdf" },
+          content: [{ type: "text", text: "error" }],
+          isError: true,
+        },
+      ],
+      [
+        {
+          toolCallId: capturedToolCallId,
+          toolName: "read",
+          input: { path: "guide.pdf" },
+          content: [{ type: "image", data: "aW1n", mimeType: "image/png" }],
+          isError: false,
+        },
+      ],
+      [
         {
           toolCallId: capturedToolCallId,
           toolName: "read",
@@ -1256,13 +915,14 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
           content: [{ type: "text", text: "%PDF-1.4..." }],
           isError: false,
         },
-        { ...mockCtx, model: { provider: "openai", id: "gpt-4o", input: ["text", "image"] } },
-      ),
-      undefined,
-    );
+        { ...h.mockCtx, model: { provider: "openai", id: "gpt-4o", input: ["text", "image"] } },
+      ],
+    ] as const;
+    for (const [ev, ctx] of excludedPayloads) {
+      assert.equal(await h.emit("tool_result", ev, ctx), undefined);
+    }
 
-    // Oversized pending read returns a clean notice with details cleared and does NOT stage.
-    const hugeRes = (await emitToolResult({
+    const hugeRes = (await h.emit("tool_result", {
       toolCallId: capturedToolCallId,
       toolName: "read",
       input: { path: "huge.pdf" },
@@ -1270,12 +930,10 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
       details: { truncation: { truncated: true } },
       isError: false,
     })) as { content?: Array<{ type: string; text?: string }>; details?: unknown };
-    assert.ok(hugeRes);
-    assert.deepEqual(hugeRes.details, {});
-    assert.match(hugeRes.content?.[0]?.text ?? "", /exceeds Antigravity ACP 20 MB/);
+    assert.deepEqual(hugeRes?.details, {});
+    assert.match(hugeRes?.content?.[0]?.text ?? "", /exceeds Antigravity ACP 20 MB/);
 
-    // Valid pending bridged PDF read strips raw dump, clears details, and stages for Wave 2.
-    const replaced = (await emitToolResult({
+    const replaced = (await h.emit("tool_result", {
       toolCallId: capturedToolCallId,
       toolName: "read",
       input: { path: "guide.pdf" },
@@ -1283,9 +941,8 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
       details: { truncation: { truncated: true } },
       isError: false,
     })) as { content?: Array<{ type: string; text?: string }>; details?: unknown };
-    assert.ok(replaced);
-    assert.deepEqual(replaced.details, {});
-    assert.match(replaced.content?.[0]?.text ?? "", /^Read PDF file \[application\/pdf\] \(/);
+    assert.deepEqual(replaced?.details, {});
+    assert.match(replaced?.content?.[0]?.text ?? "", /^Read PDF file \[application\/pdf\] \(/);
 
     messages = [
       ...messages,
@@ -1313,9 +970,7 @@ test("createAntigravityExtension tool_result hook stages verified media for pend
       },
     });
   } finally {
-    for (const handler of handlers.get("session_shutdown") ?? []) {
-      await handler({}, mockCtx);
-    }
+    await h.emit("session_shutdown", {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
@@ -1332,57 +987,15 @@ test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged 
   fs.closeSync(fdHuge);
   fs.writeFileSync(smallPdfPath, "%PDF-1.4\nhello");
 
-  const flagValues = new Map<string, unknown>();
-  const handlers = new Map<
-    string,
-    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
-  >();
-  let registeredProvider:
-    | { streamSimple: ReturnType<typeof createAntigravityStreamSimple> }
-    | undefined;
-  let capturedBridge: AgyPiBridge | undefined;
-  let releasePrompt1: (() => void) | undefined;
-
-  const mockPi = {
-    registerFlag() {},
-    getFlag: (name: string) => flagValues.get(name),
-    getAllTools: () => [{ name: "read", description: "Read", parameters: {} }],
-    getActiveTools: () => ["read"],
-    setActiveTools() {},
-    getCommands: () => [],
-    registerProvider(_id: string, config: typeof registeredProvider) {
-      registeredProvider = config;
-    },
-    registerTool() {},
-    registerEntryRenderer() {},
-    registerCommand() {},
-    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
-      const list = handlers.get(event) ?? [];
-      list.push(handler);
-      handlers.set(event, list);
-    },
-    appendEntry() {},
-  };
-
-  const mockCtx = {
+  const h = createMockPiExtension({
     hasUI: false,
     cwd: workDir,
-    model: { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text", "image"] },
-    sessionManager: {
-      getSessionId: () => "pi-preflight",
-      getBranch: () => [],
-      getEntries: () => [],
-    },
-    ui: { theme: { fg: (_l: string, t: string) => t }, setStatus() {}, notify() {} },
-  };
-
-  const emitToolCall = async (event: Record<string, unknown>) => {
-    for (const handler of handlers.get("tool_call") ?? []) {
-      const res = await handler(event, mockCtx);
-      if (res !== undefined) return res;
-    }
-    return undefined;
-  };
+    sessionId: "pi-preflight",
+    activeTools: ["read"],
+    allTools: [{ name: "read", description: "Read", parameters: {} }],
+  });
+  let capturedBridge: AgyPiBridge | undefined;
+  let releasePrompt1: (() => void) | undefined;
 
   const ext = createAntigravityExtension({
     fetchUsage: async () => ({ groups: [] }),
@@ -1391,67 +1004,43 @@ test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged 
       return new AgyRuntime({
         ...deps,
         agentsDir,
-        checkBinary: async () => ({ binary: "agy", version: "1.5.28" }),
-        createClient: () => ({
-          isAlive: true,
-          async initialize() {
-            return { protocolVersion: 1 };
-          },
-          async newSession() {
-            return { sessionId: "preflight-sess" };
-          },
-          async resumeSession() {
-            return { sessionId: "preflight-sess" };
-          },
-          async setConfigOption() {
-            return {};
-          },
-          cancelSession() {
-            releasePrompt1?.();
-          },
-          async prompt(_sid, _blocks, opts) {
-            opts?.onUpdate?.({
-              sessionUpdate: "tool_call",
-              toolCallId: "tc-pf-1",
-              name: "pi__read",
-              title: "pi__read",
-              status: "in_progress",
-            });
-            await fetch(capturedBridge!.url!, {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                "x-pi-bridge-token": deps.bridgeToken ?? "",
-              },
-              body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: 1,
-                method: "tools/call",
-                params: { name: "pi__read", arguments: { path: "huge.pdf" } },
-              }),
-            });
-            await new Promise<void>((resolve) => {
-              releasePrompt1 = resolve;
-            });
-            return { stopReason: "cancelled" };
-          },
-          async dispose() {},
-        }),
+        checkBinary: stubCheckBinary,
+        createClient: () =>
+          createMockAcpClient({
+            sessionId: "preflight-sess",
+            cancelSession() {
+              releasePrompt1?.();
+            },
+            async prompt(_sid, _blocks, opts) {
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call",
+                toolCallId: "tc-pf-1",
+                name: "pi__read",
+                title: "pi__read",
+                status: "in_progress",
+              });
+              await callBridgeTool(
+                capturedBridge!,
+                "pi__read",
+                { path: "huge.pdf" },
+                { token: deps.bridgeToken ?? "" },
+              );
+              await new Promise<void>((resolve) => {
+                releasePrompt1 = resolve;
+              });
+              return { stopReason: "cancelled" };
+            },
+          }),
       });
     },
   });
 
-  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+  ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
   try {
-    flagValues.set("agy-tools", "pi");
-    for (const handler of handlers.get("before_agent_start") ?? []) {
-      await handler({ systemPromptOptions: { skills: [] } }, mockCtx);
-    }
-    const streamSimple = registeredProvider?.streamSimple;
-    assert.ok(streamSimple);
-
-    const msg1 = await streamSimple(
+    h.flagValues.set("agy-tools", "pi");
+    await h.emit("before_agent_start", { systemPromptOptions: { skills: [] } });
+    const msg1 = await h.getStreamSimple()!(
       testModel(),
       makeTranscript([{ role: "user", content: "read huge.pdf", timestamp: 1 }]),
       { sessionId: "pi-preflight" },
@@ -1459,7 +1048,7 @@ test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged 
     const call = msg1.content.find((b) => b.type === "toolCall");
     assert.ok(call && call.type === "toolCall");
 
-    const blocked = (await emitToolCall({
+    const blocked = (await h.emit("tool_call", {
       toolCallId: call.id,
       toolName: "read",
       input: { path: "huge.pdf" },
@@ -1468,7 +1057,7 @@ test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged 
     assert.match(blocked?.reason ?? "", /exceeds inline|21\.0 MB/);
 
     assert.equal(
-      await emitToolCall({
+      await h.emit("tool_call", {
         toolCallId: call.id,
         toolName: "read",
         input: { path: "small.pdf" },
@@ -1476,7 +1065,7 @@ test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged 
       undefined,
     );
     assert.equal(
-      await emitToolCall({
+      await h.emit("tool_call", {
         toolCallId: "not-pending",
         toolName: "read",
         input: { path: "huge.pdf" },
@@ -1484,9 +1073,7 @@ test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged 
       undefined,
     );
   } finally {
-    for (const handler of handlers.get("session_shutdown") ?? []) {
-      await handler({}, mockCtx);
-    }
+    await h.emit("session_shutdown", {});
     fs.rmSync(workDir, { recursive: true, force: true });
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
@@ -1494,50 +1081,15 @@ test("createAntigravityExtension tool_call hook pre-flight blocks >20MB bridged 
 
 test("createAntigravityExtension dynamically gates native wrapper replay on active tools", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-subagent-gate-"));
-  const handlers = new Map<
-    string,
-    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
-  >();
-  let activeTools: string[] = ["read", "antigravity"];
-  let registeredProvider:
-    | { streamSimple: ReturnType<typeof createAntigravityStreamSimple> }
-    | undefined;
-  let promptSeq = 0;
-
-  const mockPi = {
-    registerFlag() {},
-    getFlag: () => undefined,
-    getAllTools: () => [{ name: "read", description: "Read", parameters: {} }],
-    getActiveTools: () => [...activeTools],
-    setActiveTools(next: string[]) {
-      activeTools = [...next];
-    },
-    getCommands: () => [],
-    registerProvider(_id: string, config: typeof registeredProvider) {
-      registeredProvider = config;
-    },
-    registerTool() {},
-    registerEntryRenderer() {},
-    registerCommand() {},
-    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
-      const list = handlers.get(event) ?? [];
-      list.push(handler);
-      handlers.set(event, list);
-    },
-    appendEntry() {},
-  };
-
-  const mockCtx = {
+  const h = createMockPiExtension({
     hasUI: false,
     cwd: os.tmpdir(),
+    sessionId: "pi-subagent-gate",
+    activeTools: ["read", "antigravity"],
+    allTools: [{ name: "read", description: "Read", parameters: {} }],
     model: { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text"] },
-    sessionManager: {
-      getSessionId: () => "pi-subagent-gate",
-      getBranch: () => [],
-      getEntries: () => [],
-    },
-    ui: { theme: { fg: (_l: string, t: string) => t }, setStatus() {}, notify() {} },
-  };
+  });
+  let promptSeq = 0;
 
   const ext = createAntigravityExtension({
     fetchUsage: async () => ({ groups: [] }),
@@ -1545,59 +1097,42 @@ test("createAntigravityExtension dynamically gates native wrapper replay on acti
       new AgyRuntime({
         ...deps,
         agentsDir,
-        checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
-        createClient: () => ({
-          isAlive: true,
-          async initialize() {
-            return { protocolVersion: 1 };
-          },
-          async newSession() {
-            return { sessionId: "gate-sess" };
-          },
-          async resumeSession() {
-            return { sessionId: "gate-sess" };
-          },
-          async setConfigOption() {
-            return {};
-          },
-          cancelSession() {},
-          async prompt(_sid, _blocks, opts) {
-            promptSeq += 1;
-            const callId = `native-${promptSeq}`;
-            opts?.onUpdate?.({
-              sessionUpdate: "tool_call",
-              toolCallId: callId,
-              title: "hindsight_search_pages",
-              status: "in_progress",
-            });
-            opts?.onUpdate?.({
-              sessionUpdate: "tool_call_update",
-              toolCallId: callId,
-              status: "completed",
-              rawOutput: { content: [{ type: "text", text: "page hit" }] },
-            });
-            opts?.onUpdate?.({
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: `reply-${promptSeq}` },
-            });
-            return { stopReason: "end_turn" };
-          },
-          async dispose() {},
-        }),
+        checkBinary: stubCheckBinary,
+        createClient: () =>
+          createMockAcpClient({
+            sessionId: "gate-sess",
+            async prompt(_sid, _blocks, opts) {
+              promptSeq += 1;
+              const callId = `native-${promptSeq}`;
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call",
+                toolCallId: callId,
+                title: "hindsight_search_pages",
+                status: "in_progress",
+              });
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call_update",
+                toolCallId: callId,
+                status: "completed",
+                rawOutput: { content: [{ type: "text", text: "page hit" }] },
+              });
+              opts?.onUpdate?.({
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: `reply-${promptSeq}` },
+              });
+              return { stopReason: "end_turn" };
+            },
+          }),
       }),
   });
 
-  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+  ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
   try {
-    for (const handler of handlers.get("session_start") ?? []) {
-      await handler({ reason: "startup" }, mockCtx);
-    }
-    const streamSimple = registeredProvider?.streamSimple;
-    assert.ok(streamSimple);
+    await h.emit("session_start", { reason: "startup" });
+    const streamSimple = h.getStreamSimple()!;
 
-    // Simulate pi-subagents restricting active tools and stripping `antigravity`.
-    mockPi.setActiveTools(["read"]);
+    h.mockPi.setActiveTools(["read"]);
     const m1 = await streamSimple(
       testModel(),
       makeTranscript([{ role: "user", content: "turn 1", timestamp: 1 }]),
@@ -1609,8 +1144,7 @@ test("createAntigravityExtension dynamically gates native wrapper replay on acti
       [],
     );
 
-    // Re-enabling `antigravity` restores wrapper replay.
-    mockPi.setActiveTools(["read", "antigravity"]);
+    h.mockPi.setActiveTools(["read", "antigravity"]);
     const m2 = await streamSimple(
       testModel(),
       makeTranscript([
@@ -1625,23 +1159,22 @@ test("createAntigravityExtension dynamically gates native wrapper replay on acti
     assert.equal(calls.length, 1);
     assert.equal(calls[0]?.name, "antigravity");
   } finally {
-    for (const handler of handlers.get("session_shutdown") ?? []) {
-      await handler({}, mockCtx);
-    }
+    await h.emit("session_shutdown", {});
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
 });
 
 test("session_shutdown keeps HTTP bridge alive for client DELETE /mcp until runtime dispose finishes", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-shutdown-order-"));
-  const flagValues = new Map<string, unknown>([["agy-tools", "pi"]]);
-  const handlers = new Map<
-    string,
-    Array<(event: unknown, ctx: unknown) => Promise<unknown> | unknown>
-  >();
-  let registeredProvider:
-    | { streamSimple: ReturnType<typeof createAntigravityStreamSimple> }
-    | undefined;
+  const h = createMockPiExtension({
+    flags: { "agy-tools": "pi" },
+    hasUI: false,
+    cwd: os.tmpdir(),
+    sessionId: "pi-shutdown-order",
+    activeTools: ["read", "antigravity"],
+    allTools: [{ name: "read", description: "Read", parameters: {} }],
+    model: { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text"] },
+  });
   let capturedBridge: AgyPiBridge | undefined;
   let capturedToken = "";
   let releaseDispose: (() => void) | undefined;
@@ -1655,39 +1188,6 @@ test("session_shutdown keeps HTTP bridge alive for client DELETE /mcp until runt
     enterDispose = resolve;
   });
 
-  const mockPi = {
-    registerFlag() {},
-    getFlag: (name: string) => flagValues.get(name),
-    getAllTools: () => [{ name: "read", description: "Read", parameters: {} }],
-    getActiveTools: () => ["read", "antigravity"],
-    setActiveTools() {},
-    getCommands: () => [],
-    registerProvider(_id: string, config: typeof registeredProvider) {
-      registeredProvider = config;
-    },
-    registerTool() {},
-    registerEntryRenderer() {},
-    registerCommand() {},
-    on(event: string, handler: (event: unknown, ctx: unknown) => Promise<unknown> | unknown) {
-      const list = handlers.get(event) ?? [];
-      list.push(handler);
-      handlers.set(event, list);
-    },
-    appendEntry() {},
-  };
-
-  const mockCtx = {
-    hasUI: false,
-    cwd: os.tmpdir(),
-    model: { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text"] },
-    sessionManager: {
-      getSessionId: () => "pi-shutdown-order",
-      getBranch: () => [],
-      getEntries: () => [],
-    },
-    ui: { theme: { fg: (_l: string, t: string) => t }, setStatus() {}, notify() {} },
-  };
-
   const ext = createAntigravityExtension({
     fetchUsage: async () => ({ groups: [] }),
     createRuntime: (deps) => {
@@ -1696,61 +1196,44 @@ test("session_shutdown keeps HTTP bridge alive for client DELETE /mcp until runt
       return new AgyRuntime({
         ...deps,
         agentsDir,
-        checkBinary: async () => ({ binary: "agy", version: "1.5.29" }),
-        createClient: () => ({
-          isAlive: true,
-          async initialize() {
-            return { protocolVersion: 1 };
-          },
-          async newSession() {
-            return { sessionId: "shutdown-order-sess" };
-          },
-          async resumeSession() {
-            return { sessionId: "shutdown-order-sess" };
-          },
-          async setConfigOption() {
-            return {};
-          },
-          cancelSession() {
-            releasePrompt?.();
-          },
-          async prompt(_sid, _blocks, opts) {
-            enterPrompt?.();
-            opts?.onUpdate?.({
-              sessionUpdate: "tool_call",
-              toolCallId: "tc-so-1",
-              name: "pi__read",
-              title: "pi__read",
-              status: "in_progress",
-            });
-            await new Promise<void>((resolve) => {
-              releasePrompt = resolve;
-            });
-            return { stopReason: "cancelled" };
-          },
-          async dispose() {
-            enterDispose?.();
-            await new Promise<void>((resolve) => {
-              releaseDispose = resolve;
-            });
-          },
-        }),
+        checkBinary: stubCheckBinary,
+        createClient: () =>
+          createMockAcpClient({
+            sessionId: "shutdown-order-sess",
+            cancelSession() {
+              releasePrompt?.();
+            },
+            async prompt(_sid, _blocks, opts) {
+              enterPrompt?.();
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call",
+                toolCallId: "tc-so-1",
+                name: "pi__read",
+                title: "pi__read",
+                status: "in_progress",
+              });
+              await new Promise<void>((resolve) => {
+                releasePrompt = resolve;
+              });
+              return { stopReason: "cancelled" };
+            },
+            async dispose() {
+              enterDispose?.();
+              await new Promise<void>((resolve) => {
+                releaseDispose = resolve;
+              });
+            },
+          }),
       });
     },
   });
 
-  ext(mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+  ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
   let shutDownStarted = false;
   try {
-    for (const handler of handlers.get("before_agent_start") ?? []) {
-      await handler({ systemPromptOptions: { skills: [] } }, mockCtx);
-    }
-    const streamSimple = registeredProvider?.streamSimple;
-    assert.ok(streamSimple);
-
-    // Kick off a turn, wait until runtime owns the bridge handler, then fire an in-flight bridged tool call.
-    const turnPromise = streamSimple(
+    await h.emit("before_agent_start", { systemPromptOptions: { skills: [] } });
+    const turnPromise = h.getStreamSimple()!(
       testModel(),
       makeTranscript([{ role: "user", content: "read", timestamp: 1 }]),
       { sessionId: "pi-shutdown-order" },
@@ -1762,10 +1245,7 @@ test("session_shutdown keeps HTTP bridge alive for client DELETE /mcp until runt
 
     const inflightBridgeCall = fetch(bridgeUrl, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-pi-bridge-token": capturedToken,
-      },
+      headers: { "content-type": "application/json", "x-pi-bridge-token": capturedToken },
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
@@ -1779,11 +1259,8 @@ test("session_shutdown keeps HTTP bridge alive for client DELETE /mcp until runt
     }
 
     shutDownStarted = true;
-    const shutdownPromise = Promise.all(
-      (handlers.get("session_shutdown") ?? []).map((handler) => handler({}, mockCtx)),
-    );
+    const shutdownPromise = h.emit("session_shutdown", {});
 
-    // Bridged HTTP call must unblock immediately with isError: true when shutdown starts.
     const bridgeCallRes = await inflightBridgeCall;
     assert.equal(bridgeCallRes.status, 200);
     const bridgeCallJson = (await bridgeCallRes.json()) as { result?: { isError?: boolean } };
@@ -1792,7 +1269,6 @@ test("session_shutdown keeps HTTP bridge alive for client DELETE /mcp until runt
     await disposeEntered;
     assert.equal(capturedBridge?.running, true);
 
-    // Simulated agy ACP shutdown sending DELETE /mcp while client.dispose() is still closing.
     const deleteRes = await fetch(bridgeUrl, {
       method: "DELETE",
       headers: { "x-pi-bridge-token": capturedToken },
@@ -1807,11 +1283,7 @@ test("session_shutdown keeps HTTP bridge alive for client DELETE /mcp until runt
   } finally {
     releasePrompt?.();
     releaseDispose?.();
-    if (!shutDownStarted) {
-      for (const handler of handlers.get("session_shutdown") ?? []) {
-        await handler({}, mockCtx);
-      }
-    }
+    if (!shutDownStarted) await h.emit("session_shutdown", {});
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
 });

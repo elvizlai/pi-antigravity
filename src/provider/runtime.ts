@@ -48,7 +48,6 @@ import {
   type AgyAcpClientLike,
   AgyFirstResponseTimeoutError,
   type AgyRuntimeDeps,
-  type AgyWarmupForkOptions,
   buildBridgeMcpServer,
   composeSystemPromptAppend,
   computeEffectiveTimeoutMs,
@@ -90,7 +89,7 @@ interface ActiveTurn {
   orphanedCallIds: Set<string>;
   interruptingReason?: string;
   noteFirstResponse: () => void;
-  isFirstResponseSeen?: () => boolean;
+  isFirstResponseSeen: () => boolean;
   isAbortRequested: () => boolean;
   noteBridgeCall: () => void;
   requestAbort: () => void;
@@ -287,11 +286,10 @@ export class AgyRuntime {
     await task;
   }
 
-  /** Pre-start and boot `agy acp` (+ optional `/fork` pre-branch) without creating an empty ACP conversation. */
+  /** Pre-start and boot `agy acp` without creating an empty ACP conversation. */
   async warmupClient(params?: {
     env?: Record<string, string>;
     signal?: AbortSignal;
-    fork?: AgyWarmupForkOptions;
   }): Promise<void> {
     if (this.#activeTurn?.controller.isSettled) {
       this.#activeTurn = undefined;
@@ -314,60 +312,14 @@ export class AgyRuntime {
         signal,
         timeoutMs,
       });
-      if (signal.aborted || this.#activeTurn) return;
-
-      if (!params?.fork) {
-        if (this.#clientWarmed || !client.listSessions) return;
-        try {
-          await client.listSessions({ signal, timeoutMs });
-          if (this.#client === client) {
-            this.#clientWarmed = true;
-          }
-        } catch (err) {
-          if (isAcpAuthRequiredError(err) || isFatalSessionSetupError(err, signal, client)) {
-            await this.#disposeClient(50);
-          }
-        }
+      if (signal.aborted || this.#activeTurn || this.#clientWarmed || !client.listSessions) {
         return;
       }
-
-      if (this.#conversationId || !client.forkSession) {
-        return;
-      }
-      const { piSessionId, source, onForked } = params.fork;
       try {
-        const forked = await client.forkSession({
-          sessionId: source.conversationId,
-          cwd: this.#deps.cwd,
-          mcpServers: [],
-          messageId: source.messageId,
-          signal,
-          timeoutMs,
-        });
+        await client.listSessions({ signal, timeoutMs });
         if (this.#client === client) {
           this.#clientWarmed = true;
         }
-        if (signal.aborted || this.#activeTurn) {
-          await client.closeSession?.(forked.sessionId).catch(() => {});
-          return;
-        }
-        this.#conversationId = forked.sessionId;
-        this.#piSessionId = piSessionId;
-        this.#turns = source.turns;
-        this.#skipHistorySeed = false;
-        this.#sessionUserSystemPromptAppend = undefined;
-        this.#failedResumeIds.clear();
-        this.#failedForkKeys.clear();
-        this.#forkedFromKey = undefined;
-        onForked?.({
-          version: 1,
-          kind: "conversation",
-          sessionId: piSessionId,
-          conversationId: forked.sessionId,
-          cwd: this.#deps.cwd,
-          turns: source.turns,
-          lastMessageId: source.messageId,
-        });
       } catch (err) {
         if (isAcpAuthRequiredError(err) || isFatalSessionSetupError(err, signal, client)) {
           await this.#disposeClient(50);
@@ -602,6 +554,7 @@ export class AgyRuntime {
       piSessionId: string;
       branchEntries: readonly SessionEntryLike[];
       allEntries?: readonly SessionEntryLike[];
+      forkSource?: AgyForkSource;
       mcpServers: readonly AcpHttpMcpServer[];
       bridgeServerName?: string;
       catalogRevision: number;
@@ -792,12 +745,47 @@ export class AgyRuntime {
       this.#inTurnContinuation = undefined;
     }
 
-    const branchState = resolveAgyBranchState(
+    const tryReuseOpenedSession = async (options?: {
+      requireZeroTurns?: boolean;
+      preserveForkKey?: boolean;
+      allowCatalogRefresh?: boolean;
+    }): Promise<
+      | { sessionId: string; configOptions?: AgyAcpConfigOption[]; reusedExisting: boolean }
+      | undefined
+    > => {
+      if (
+        !this.#openedOnClient ||
+        this.#client !== client ||
+        this.#piSessionId !== params.piSessionId ||
+        (options?.requireZeroTurns && this.#turns !== 0)
+      ) {
+        return undefined;
+      }
+      if (!catalogStale) {
+        return {
+          sessionId: this.#openedOnClient,
+          configOptions: this.#configOptions,
+          reusedExisting: true,
+        };
+      }
+      if (options?.allowCatalogRefresh === false) {
+        return undefined;
+      }
+      const refreshed = await tryResume(this.#openedOnClient, undefined, options?.preserveForkKey);
+      return refreshed ? { ...refreshed, reusedExisting: false } : undefined;
+    };
+
+    const resolvedBranch = resolveAgyBranchState(
       params.piSessionId,
       this.#deps.cwd,
       params.branchEntries,
       params.allEntries,
     );
+    const branchState =
+      params.forkSource &&
+      (resolvedBranch.status === "invalidated" || resolvedBranch.status === "none")
+        ? ({ status: "fork", source: params.forkSource } as const)
+        : resolvedBranch;
 
     switch (branchState.status) {
       case "active": {
@@ -843,21 +831,9 @@ export class AgyRuntime {
       case "fork": {
         this.#skipHistorySeed = false;
         const forkKey = `${branchState.source.conversationId}:${branchState.source.messageId}`;
-        if (
-          this.#openedOnClient &&
-          this.#client === client &&
-          this.#piSessionId === params.piSessionId &&
-          this.#forkedFromKey === forkKey
-        ) {
-          if (!catalogStale) {
-            return {
-              sessionId: this.#openedOnClient,
-              configOptions: this.#configOptions,
-              reusedExisting: true,
-            };
-          }
-          const refreshed = await tryResume(this.#openedOnClient, undefined, true);
-          if (refreshed) return { ...refreshed, reusedExisting: false };
+        if (this.#forkedFromKey === forkKey) {
+          const reused = await tryReuseOpenedSession({ preserveForkKey: true });
+          if (reused) return reused;
         }
         if (!this.#failedForkKeys.has(forkKey)) {
           if (this.#openedOnClient) {
@@ -867,22 +843,8 @@ export class AgyRuntime {
           if (forked) return { ...forked, reusedExisting: false };
           this.#failedForkKeys.add(forkKey);
         }
-        if (
-          this.#openedOnClient &&
-          this.#client === client &&
-          this.#piSessionId === params.piSessionId &&
-          this.#turns === 0
-        ) {
-          if (!catalogStale) {
-            return {
-              sessionId: this.#openedOnClient,
-              configOptions: this.#configOptions,
-              reusedExisting: true,
-            };
-          }
-          const refreshed = await tryResume(this.#openedOnClient);
-          if (refreshed) return { ...refreshed, reusedExisting: false };
-        }
+        const reused = await tryReuseOpenedSession({ requireZeroTurns: true });
+        if (reused) return reused;
         await closeOpenedOnClient();
         this.#conversationId = undefined;
         this.#turns = 0;
@@ -893,22 +855,8 @@ export class AgyRuntime {
       case "invalidated":
       case "reset": {
         this.#skipHistorySeed = branchState.status === "reset";
-        if (
-          this.#openedOnClient &&
-          this.#client === client &&
-          this.#piSessionId === params.piSessionId &&
-          this.#turns === 0
-        ) {
-          if (!catalogStale) {
-            return {
-              sessionId: this.#openedOnClient,
-              configOptions: this.#configOptions,
-              reusedExisting: true,
-            };
-          }
-          const refreshed = await tryResume(this.#openedOnClient);
-          if (refreshed) return { ...refreshed, reusedExisting: false };
-        }
+        const reused = await tryReuseOpenedSession({ requireZeroTurns: true });
+        if (reused) return reused;
         await closeOpenedOnClient();
         this.#conversationId = undefined;
         this.#turns = 0;
@@ -917,18 +865,8 @@ export class AgyRuntime {
 
       case "none": {
         this.#skipHistorySeed = false;
-        if (
-          this.#openedOnClient &&
-          this.#client === client &&
-          this.#piSessionId === params.piSessionId &&
-          !catalogStale
-        ) {
-          return {
-            sessionId: this.#openedOnClient,
-            configOptions: this.#configOptions,
-            reusedExisting: true,
-          };
-        }
+        const reused = await tryReuseOpenedSession({ allowCatalogRefresh: false });
+        if (reused) return reused;
         if (this.#openedOnClient && this.#openedOnClient !== this.#conversationId) {
           await closeOpenedOnClient();
           if (this.#turns === 0) {
@@ -974,6 +912,7 @@ export class AgyRuntime {
     sessionId: string;
     branchEntries: readonly SessionEntryLike[];
     allEntries?: readonly SessionEntryLike[];
+    forkSource?: AgyForkSource;
     env?: Record<string, string>;
     signal?: AbortSignal;
     timeoutMs?: number;
@@ -1016,6 +955,7 @@ export class AgyRuntime {
         piSessionId: params.sessionId,
         branchEntries: params.branchEntries,
         allEntries: params.allEntries,
+        forkSource: params.forkSource,
         mcpServers,
         bridgeServerName,
         catalogRevision,
@@ -1044,6 +984,7 @@ export class AgyRuntime {
           piSessionId: params.sessionId,
           branchEntries: params.branchEntries,
           allEntries: params.allEntries,
+          forkSource: params.forkSource,
           mcpServers,
           bridgeServerName,
           catalogRevision,
@@ -1104,6 +1045,7 @@ export class AgyRuntime {
         sessionId: params.sessionId,
         branchEntries: params.branchEntries,
         allEntries: params.allEntries,
+        forkSource: params.forkSource,
         env: params.env,
         signal: params.signal,
         timeoutMs: effectiveTimeoutMs,
@@ -1300,7 +1242,7 @@ export class AgyRuntime {
         }
 
         const continueConversationId =
-          this.#turns > 0 || active.isFirstResponseSeen?.() ? active.sessionId : undefined;
+          this.#turns > 0 || active.isFirstResponseSeen() ? active.sessionId : undefined;
         await this.#interruptActiveTurn(active, {
           messages: params.messages,
           samePiSession: true,
@@ -1370,7 +1312,7 @@ export class AgyRuntime {
 
         continuationMediaBatches = active.pendingToolMediaBatches.splice(0);
         const continueConversationId =
-          this.#turns > 0 || active.isFirstResponseSeen?.() ? active.sessionId : undefined;
+          this.#turns > 0 || active.isFirstResponseSeen() ? active.sessionId : undefined;
         await this.#interruptActiveTurn(active, {
           samePiSession: true,
           signal: params.signal,
@@ -1382,7 +1324,7 @@ export class AgyRuntime {
         const steeredBatches = samePiSession ? [...active.pendingToolMediaBatches] : [];
         active.pendingToolMediaBatches.length = 0;
         const continueConversationId =
-          samePiSession && (this.#turns > 0 || active.isFirstResponseSeen?.())
+          samePiSession && (this.#turns > 0 || active.isFirstResponseSeen())
             ? active.sessionId
             : undefined;
         await this.#interruptActiveTurn(active, {
