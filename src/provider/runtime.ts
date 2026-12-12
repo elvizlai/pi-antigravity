@@ -545,6 +545,15 @@ export class AgyRuntime {
     }
   }
 
+  #piContextChanged(revision: number, append: string | undefined): boolean {
+    return (
+      this.toolMode === "pi" &&
+      this.#mcpLoadedCatalogRevision !== undefined &&
+      (revision !== this.#mcpLoadedCatalogRevision ||
+        append !== this.#sessionUserSystemPromptAppend)
+    );
+  }
+
   async #openOrResumeSession(
     client: AgyAcpClientLike,
     params: {
@@ -583,10 +592,16 @@ export class AgyRuntime {
         effectiveUserAppend,
       );
 
-    const catalogStale =
-      params.mcpServers.length > 0 &&
-      this.#mcpLoadedCatalogRevision !== undefined &&
-      this.#mcpLoadedCatalogRevision !== params.catalogRevision;
+    // Pi can replace the entire leading system message without a trailing delta.
+    // A resume replaces the ACP append, including when Pi removes an override.
+    const sessionStale = this.#piContextChanged(
+      params.catalogRevision,
+      params.userSystemPromptAppend,
+    );
+    const resumeAppend = () =>
+      this.toolMode === "pi"
+        ? params.userSystemPromptAppend
+        : (this.#sessionUserSystemPromptAppend ?? params.userSystemPromptAppend);
 
     const tryResume = async (
       candidateId: string,
@@ -594,8 +609,7 @@ export class AgyRuntime {
       preserveForkKey = false,
     ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[] } | undefined> => {
       try {
-        const effectiveUserAppend =
-          this.#sessionUserSystemPromptAppend ?? params.userSystemPromptAppend;
+        const effectiveUserAppend = resumeAppend();
         const effectiveAppend = buildAppend(effectiveUserAppend);
         const resumed = await client.resumeSession({
           sessionId: candidateId,
@@ -611,7 +625,7 @@ export class AgyRuntime {
         this.#piSessionId = params.piSessionId;
         this.#openedOnClient = resumed.sessionId;
         this.#configOptions = resumed.configOptions;
-        this.#sessionUserSystemPromptAppend ??= effectiveUserAppend;
+        this.#sessionUserSystemPromptAppend = effectiveUserAppend;
         if (!preserveForkKey) {
           this.#forkedFromKey = undefined;
         }
@@ -633,8 +647,7 @@ export class AgyRuntime {
     ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[] } | undefined> => {
       if (!client.forkSession) return undefined;
       try {
-        const effectiveUserAppend =
-          this.#sessionUserSystemPromptAppend ?? params.userSystemPromptAppend;
+        const effectiveUserAppend = resumeAppend();
         const effectiveAppend = buildAppend(effectiveUserAppend);
         const forked = await client.forkSession({
           sessionId: source.conversationId,
@@ -650,7 +663,7 @@ export class AgyRuntime {
         this.#piSessionId = params.piSessionId;
         this.#openedOnClient = forked.sessionId;
         this.#configOptions = forked.configOptions;
-        this.#sessionUserSystemPromptAppend ??= effectiveUserAppend;
+        this.#sessionUserSystemPromptAppend = effectiveUserAppend;
         this.#turns = source.turns;
         this.#forkedFromKey = forkKey;
         return { sessionId: forked.sessionId, configOptions: forked.configOptions };
@@ -722,7 +735,7 @@ export class AgyRuntime {
           this.#openedOnClient === convId &&
           this.#client === client &&
           this.#piSessionId === params.piSessionId &&
-          !catalogStale
+          !sessionStale
         ) {
           this.#turns = Math.max(1, this.#turns);
           return { sessionId: convId, configOptions: this.#configOptions, reusedExisting: true };
@@ -745,7 +758,7 @@ export class AgyRuntime {
     const tryReuseOpenedSession = async (options?: {
       requireZeroTurns?: boolean;
       preserveForkKey?: boolean;
-      allowCatalogRefresh?: boolean;
+      allowSessionRefresh?: boolean;
     }): Promise<
       | { sessionId: string; configOptions?: AgyAcpConfigOption[]; reusedExisting: boolean }
       | undefined
@@ -758,14 +771,14 @@ export class AgyRuntime {
       ) {
         return undefined;
       }
-      if (!catalogStale) {
+      if (!sessionStale) {
         return {
           sessionId: this.#openedOnClient,
           configOptions: this.#configOptions,
           reusedExisting: true,
         };
       }
-      if (options?.allowCatalogRefresh === false) {
+      if (options?.allowSessionRefresh === false) {
         return undefined;
       }
       const refreshed = await tryResume(this.#openedOnClient, undefined, options?.preserveForkKey);
@@ -800,7 +813,7 @@ export class AgyRuntime {
         this.#skipHistorySeed = false;
         const markerId = branchState.state.conversationId;
         if (this.#failedResumeIds.has(markerId)) {
-          if (this.#openedOnClient && this.#client === client && !catalogStale) {
+          if (this.#openedOnClient && this.#client === client && !sessionStale) {
             return {
               sessionId: this.#openedOnClient,
               configOptions: this.#configOptions,
@@ -820,7 +833,7 @@ export class AgyRuntime {
           break;
         }
 
-        if (this.#openedOnClient === markerId && this.#client === client && !catalogStale) {
+        if (this.#openedOnClient === markerId && this.#client === client && !sessionStale) {
           this.#turns = Math.max(this.#turns, branchState.state.turns);
           return { sessionId: markerId, configOptions: this.#configOptions, reusedExisting: true };
         }
@@ -873,7 +886,7 @@ export class AgyRuntime {
 
       case "none": {
         this.#skipHistorySeed = false;
-        const reused = await tryReuseOpenedSession({ allowCatalogRefresh: false });
+        const reused = await tryReuseOpenedSession({ allowSessionRefresh: false });
         if (reused) return reused;
         if (this.#openedOnClient && this.#openedOnClient !== this.#conversationId) {
           await closeOpenedOnClient();
@@ -1269,7 +1282,10 @@ export class AgyRuntime {
         const bridge = this.#deps.bridge;
         if (this.toolMode === "pi" && bridge && params.tools) {
           bridge.setTools(params.tools);
-          loadoutChanged = bridge.catalogRevision !== this.#mcpLoadedCatalogRevision;
+          loadoutChanged = this.#piContextChanged(
+            bridge.catalogRevision,
+            params.systemPromptAppend,
+          );
         }
         const activeToolsBeforeAck = active.getActiveAcpToolIds();
         resolveBridgeResultsFor(this.#deps.bridge, params.messages, {
@@ -1608,11 +1624,9 @@ export class AgyRuntime {
 
     const toolMode = this.toolMode;
     const customSys =
-      this.#turns === 0
+      this.#turns === 0 || toolMode === "pi"
         ? undefined
-        : extractTrailingSystemPromptUpdate(params.messages, {
-            omitPiToolSections: toolMode !== "pi",
-          });
+        : extractTrailingSystemPromptUpdate(params.messages, { omitPiToolSections: true });
     const hasToolContinuationFallback =
       continuationOrphanedResults.length === 0 &&
       continuationMediaBatches.length === 0 &&
@@ -1633,7 +1647,7 @@ export class AgyRuntime {
                 {
                   type: "text",
                   text: loadoutChanged
-                    ? "Pi updated the available tools. Continue the current task from the completed tool results using the current tool catalog."
+                    ? "Pi updated the session context. Continue the current task from the completed tool results using the current instructions and tools."
                     : RETRY_AFTER_TOOL_CONTINUATION_PROMPT,
                 },
               ]

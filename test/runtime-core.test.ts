@@ -1296,6 +1296,7 @@ test("Pi loadout changes after a tool batch resume the same ACP session with upd
         {
           role: "system",
           content: "",
+          sections: { custom: "<project_context>remember this</project_context>" },
           toolsAdded: [
             { name: "codemode", description: "Callable catalog: read, grep, bash", parameters: {} },
           ],
@@ -1337,11 +1338,12 @@ test("Pi loadout changes after a tool batch resume the same ACP session with upd
   }
 });
 
-test("Turn 2+ forwards mid-conversation codemode section updates only in acp:pi mode without repeating Turn 1 system prompt", async () => {
+test("Pi replaces changed system instructions on resume without adding them to user messages", async () => {
   for (const mode of ["pi", "native"] as const) {
     const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-agy-codemode-${mode}-`));
     const seenPrompts: Array<Array<{ type: string; text?: string }>> = [];
     const seenNewSessionSys: Array<string | undefined> = [];
+    const resumed: string[] = [];
     const bridge = mode === "pi" ? await startTestBridge("pi-codemode", []) : undefined;
     const runtime = new AgyRuntime({
       cwd: "/work",
@@ -1355,6 +1357,10 @@ test("Turn 2+ forwards mid-conversation codemode section updates only in acp:pi 
           async newSession(newOpts) {
             seenNewSessionSys.push(newOpts.systemPromptAppend);
             return { sessionId: `sess-${mode}` };
+          },
+          async resumeSession({ sessionId, systemPromptAppend }) {
+            resumed.push(systemPromptAppend ?? "");
+            return { sessionId };
           },
           async prompt(_sid, blocks, opts) {
             seenPrompts.push(blocks as Array<{ type: string; text?: string }>);
@@ -1425,15 +1431,24 @@ test("Turn 2+ forwards mid-conversation codemode section updates only in acp:pi 
       assert.equal(sys1.includes("powered by the model"), false);
       assert.equal(p1, "first");
       assert.equal(p2, "second");
-      assert.equal(p3.includes("TURN1_CUSTOM_RULE"), false);
+      assert.equal(p3, "third");
       if (mode === "pi") {
         assert.match(sys1, /initial tools/);
-        assert.match(p3, /Updated system prompt section "codemode":/);
-        assert.match(p3, /connected: docs/);
-        assert.match(p3, /Removed system prompt section "mcp_servers"\./);
+        assert.equal(resumed.length, 1);
+        assert.match(resumed[0], /connected: docs/);
+        assert.doesNotMatch(resumed[0], /initial tools/);
+        // A forced prompt replaces the head, not the trailing system delta.
+        for (const content of ["temporary instruction", ""]) {
+          await streamSimple(
+            testModel(),
+            makeTranscript([{ role: "system", content, timestamp: 0 }, user1, msg1, user2]),
+          ).result();
+        }
+        assert.match(resumed[1], /temporary instruction/);
+        assert.doesNotMatch(resumed[2], /temporary instruction/);
       } else {
         assert.equal(sys1.includes("initial tools"), false);
-        assert.equal(p3, "third");
+        assert.equal(resumed.length, 0);
       }
     } finally {
       await bridge?.close();
