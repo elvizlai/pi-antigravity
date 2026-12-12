@@ -80,6 +80,9 @@ import { createTurnGuard, runWatchedPromptTurn } from "./turn-runner.ts";
 export * from "./runtime-types.ts";
 
 interface ActiveTurn {
+  modelId: string;
+  effort?: string;
+  executionMode: AgyExecutionMode;
   controller: AgyTurnController;
   client: AgyAcpClientLike;
   sessionId: string;
@@ -1041,6 +1044,7 @@ export class AgyRuntime {
 
   async #openTurnSession(
     params: StartTurnParams,
+    executionMode: AgyExecutionMode,
     effectiveTimeoutMs: number,
   ): Promise<{
     client: AgyAcpClientLike;
@@ -1048,7 +1052,6 @@ export class AgyRuntime {
     bridgeServerName?: string;
     remainingWatchdogMs: number;
   }> {
-    const executionMode = params.executionMode ?? this.#deps.getExecutionMode?.() ?? "default";
     const deadlineMs = Date.now() + effectiveTimeoutMs;
     // Bound the entire foreground setup, including any outstanding background warmup.
     // Never pass this deadline to the running prompt or Pi's tools.
@@ -1220,7 +1223,8 @@ export class AgyRuntime {
     const allowImages = params.allowImages ?? true;
     let continuationMediaBatches: BridgedToolMediaBatch[] = [];
     const continuationOrphanedResults: OrphanedToolResult[] = [];
-    let loadoutChanged = false;
+    const executionMode = params.executionMode ?? this.#deps.getExecutionMode?.() ?? "default";
+    let requestChanged = false;
 
     // 1. Continuation wave: attach to an active or settled-but-unconsumed turn ONLY when trailing messages are tool results.
     if (active) {
@@ -1280,12 +1284,14 @@ export class AgyRuntime {
         // Pi has finished the tool batch and projected the next model request.
         // Apply that snapshot before releasing results, never midway through the batch.
         const bridge = this.#deps.bridge;
-        if (this.toolMode === "pi" && bridge && params.tools) {
-          bridge.setTools(params.tools);
-          loadoutChanged = this.#piContextChanged(
-            bridge.catalogRevision,
-            params.systemPromptAppend,
-          );
+        if (this.toolMode === "pi" && bridge) {
+          if (params.tools) bridge.setTools(params.tools);
+          requestChanged =
+            params.prompt.length > 0 ||
+            params.modelId !== active.modelId ||
+            params.effort !== active.effort ||
+            executionMode !== active.executionMode ||
+            this.#piContextChanged(bridge.catalogRevision, params.systemPromptAppend);
         }
         const activeToolsBeforeAck = active.getActiveAcpToolIds();
         resolveBridgeResultsFor(this.#deps.bridge, params.messages, {
@@ -1294,10 +1300,10 @@ export class AgyRuntime {
           outMediaBatches: active.pendingToolMediaBatches,
           stagedMedia: this.#stagedToolMedia,
         });
-        // A changed catalog needs a new ACP prompt on the same session, just
+        // A changed request needs a new ACP prompt on the same session, just
         // like media. Keep the normal wave fast path and drain siblings first.
         if (
-          (!loadoutChanged && active.pendingToolMediaBatches.length === 0) ||
+          (!requestChanged && active.pendingToolMediaBatches.length === 0) ||
           active.controller.isSettled ||
           (bridge?.pendingCount ?? 0) > 0
         ) {
@@ -1384,7 +1390,7 @@ export class AgyRuntime {
 
     // 2. Fresh ACP prompt turn.
     const { client, sessionId, bridgeServerName, remainingWatchdogMs } =
-      await this.#openTurnSession(params, effectiveTimeoutMs);
+      await this.#openTurnSession(params, executionMode, effectiveTimeoutMs);
 
     const guard = createTurnGuard(params.signal);
     const { controller, acpTools, quotaTracker, noteFirstResponse, isFirstResponseSeen } = guard;
@@ -1508,6 +1514,9 @@ export class AgyRuntime {
     };
 
     const activeTurn: ActiveTurn = {
+      modelId: params.modelId,
+      effort: params.effort,
+      executionMode,
       controller,
       client,
       sessionId,
@@ -1646,7 +1655,7 @@ export class AgyRuntime {
             ? [
                 {
                   type: "text",
-                  text: loadoutChanged
+                  text: requestChanged
                     ? "Pi updated the session context. Continue the current task from the completed tool results using the current instructions and tools."
                     : RETRY_AFTER_TOOL_CONTINUATION_PROMPT,
                 },

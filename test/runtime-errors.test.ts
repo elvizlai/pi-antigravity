@@ -153,7 +153,8 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
       spawnCount += 1;
       return createMockAcpClient({
         sessionId: `q-${spawnCount}`,
-        async prompt(_sid, _blocks, opts) {
+        async prompt(_sid, blocks, opts) {
+          assert.deepEqual(blocks, [{ type: "text", text: "rewritten" }]);
           opts?.onUpdate?.({
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "⚠ Individual quota reached. Resets in 3h." },
@@ -178,7 +179,8 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
       onPayload: (payload) => {
         const p = payload as { prompt: Array<{ type: string; text?: string }> };
         payloadSawPrompt = p.prompt[0]?.text === "ping";
-        return { ...p, prompt: [{ type: "text", text: "rewritten" }] };
+        p.prompt[0].text = "rewritten";
+        return p;
       },
       onProviderStreamEvent: (ev) => {
         observedStreamEvents.push(ev);

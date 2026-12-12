@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   type Api,
   type AssistantMessage,
@@ -252,7 +253,11 @@ export function createAntigravityStreamSimple(
         };
 
         let payload = initialPayload;
+        let promptReplaced = false;
         if (options?.onPayload) {
+          // Hooks may edit blocks in place or clone an unchanged request. Snapshot
+          // only the live text/image blocks, never the transcript or media bytes.
+          const original = initialPayload.prompt.map((block) => ({ ...block }));
           const replaced = await options.onPayload(initialPayload, model);
           if (replaced && typeof replaced === "object") {
             const candidate = replaced as Partial<AgyStreamPayload>;
@@ -267,8 +272,8 @@ export function createAntigravityStreamSimple(
                   : payload.systemPromptAppend,
             };
           }
+          promptReplaced = !isDeepStrictEqual(payload.prompt, original);
         }
-        const promptReplaced = payload.prompt !== initialPayload.prompt;
 
         const turn = isAuxiliaryWithTools
           ? await runtime.startOrContinueAuxiliaryTurn({

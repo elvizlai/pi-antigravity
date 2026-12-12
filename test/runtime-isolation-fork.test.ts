@@ -170,7 +170,7 @@ test("compaction isolates summarization on ephemeral clients and resets main ACP
         },
         { role: "user", content: "continue after compact", timestamp: 3 },
       ]),
-      { sessionId: "pi-01a2069c" },
+      { sessionId: "pi-01a2069c", onPayload: (payload) => structuredClone(payload) },
     ).result();
     assert.deepEqual(closedMainSessions, ["acp-main-1"]);
     assert.equal(t2.usage.totalTokens, 24_800);

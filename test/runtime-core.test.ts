@@ -1184,7 +1184,19 @@ test("host Hindsight detection injects HINDSIGHT_DISABLE_HOOKS=1 into warmed and
   }
 });
 
-test("Pi loadout changes after a tool batch resume the same ACP session with updated declarations", async () => {
+const requestChanges = ["catalog", "model", "effort", "prompt"] as const;
+for (const change of requestChanges) {
+  test(
+    `Pi applies a ${change} change after a tool batch on the same ACP session`,
+    { timeout: 5000 },
+    () => runLoadoutChange(change),
+  );
+}
+
+async function runLoadoutChange(change: (typeof requestChanges)[number]) {
+  const updates: string[] = [];
+  const description =
+    change === "catalog" ? "Callable catalog: read, grep, bash" : "Callable catalog: read, grep";
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-loadout-"));
   const bridge = await startTestBridge(
     "pi-loadout-test",
@@ -1212,7 +1224,26 @@ test("Pi loadout changes after a tool batch resume the same ACP session with upd
         async newSession(newOpts) {
           sessionSeq += 1;
           seenSystemPromptAppends.push(newOpts.systemPromptAppend);
-          return { sessionId: `sess-${sessionSeq}` };
+          return {
+            sessionId: `sess-${sessionSeq}`,
+            configOptions: [
+              { id: "model", type: "select", currentValue: testModel().id },
+              {
+                id: "thought_level",
+                type: "select",
+                currentValue: "low",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "high", name: "High" },
+                ],
+              },
+            ],
+          };
+        },
+        async setConfigOption(sid, key, value) {
+          assert.equal(sid, "sess-1");
+          updates.push(`${key}=${value}`);
+          return {};
         },
         async resumeSession({ sessionId, mcpServers, systemPromptAppend }) {
           seenResumeMcp.push({ serverName: mcpServers?.[0]?.name, systemPromptAppend });
@@ -1291,15 +1322,13 @@ test("Pi loadout changes after a tool batch resume the same ACP session with upd
     ]);
 
     const t2 = await streamSimple(
-      testModel(),
+      change === "model" ? { ...testModel(), id: "gemini-4-carbon" } : testModel(),
       makeTranscript([
         {
           role: "system",
           content: "",
           sections: { custom: "<project_context>remember this</project_context>" },
-          toolsAdded: [
-            { name: "codemode", description: "Callable catalog: read, grep, bash", parameters: {} },
-          ],
+          toolsAdded: [{ name: "codemode", description, parameters: {} }],
           timestamp: 0,
         },
         { role: "user", content: "/swarm audit repo", timestamp: 1 },
@@ -1313,11 +1342,31 @@ test("Pi loadout changes after a tool batch resume the same ACP session with upd
           timestamp: 3,
         },
       ]),
-      { sessionId: "pi-loadout" },
+      {
+        sessionId: "pi-loadout",
+        reasoning: change === "effort" ? "high" : undefined,
+        onPayload:
+          change === "prompt"
+            ? () => ({ prompt: [{ type: "text", text: "Use the result." }] })
+            : undefined,
+      },
     ).result();
     assert.equal(t2.stopReason, "stop");
+    assert.equal(seenPrompts.length, 2);
     assert.equal(spawnCount, 1);
     assert.equal(sessionSeq, 1);
+    if (change !== "catalog") {
+      assert.deepEqual(seenResumeMcp, []);
+      if (change === "prompt") {
+        assert.deepEqual(seenPrompts[1], [{ type: "text", text: "Use the result." }]);
+        assert.deepEqual(updates, []);
+      } else {
+        assert.deepEqual(updates, [
+          change === "model" ? "model=gemini-4-carbon" : "thought_level=high",
+        ]);
+      }
+      return;
+    }
     assert.equal(seenResumeMcp[0]?.serverName, "pi-loadout-test-r3");
     assert.match(
       seenResumeMcp[0]?.systemPromptAppend ?? "",
@@ -1336,7 +1385,7 @@ test("Pi loadout changes after a tool batch resume the same ACP session with upd
     await bridge.close();
     fs.rmSync(agentsDir, { recursive: true, force: true });
   }
-});
+}
 
 test("Pi replaces changed system instructions on resume without adding them to user messages", async () => {
   for (const mode of ["pi", "native"] as const) {
