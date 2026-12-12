@@ -33,7 +33,7 @@ test("first-response stall timeout cancels/disposes hung worker and lets Pi auto
 
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     firstResponseTimeoutMs: 40,
     checkBinary: stubCheckBinary,
     createClient: (opts) => {
@@ -113,7 +113,7 @@ test("first-response stall timeout cancels/disposes hung worker and lets Pi auto
 test("fast transient RPC errors remain retryable for Pi built-in autoRetry", async () => {
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () =>
       createMockAcpClient({
@@ -147,7 +147,7 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
 
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () => {
       spawnCount += 1;
@@ -230,7 +230,7 @@ test("post-tool-wave upstream error and quota banners preserve retryability, lin
       cwd: "/work",
       agentsDir,
       bridge,
-      getToolMode: () => "pi",
+      toolMode: "pi",
       ensureBridge: async () => true,
       checkBinary: stubCheckBinary,
       createClient: () =>
@@ -304,7 +304,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
     const persisted: AgyConversationState[] = [];
     const runtime = new AgyRuntime({
       cwd: "/work",
-      getToolMode: () => "native",
+      toolMode: "native",
       checkBinary: stubCheckBinary,
       onPersistedState: (s) => persisted.push(s),
       createClient: () =>
@@ -360,7 +360,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
       cwd: "/work",
       agentsDir,
       bridge,
-      getToolMode: () => "pi",
+      toolMode: "pi",
       ensureBridge: async () => true,
       checkBinary: stubCheckBinary,
       onPersistedState: (s) => persisted.push(s),
@@ -482,7 +482,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
 
     const runtime = new AgyRuntime({
       cwd: "/work",
-      getToolMode: () => "native",
+      toolMode: "native",
       checkBinary: stubCheckBinary,
       createClient: () =>
         createMockAcpClient({
@@ -510,6 +510,7 @@ test("transient NOT_FOUND (code 404) recovery: fail-fast on cold turn 1, retryab
       data: {
         version: 1,
         kind: "conversation",
+        toolMode: "native",
         sessionId: "pi-reseed-404",
         conversationId: "dead-acp-sess",
         cwd: "/work",
@@ -593,7 +594,7 @@ test("stale worker model catalog (MODEL_PLACEHOLDER_*) disposes poisoned worker,
     agentsDir,
     bridge,
     bridgeToken: "tok-stale",
-    getToolMode: () => "pi",
+    toolMode: "pi",
     ensureBridge: async () => true,
     checkBinary: stubCheckBinary,
     createClient: () => {
@@ -826,7 +827,7 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () => {
       spawnCount += 1;
@@ -887,6 +888,7 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
       data: {
         version: 1,
         kind: "conversation",
+        toolMode: "native",
         sessionId: "pi-32002-cfg",
         conversationId: "sess-new-1",
         cwd: "/work",
@@ -959,7 +961,7 @@ test("runtime recovers -32002 on session/prompt before first response without ki
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () => {
       spawnCount += 1;
@@ -1009,6 +1011,7 @@ test("runtime recovers -32002 on session/prompt before first response without ki
       data: {
         version: 1,
         kind: "conversation",
+        toolMode: "native",
         sessionId: "pi-32002-prompt",
         conversationId: "sess-prompt-1",
         cwd: "/work",
@@ -1062,7 +1065,7 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
     const runtime = new AgyRuntime({
       cwd: "/work",
       agentsDir,
-      getToolMode: () => "native",
+      toolMode: "native",
       checkBinary: stubCheckBinary,
       createClient: () => {
         spawnCount += 1;
@@ -1131,6 +1134,7 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
         data: {
           version: 1,
           kind: "conversation",
+          toolMode: "native",
           sessionId: "pi-32602-alive",
           conversationId: "sess-32602-1",
           cwd: "/work",
@@ -1180,7 +1184,7 @@ test("up-front -32602 prompt validation error preserves warm single-process ACP 
     const runtime = new AgyRuntime({
       cwd: "/work",
       agentsDir,
-      getToolMode: () => "native",
+      toolMode: "native",
       checkBinary: stubCheckBinary,
       createClient: () =>
         createMockAcpClient({
@@ -1275,7 +1279,7 @@ test("streamSimple emits stopReason pending on start and runtime classifies cold
     const runtime = new AgyRuntime({
       cwd: "/work",
       agentsDir,
-      getToolMode: () => "native",
+      toolMode: "native",
       checkBinary: stubCheckBinary,
       createClient: () =>
         createMockAcpClient({

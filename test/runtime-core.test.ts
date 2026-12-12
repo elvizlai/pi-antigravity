@@ -100,7 +100,7 @@ test("AgyRuntime reuses session, falls back from missing resume to newSession, a
   const persisted: AgyConversationState[] = [];
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     getExecutionMode: () => "plan",
     checkBinary: stubCheckBinary,
     createClient: () => client,
@@ -117,6 +117,7 @@ test("AgyRuntime reuses session, falls back from missing resume to newSession, a
         data: {
           version: 1,
           kind: "conversation",
+          toolMode: "native",
           sessionId: "pi-s1",
           conversationId: "stale-acp",
           cwd: "/work",
@@ -176,7 +177,7 @@ test("bridged MCP tool call suspends wave and resumes seamlessly when Pi toolRes
     agentsDir,
     bridge,
     bridgeToken: "tok-test",
-    getToolMode: () => "pi",
+    toolMode: "pi",
     ensureBridge: async () => true,
     checkBinary: stubCheckBinary,
     createClient: () =>
@@ -275,7 +276,7 @@ test("bridged MCP tool call suspends wave and resumes seamlessly when Pi toolRes
 test("multi-step cumulative PromptResponse.usage scales to usage_update.used without triggering false silent overflow", async () => {
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () =>
       createMockAcpClient({
@@ -359,7 +360,7 @@ test("native wrapper tool replay store preserves output, explicit failures, and 
   let promptCalls = 0;
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     onWorkingStatus: (msg) => workingStatuses.push(msg),
     checkBinary: stubCheckBinary,
     createClient: () =>
@@ -475,7 +476,7 @@ test("pending ACP tools settle naturally across turns while background tools flu
   let promptCalls = 0;
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () =>
       createMockAcpClient({
@@ -654,7 +655,7 @@ test("native acp:agy multi-step tools split waves at thinking/text boundaries so
   let promptCalls = 0;
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () =>
       createMockAcpClient({
@@ -833,7 +834,7 @@ test("warmupClient reuses warm process across invalidation and recycles single-p
       agentsDir,
       bridge,
       bridgeToken: "tok-warmup",
-      getToolMode: () => "pi",
+      toolMode: "pi",
       checkBinary: stubCheckBinary,
       createClient: () => {
         spawnCount += 1;
@@ -953,7 +954,7 @@ test("setup stall and abort during resumeSession dispose client without wiping s
 
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     firstResponseTimeoutMs: 40,
     checkBinary: stubCheckBinary,
     createClient: () =>
@@ -1007,6 +1008,7 @@ test("setup stall and abort during resumeSession dispose client without wiping s
       data: {
         version: 1,
         kind: "conversation",
+        toolMode: "native",
         sessionId: "pi-setup-1",
         conversationId: "stored-conv-1",
         cwd: "/work",
@@ -1060,7 +1062,7 @@ test("stopReason max_turn_requests and refusal fail fast without retries while m
 
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () =>
       createMockAcpClient({
@@ -1143,7 +1145,7 @@ test("host Hindsight detection injects HINDSIGHT_DISABLE_HOOKS=1 into warmed and
   const seenEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     isHostHindsightActive: () => true,
     checkBinary: stubCheckBinary,
     createClient: (opts) => {
@@ -1202,7 +1204,7 @@ test("streamSimple syncs prepareLoadout/codemode tools into main bridge and emit
     agentsDir,
     bridge,
     bridgeToken: "tok-loadout",
-    getToolMode: () => "pi",
+    toolMode: "pi",
     checkBinary: stubCheckBinary,
     createClient() {
       spawnCount += 1;
@@ -1330,10 +1332,12 @@ test("Turn 2+ forwards mid-conversation codemode section updates only in acp:pi 
     const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-agy-codemode-${mode}-`));
     const seenPrompts: Array<Array<{ type: string; text?: string }>> = [];
     const seenNewSessionSys: Array<string | undefined> = [];
+    const bridge = mode === "pi" ? await startTestBridge("pi-codemode", []) : undefined;
     const runtime = new AgyRuntime({
       cwd: "/work",
       agentsDir,
-      getToolMode: () => mode,
+      bridge,
+      toolMode: mode,
       checkBinary: stubCheckBinary,
       createClient: () =>
         createMockAcpClient({
@@ -1422,13 +1426,14 @@ test("Turn 2+ forwards mid-conversation codemode section updates only in acp:pi 
         assert.equal(p3, "third");
       }
     } finally {
+      await bridge?.close();
       await runtime.dispose();
       fs.rmSync(agentsDir, { recursive: true, force: true });
     }
   }
 });
 
-test("warmupClient runs listSessions once per client, disposes on -32000 auth required, and respects abortWarmup", async () => {
+test("warmupClient runs listSessions once per client, disposes on -32000 auth required, and respects caller cancellation", async () => {
   let listCalls = 0;
   let disposeCount = 0;
   let mode: "ok" | "auth_err" | "hang" = "ok";
@@ -1436,7 +1441,7 @@ test("warmupClient runs listSessions once per client, disposes on -32000 auth re
 
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () =>
       createMockAcpClient({
@@ -1482,9 +1487,10 @@ test("warmupClient runs listSessions once per client, disposes on -32000 auth re
     assert.ok(disposeCount > disposeBeforeAuth);
 
     mode = "hang";
-    const warmupPromise = runtime.warmupClient();
+    const controller = new AbortController();
+    const warmupPromise = runtime.warmupClient({ signal: controller.signal });
     await new Promise((r) => setTimeout(r, 15));
-    runtime.abortWarmup();
+    controller.abort();
     await warmupPromise;
     assert.equal(hangAborted, true);
     assert.equal(runtime.isConnected, false);
@@ -1499,7 +1505,7 @@ test("streamSimple onConsumed clears activeTurn immediately on normal completion
 
   const runtime = new AgyRuntime({
     cwd: "/work",
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () =>
       createMockAcpClient({
@@ -1564,7 +1570,7 @@ test("main MCP serverName rotation recycles client after maxMainMcpRotations and
     agentsDir,
     bridge,
     bridgeToken: "tok-cap",
-    getToolMode: () => "pi",
+    toolMode: "pi",
     maxMainMcpRotations: 2,
     checkBinary: stubCheckBinary,
     createClient: () => {
@@ -1694,7 +1700,7 @@ test("runtime syncs config_option_update without disarming watchdog and re-appli
   const runtime = new AgyRuntime({
     cwd: process.cwd(),
     agentsDir,
-    getToolMode: () => "native",
+    toolMode: "native",
     firstResponseTimeoutMs: 40,
     checkBinary: stubCheckBinary,
     createClient: () =>
@@ -1797,7 +1803,7 @@ test("AgyRuntime suppresses native tool replay when wrapper tool is inactive whi
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    getToolMode: () => "pi",
+    toolMode: "native",
     isWrapperToolActive: () => false,
     onWorkingStatus: (msg) => workingStatuses.push(msg),
     checkBinary: stubCheckBinary,
@@ -1893,7 +1899,7 @@ test("AgyRuntime emits only bridged toolCall when wrapper tool is inactive", asy
     agentsDir,
     bridge,
     bridgeToken: "tok-nw",
-    getToolMode: () => "pi",
+    toolMode: "pi",
     isWrapperToolActive: () => false,
     checkBinary: stubCheckBinary,
     createClient: () =>

@@ -54,7 +54,6 @@ import {
   formatAgyToolModeStatus,
   loadAgySettings,
   parseAgyPlanArg,
-  parseAgyToolModeArg,
   parseAgyToolModeFlag,
   resolveAgyExecutionMode,
   resolveAgyToolMode,
@@ -117,7 +116,7 @@ export function createAntigravityExtension(
   return function antigravityExtension(pi: ExtensionAPI): void {
     pi.registerFlag("agy-tools", {
       type: "string",
-      description: "Antigravity tool routing mode (pi | agy)",
+      description: "Antigravity tool routing at startup (pi | agy)",
     });
     pi.registerFlag("agy-plan", {
       type: "boolean",
@@ -135,7 +134,8 @@ export function createAntigravityExtension(
     });
 
     const savedSettings = loadAgySettings();
-    let toolMode: AgyToolMode = resolveAgyToolMode(savedSettings.toolMode);
+    let defaultToolMode: AgyToolMode = resolveAgyToolMode(savedSettings.toolMode);
+    let toolMode = defaultToolMode;
     let executionMode: AgyExecutionMode = "default";
     let sandbox = false;
     let extraDirs: string[] = [];
@@ -146,6 +146,7 @@ export function createAntigravityExtension(
       cliFlagsApplied = true;
       const flagToolMode = parseAgyToolModeFlag(pi.getFlag("agy-tools"));
       if (flagToolMode) {
+        defaultToolMode = flagToolMode;
         toolMode = flagToolMode;
       }
       if (pi.getFlag("agy-plan") === true) {
@@ -193,7 +194,6 @@ export function createAntigravityExtension(
     let usageFailureCount = 0;
     let privateSkills: SkillLite[] = [];
     let bridgeStartPromise: Promise<boolean> | undefined;
-    let warnedSkills = false;
 
     const notify = (
       ctx: ExtensionContext | undefined,
@@ -342,7 +342,7 @@ export function createAntigravityExtension(
         cwd,
         bridge,
         bridgeToken,
-        getToolMode: () => toolMode,
+        toolMode,
         getExecutionMode: () => executionMode,
         isHostHindsightActive: () =>
           isShutdown() ? false : hasHostHindsightTools(pi.getAllTools()),
@@ -526,44 +526,51 @@ export function createAntigravityExtension(
     });
 
     pi.registerCommand("agy-tools", {
-      description: "Switch Antigravity tool routing mode (pi | agy)",
+      description: "Show tool routing or choose pi | agy before the first message",
       getArgumentCompletions(prefix) {
-        const query = prefix.trim().toLowerCase();
-        const items = [
-          { value: "pi", label: "pi", description: "Use Pi tools via MCP bridge (acp:pi)" },
-          { value: "agy", label: "agy", description: "Use agy built-in tools (acp:agy)" },
-        ].filter((item) => item.value.startsWith(query));
-        return items.length > 0 ? items : null;
+        const items = ["pi", "agy"]
+          .filter((value) => value.startsWith(prefix.trim().toLowerCase()))
+          .map((value) => ({ value, label: value }));
+        return items.length ? items : null;
       },
       async handler(args, ctx) {
         applyCliFlagsOnce();
-        const action = parseAgyToolModeArg(args);
-        if (action.kind === "status") {
+        const arg = args.trim().toLowerCase();
+        const next = parseAgyToolModeFlag(arg);
+        if (!arg || arg === "status" || next === toolMode) {
           notify(ctx, `Antigravity tool mode: ${formatAgyToolModeStatus(toolMode)}`);
           return;
         }
-        if (action.kind === "invalid") {
-          notify(ctx, `Invalid tool mode "${action.raw}". Use: pi | agy`, "warning");
+        if (!next) {
+          notify(ctx, "Usage: /agy-tools [pi|agy]", "warning");
           return;
         }
-        if (!ctx.isIdle()) {
-          notify(ctx, "Wait for Pi to finish before switching Antigravity tools.", "warning");
+        // Check all branches: /tree can rewind the current branch to an empty root.
+        if (
+          !ctx.isIdle() ||
+          ctx.sessionManager.getEntries().some((entry) => entry.type === "message")
+        ) {
+          notify(
+            ctx,
+            "Tool mode is locked for this session. Use /new to choose another mode.",
+            "warning",
+          );
           return;
         }
-        saveAgySettings({ toolMode: action.mode });
-        toolMode = action.mode;
-        runtime?.abortWarmup();
+
+        const signal = lifecycleAbort.signal;
+        const previous = runtime;
+        runtime = undefined;
+        pendingCloneFork = undefined;
+        toolMode = next;
         bridge.refreshTools();
-        if (toolMode !== "pi") {
-          const signal = lifecycleAbort.signal;
-          await stopBridge();
-          if (signal.aborted) return;
-        }
         updateStatus(ctx);
-        notify(
-          ctx,
-          `Antigravity tool mode set to ${formatAgyToolModeStatus(toolMode)} (saved to antigravity.json)`,
-        );
+        await trackDispose(previous);
+        if (signal.aborted || toolMode !== next) return;
+        if (next === "native") await stopBridge();
+        if (signal.aborted || toolMode !== next) return;
+        triggerBackgroundWarmup(ctx);
+        notify(ctx, `Antigravity tool mode: ${formatAgyToolModeStatus(next)} (this session only)`);
       },
     });
 
@@ -716,22 +723,24 @@ export function createAntigravityExtension(
         if (isStaleExtensionContextError(error)) return;
         throw error;
       }
+      const mode = toolMode;
       void (async () => {
         // Yield a microtask so other extensions' synchronous session_start hooks
         // (e.g. Hindsight) finish registering tools before warmupClient reads them.
         await Promise.resolve();
-        if (signal.aborted) return;
-        if (toolMode === "pi") {
+        if (signal.aborted || mode !== toolMode) return;
+        if (mode === "pi") {
           const ready = await ensureBridgeStarted();
           if (!ready || signal.aborted) return;
         }
-        if (signal.aborted) return;
+        if (signal.aborted || mode !== toolMode) return;
         await getRuntime().warmupClient({ signal });
       })().catch(() => {});
     };
 
     pi.on("session_start", async (event, ctx) => {
       applyCliFlagsOnce();
+      toolMode = defaultToolMode;
       if (lifecycleAbort.signal.aborted) {
         lifecycleAbort = new AbortController();
       }
@@ -807,7 +816,6 @@ export function createAntigravityExtension(
 
     pi.on("before_agent_start", async (event, ctx) => {
       applyCliFlagsOnce();
-      const signal = lifecycleAbort.signal;
       activeCtx = ctx;
       applyPrivateSkills(
         event.systemPromptOptions.skills.filter((skill) => !skill.disableModelInvocation),
@@ -817,18 +825,7 @@ export function createAntigravityExtension(
         pendingCloneFork = undefined;
         return;
       }
-      if (toolMode === "pi") {
-        const ready = await ensureBridgeStarted((msg) => notify(ctx, msg, "warning"));
-        if (signal.aborted) return;
-        if (!ready && !warnedSkills && privateSkills.length > 0) {
-          warnedSkills = true;
-          notify(
-            ctx,
-            "antigravity: pi-tool bridge unavailable — pi-private skills are unavailable to agy this session.",
-            "warning",
-          );
-        }
-      }
+      if (toolMode === "pi") await ensureBridgeStarted();
     });
 
     pi.on("tool_call", async (event, ctx) => {

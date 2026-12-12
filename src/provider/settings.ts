@@ -24,11 +24,6 @@ export interface AgySettings {
   modelsFetchedAt?: number;
 }
 
-export type AgyToolModeCommandAction =
-  | { kind: "status" }
-  | { kind: "set"; mode: AgyToolMode }
-  | { kind: "invalid"; raw: string };
-
 export type AgyPlanCommandAction =
   | { kind: "status" }
   | { kind: "set"; enabled: boolean }
@@ -63,14 +58,6 @@ export function parseAgyToolModeFlag(raw: unknown): AgyToolMode | undefined {
   if (normalized === "pi") return "pi";
   if (normalized === "agy") return "native";
   return undefined;
-}
-
-export function parseAgyToolModeArg(raw: string | undefined): AgyToolModeCommandAction {
-  const normalized = raw?.trim().toLowerCase() ?? "";
-  if (!normalized || normalized === "status") return { kind: "status" };
-  if (normalized === "pi") return { kind: "set", mode: "pi" };
-  if (normalized === "agy") return { kind: "set", mode: "native" };
-  return { kind: "invalid", raw: raw?.trim() ?? "" };
 }
 
 export function resolveAgyExecutionMode(planEnabled: boolean): AgyExecutionMode {

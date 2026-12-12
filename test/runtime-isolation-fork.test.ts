@@ -36,7 +36,7 @@ test("compaction isolates summarization on ephemeral clients and resets main ACP
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     onPersistedState: (s) => persisted.push(s),
     createClient: (opts) => {
@@ -196,7 +196,7 @@ test("side-thread isolation, /agy-reset skip-seed, and /tree rewind invalidation
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: (opts) => {
       const isEphemeral = Boolean(opts.agentName);
@@ -283,6 +283,7 @@ test("side-thread isolation, /agy-reset skip-seed, and /tree rewind invalidation
       data: {
         version: 1,
         kind: "conversation",
+        toolMode: "native",
         sessionId: "pi-main",
         conversationId: "main-1",
         cwd: "/work",
@@ -295,6 +296,7 @@ test("side-thread isolation, /agy-reset skip-seed, and /tree rewind invalidation
       data: {
         version: 1,
         kind: "conversation",
+        toolMode: "native",
         sessionId: "pi-main",
         conversationId: "main-1",
         cwd: "/work",
@@ -340,7 +342,7 @@ test("large systemPromptAppend plus >200KB history stays within MAX_AGY_PROMPT_B
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    getToolMode: () => "native",
+    toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: (opts) => {
       const isEphemeral = Boolean(opts.agentName);
@@ -451,7 +453,7 @@ test("watchdog-style auxiliary turn sharing main sessionId isolates ACP + MCP br
     cwd: "/work",
     bridge: mainBridge,
     agentsDir,
-    getToolMode: () => "pi",
+    toolMode: "pi",
     checkBinary: stubCheckBinary,
     createClient(opts) {
       let auxMcpServer: AcpHttpMcpServer | undefined;
@@ -824,7 +826,7 @@ test("agy 1.5.28 per-turn session/fork supports /fork, /tree rewinds, retry reus
     const runtime = new AgyRuntime({
       cwd: "/work",
       agentsDir,
-      getToolMode: () => "native",
+      toolMode: "native",
       checkBinary: stubCheckBinary,
       onPersistedState: (s) => persisted.push(s),
       createClient: () => {
@@ -1024,6 +1026,7 @@ test("agy 1.5.28 per-turn session/fork supports /fork, /tree rewinds, retry reus
     const parentSt1: AgyConversationState = {
       version: 1,
       kind: "conversation",
+      toolMode: "native",
       sessionId: "pi-parent",
       conversationId: "agy-parent-1",
       cwd: "/work",
@@ -1191,6 +1194,7 @@ test("agy 1.5.28 per-turn session/fork supports /fork, /tree rewinds, retry reus
     assert.deepEqual(forkedStateEntry?.data, {
       version: 1,
       kind: "conversation",
+      toolMode: "native",
       sessionId: "pi-mid-fork-child",
       conversationId: "agy-mid-forked-1",
       cwd: "/work",
@@ -1345,6 +1349,59 @@ test("leased isolated worker reuses sequentially across ephemeral and aux turns,
   }
 });
 
+test("native startup seeds from Pi history instead of inheriting Pi or untagged ACP tools", async () => {
+  for (const toolMode of ["pi", undefined] as const) {
+    let prompt = "";
+    const runtime = new AgyRuntime({
+      cwd: "/work",
+      toolMode: "native",
+      checkBinary: stubCheckBinary,
+      createClient: () =>
+        createMockAcpClient({
+          sessionId: "fresh",
+          async prompt(_id, blocks) {
+            prompt = JSON.stringify(blocks);
+            return { stopReason: "end_turn" };
+          },
+        }),
+    });
+    const stream = createAntigravityStreamSimple({
+      getRuntime: () => runtime,
+      getSessionId: () => "pi-main",
+      getBranchEntries: () => [
+        {
+          type: "custom",
+          customType: AGY_STATE_ENTRY_TYPE,
+          data: {
+            version: 1,
+            kind: "conversation",
+            toolMode,
+            sessionId: "pi-main",
+            cwd: "/work",
+            conversationId: "old",
+            turns: 1,
+          },
+        },
+      ],
+      replayStore: new AgyReplayStore(),
+    });
+    try {
+      await stream(
+        testModel(),
+        makeTranscript([
+          { role: "user", content: "earlier question", timestamp: 1 },
+          { role: "assistant", content: [{ type: "text", text: "prior answer" }], timestamp: 2 },
+          { role: "user", content: "next", timestamp: 3 },
+        ]),
+      ).result();
+      assert.equal(runtime.conversationId, "fresh");
+      assert.match(prompt, /prior answer/);
+    } finally {
+      await runtime.dispose();
+    }
+  }
+});
+
 test("Turn-1 forkSource attaches MCP and systemPromptAppend directly in one forkSession RPC without respawn or resumeSession", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-fork-direct-mcp-"));
   const bridge = await startTestBridge(
@@ -1363,7 +1420,7 @@ test("Turn-1 forkSource attaches MCP and systemPromptAppend directly in one fork
     agentsDir,
     bridge,
     bridgeToken: "tok-fork-direct",
-    getToolMode: () => "pi",
+    toolMode: "pi",
     ensureBridge: async () => true,
     checkBinary: stubCheckBinary,
     createClient: () => {
@@ -1406,7 +1463,12 @@ test("Turn-1 forkSource attaches MCP and systemPromptAppend directly in one fork
     getRuntime: () => runtime,
     getSessionId: () => "pi-fork-1",
     getBranchEntries: () => [],
-    getPendingForkSource: () => ({ conversationId: "parent-conv", messageId: "msg-5", turns: 3 }),
+    getPendingForkSource: () => ({
+      toolMode: "pi",
+      conversationId: "parent-conv",
+      messageId: "msg-5",
+      turns: 3,
+    }),
     replayStore: new AgyReplayStore(),
   });
 
@@ -1434,6 +1496,14 @@ test("Turn-1 forkSource attaches MCP and systemPromptAppend directly in one fork
     assert.equal(forkCalls[0]?.mcpCount, 1);
     assert.match(forkCalls[0]?.systemPromptAppend ?? "", /FORK_SYS_KEEP/);
     assert.deepEqual(seenToolsAtPrompt[0], ["pi__codemode"]);
+
+    await bridge.close();
+    const failed = await streamSimple(
+      testModel(),
+      makeTranscript([{ role: "user", content: "next", timestamp: 2 }]),
+    ).result();
+    assert.match(failed.errorMessage ?? "", /Pi tool bridge unavailable/);
+    assert.equal(spawnCount, 1, "never start a native agent when the Pi bridge fails");
   } finally {
     await runtime.dispose();
     await bridge.close();

@@ -40,6 +40,8 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 | **Multimodal files** | `pi__read` images, PDFs, audio, and video (`<= 20 MB` per file / `30 MB` total per prompt) are forwarded inline on a same-session `session/prompt` continuation                                                                                        | `agy`'s native `read_file` handles images, PDFs, audio, and video directly                                                                              |
 
 - In `agy` mode, non-daemon background tasks and subagents stay alive within a single `session/prompt` turn until completion, while daemon tasks and interactive multi-turn `/swarm` workflows still benefit from a persistent Pi session (`interactive` TUI or `pi --mode rpc`); Pi's built-in `/compact` (and extension commands such as `/goal` if installed) take precedence locally before prompts reach `agy acp`.
+- Choose the default tool mode with `--agy-tools pi` (default) or `--agy-tools agy`. The flag overrides `toolMode` in `~/.pi/agent/antigravity.json` (`"pi"` or `"native"`) for this run. Check the footer or `/agy-doctor` to see the active mode.
+- When reopening a Pi session with a different or unrecorded tool mode, the extension starts a fresh ACP conversation seeded from Pi history instead of resuming or forking the previous agent. In Pi mode, a bridge failure stops the request rather than falling back to native agy tools.
 - `agy >= 1.5.28` natively discovers both user-global `~/.agents/skills` and workspace `.agents/skills` in `acp:agy` and `acp:pi` modes, while Pi-private skills (`~/.pi/agent` and `.pi`) are bridged via `pi__activate_skill` in `acp:pi`.
 
 ## Timeouts & Failure Handling
@@ -50,7 +52,7 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 
 ## Commands & Flags
 
-- `/agy-tools [pi|agy]` — Inspect tool routing at any time, or switch while Pi is idle (persists to `~/.pi/agent/antigravity.json`)
+- `/agy-tools [pi|agy]` — Show the current mode at any time, or change it in an idle session before the first message. This choice is temporary: `/new` restores the startup default. Rewinding the tree or running `/agy-reset` does not unlock a session with messages.
 - `/agy-plan [on|off]` — Toggle ACP `plan` execution mode vs `default`
 - `/agy-reset` — Reset the bound ACP conversation while Pi is idle and start fresh on the next turn
 - `/agy-doctor` — Verify `agy >= 1.5.28`, auth status, bridge server state, ACP connection, and quota status

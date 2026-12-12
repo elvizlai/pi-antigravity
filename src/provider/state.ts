@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { asRecord } from "../acp/shared.ts";
 
+import type { AgyToolMode } from "./settings.ts";
+
 export const AGY_STATE_ENTRY_TYPE = "antigravity-state";
 
 export interface AgyConversationState {
@@ -10,6 +12,7 @@ export interface AgyConversationState {
   conversationId: string;
   cwd: string;
   turns: number;
+  toolMode?: AgyToolMode;
   lastMessageId?: string;
 }
 
@@ -37,6 +40,7 @@ export interface SessionEntryLike {
 }
 
 export interface AgyForkSource {
+  toolMode?: AgyToolMode;
   conversationId: string;
   turns: number;
   messageId: string;
@@ -95,6 +99,9 @@ export function parseAgyStateEntry(data: unknown): AgyPersistedState | undefined
     conversationId: record.conversationId,
     cwd: record.cwd,
     turns: record.turns as number,
+    ...(record.toolMode === "pi" || record.toolMode === "native"
+      ? { toolMode: record.toolMode }
+      : {}),
     ...(lastMessageId ? { lastMessageId } : {}),
   };
 }
@@ -152,6 +159,7 @@ function findTrailingAgyStateForLeaf(
             prev.kind !== "conversation" ||
             prev.sessionId !== state.sessionId ||
             prev.conversationId !== state.conversationId ||
+            prev.toolMode !== state.toolMode ||
             prev.turns !== state.turns ||
             prev.lastMessageId !== state.lastMessageId
           ) {
@@ -193,6 +201,15 @@ function hasAdvancedConversationTurn(
   return false;
 }
 
+function forkSource(state: AgyConversationState, messageId: string): AgyForkSource {
+  return {
+    conversationId: state.conversationId,
+    turns: state.turns,
+    messageId,
+    ...(state.toolMode ? { toolMode: state.toolMode } : {}),
+  };
+}
+
 function evaluateStateMarker(
   state: AgyPersistedState,
   sessionId: string,
@@ -212,11 +229,7 @@ function evaluateStateMarker(
     if (state.lastMessageId && state.turns > 0) {
       return {
         status: "fork",
-        source: {
-          conversationId: state.conversationId,
-          turns: state.turns,
-          messageId: state.lastMessageId,
-        },
+        source: forkSource(state, state.lastMessageId),
       };
     }
     return { status: "invalidated" };
@@ -361,11 +374,7 @@ function findDirectForkSource(
       ) {
         return undefined;
       }
-      return {
-        conversationId: state.conversationId,
-        turns: state.turns,
-        messageId: state.lastMessageId,
-      };
+      return forkSource(state, state.lastMessageId);
     }
 
     if (!NON_CONTEXT_ENTRY_TYPES.has(entry.type)) {
@@ -486,9 +495,5 @@ export async function resolveForkableParentAgyConversation(options: {
   ) {
     return undefined;
   }
-  return {
-    conversationId: trailing.state.conversationId,
-    turns: trailing.state.turns,
-    messageId: trailing.state.lastMessageId,
-  };
+  return forkSource(trailing.state, trailing.state.lastMessageId);
 }

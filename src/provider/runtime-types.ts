@@ -126,7 +126,7 @@ export interface AgyRuntimeDeps {
   cwd: string;
   bridge?: AgyPiBridge;
   bridgeToken?: string;
-  getToolMode?: () => AgyToolMode;
+  readonly toolMode?: AgyToolMode;
   getExecutionMode?: () => AgyExecutionMode;
   isHostHindsightActive?: () => boolean;
   isWrapperToolActive?: () => boolean;

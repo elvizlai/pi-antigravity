@@ -164,7 +164,7 @@ export class AgyRuntime {
   }
 
   get toolMode(): AgyToolMode {
-    return this.#deps.getToolMode?.() ?? "pi";
+    return this.#deps.toolMode ?? "pi";
   }
 
   hasPendingBridgeCall(callId: string): boolean {
@@ -246,10 +246,6 @@ export class AgyRuntime {
     await Promise.all([this.#disposeClient(), this.#isolated.dispose(), this.#removeAgentFile()]);
   }
 
-  abortWarmup(): void {
-    this.#warmupAbort?.abort();
-  }
-
   async #runWarmup(
     externalSignal: AbortSignal | undefined,
     fn: (signal: AbortSignal) => Promise<void>,
@@ -301,8 +297,7 @@ export class AgyRuntime {
     if (params?.signal?.aborted || this.#activeTurn) return;
     await this.#runWarmup(params?.signal, async (signal) => {
       if (signal.aborted || this.#activeTurn) return;
-      const toolMode = this.#deps.getToolMode?.() ?? "pi";
-      const { agentName, mcpServers } = await this.#ensurePiToolsAgent(toolMode);
+      const { agentName, mcpServers } = await this.#ensurePiToolsAgent();
       if (signal.aborted || this.#activeTurn) return;
       const timeoutMs = this.#deps.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
       const client = await this.#ensureClient({
@@ -442,17 +437,19 @@ export class AgyRuntime {
     return handle.agentName;
   }
 
-  async #ensurePiToolsAgent(
-    toolMode: AgyToolMode,
-  ): Promise<{ agentName?: string; bridgeServerName?: string; mcpServers: AcpHttpMcpServer[] }> {
+  async #ensurePiToolsAgent(): Promise<{
+    agentName?: string;
+    bridgeServerName?: string;
+    mcpServers: AcpHttpMcpServer[];
+  }> {
     const bridge = this.#deps.bridge;
-    if (toolMode !== "pi" || !bridge) {
+    if (this.toolMode !== "pi") {
       return { mcpServers: [] };
     }
 
-    const ready = this.#deps.ensureBridge ? await this.#deps.ensureBridge() : bridge.running;
-    if (!ready || !bridge.url) {
-      return { mcpServers: [] };
+    const ready = this.#deps.ensureBridge ? await this.#deps.ensureBridge() : bridge?.running;
+    if (!ready || !bridge?.url) {
+      throw new Error("Antigravity Pi tool bridge unavailable. Retry or restart Pi to reconnect.");
     }
 
     const token = this.#deps.bridgeToken ?? "";
@@ -787,6 +784,17 @@ export class AgyRuntime {
         ? ({ status: "fork", source: params.forkSource } as const)
         : resolvedBranch;
 
+    // Resuming or forking can retain the original agent's tool environment.
+    // For unknown (legacy) or different modes, seed from Pi history instead.
+    if (
+      (branchState.status === "active" && branchState.state.toolMode !== this.toolMode) ||
+      (branchState.status === "fork" && branchState.source.toolMode !== this.toolMode)
+    ) {
+      this.#skipHistorySeed = false;
+      await closeOpenedOnClient();
+      return createNewSession();
+    }
+
     switch (branchState.status) {
       case "active": {
         this.#skipHistorySeed = false;
@@ -928,15 +936,14 @@ export class AgyRuntime {
     const remainingMs = () =>
       deadlineMs !== undefined ? Math.max(1, deadlineMs - Date.now()) : undefined;
 
-    const toolMode = this.#deps.getToolMode?.() ?? "pi";
-    if (toolMode === "pi") {
+    if (this.toolMode === "pi") {
       if (params.tools !== undefined) {
         this.#deps.bridge?.setTools(params.tools);
       } else {
         this.#deps.bridge?.refreshTools();
       }
     }
-    const { agentName, bridgeServerName, mcpServers } = await this.#ensurePiToolsAgent(toolMode);
+    const { agentName, bridgeServerName, mcpServers } = await this.#ensurePiToolsAgent();
     const catalogRevision = mcpServers.length > 0 ? (this.#deps.bridge?.catalogRevision ?? 0) : 0;
     const client = await this.#ensureClient({
       agentName,
@@ -1557,6 +1564,7 @@ export class AgyRuntime {
       this.#deps.onPersistedState?.({
         version: 1,
         kind: "conversation",
+        toolMode,
         sessionId: params.sessionId,
         conversationId: sessionId,
         cwd: this.#deps.cwd,

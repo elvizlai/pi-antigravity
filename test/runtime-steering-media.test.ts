@@ -123,7 +123,7 @@ async function withPiBridgeRuntime(
     agentsDir,
     bridge,
     bridgeToken: opts.token,
-    getToolMode: () => "pi",
+    toolMode: "pi",
     ensureBridge: async () => true,
     checkBinary: stubCheckBinary,
     createClient: () => opts.createClient(bridge),
@@ -311,7 +311,7 @@ test("mid-turn steering in acp:agy (native) interrupts in-flight and settled wav
 
     const runtime = new AgyRuntime({
       cwd: "/work",
-      getToolMode: () => "native",
+      toolMode: "native",
       cancelGraceMs: 100,
       checkBinary: stubCheckBinary,
       createClient: () =>
@@ -1245,6 +1245,7 @@ test("mid-turn steering after subagent-notify keeps existing Turn N ACP session 
       data: {
         version: 1,
         kind: "conversation",
+        toolMode: "pi",
         sessionId: "pi-01a20b48",
         conversationId: "0f683650-live",
         cwd: "/work",
@@ -2018,7 +2019,7 @@ test("Issue #2: pre-first-response abort writes empty antigravity aborted entry 
   const runtime = new AgyRuntime({
     cwd: "/work",
     agentsDir,
-    getToolMode: () => "native",
+    toolMode: "native",
     cancelGraceMs: 500,
     ensureBridge: async () => true,
     checkBinary: stubCheckBinary,

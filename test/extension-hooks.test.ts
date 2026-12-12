@@ -239,9 +239,8 @@ test("antigravityExtension defers CLI flag reads and adheres to Pi 1.9.0 wrapper
     assert.match(doctorReport, /- Tool mode: acp:agy/);
     assert.match(doctorReport, /- Execution mode: plan/);
 
-    h.notifications.length = 0;
     await h.commands.get("agy-tools")?.handler("", h.mockCtx);
-    assert.match(h.notifications[0]?.message ?? "", /acp:agy/);
+    assert.match(h.notifications.at(-1)?.message ?? "", /acp:agy/);
 
     h.setActiveTools(["read", "bash"]);
     await h.emit("session_tree", {});
@@ -261,19 +260,36 @@ test("antigravityExtension defers CLI flag reads and adheres to Pi 1.9.0 wrapper
   }
 });
 
-test("busy commands cannot detach the bridge or reset the conversation", async () => {
+test("tool choice is local to an idle, message-free session, including after tree rewind", async () => {
+  const h = usageHarness(async () => ({ groups: [] }));
+  const command = h.commands.get("agy-tools")!;
+  await h.emit("session_start", { reason: "startup" });
+  await command.handler("pi", { ...h.mockCtx, isIdle: () => false });
+  assert.equal(h.notifications.at(-1)?.level, "warning");
+  await command.handler("pi", h.mockCtx);
+  assert.match(h.statuses.at(-1) ?? "", /acp:pi/);
+  h.branchEntries.push({ type: "message", message: { role: "user" } });
+  await command.handler("agy", {
+    ...h.mockCtx,
+    sessionManager: { ...h.mockCtx.sessionManager, getBranch: () => [] },
+  });
+  assert.match(h.notifications.at(-1)?.message ?? "", /locked/);
+  await command.handler("", h.mockCtx);
+  assert.match(h.notifications.at(-1)?.message ?? "", /acp:pi/);
+  await h.emit("session_shutdown", {});
+  h.branchEntries.length = 0;
+  await h.emit("session_start", { reason: "new" });
+  assert.match(h.statuses.at(-1) ?? "", /acp:agy/);
+  await h.emit("session_shutdown", {});
+});
+
+test("busy sessions reject /agy-reset", async () => {
   const h = createMockPiExtension({ flags: { "agy-tools": "pi" } });
   antigravityExtension(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
   const busy = { ...h.mockCtx, isIdle: () => false };
-  await h.commands.get("agy-tools")?.handler("agy", busy);
   await h.commands.get("agy-reset")?.handler("", busy);
-  assert.deepEqual(
-    h.notifications.map((n) => n.level),
-    ["warning", "warning"],
-  );
+  assert.equal(h.notifications.at(-1)?.level, "warning");
   assert.equal(h.branchEntries.length, 0);
-  await h.commands.get("agy-tools")?.handler("", busy);
-  assert.match(h.notifications.at(-1)?.message ?? "", /acp:pi/);
 });
 
 function usageHarness(fetchUsage: typeof import("../src/acp/usage.ts").fetchAgyUsage) {
@@ -511,6 +527,7 @@ test("session_start(reason: fork) runs Turn-1 ACP session/fork for /clone and /t
   const parentState: AgyConversationState = {
     version: 1,
     kind: "conversation",
+    toolMode: "native",
     sessionId: "pi-parent",
     conversationId: "agy-parent-1",
     cwd: "/work",
@@ -545,6 +562,7 @@ test("session_start(reason: fork) runs Turn-1 ACP session/fork for /clone and /t
       data: {
         version: 1,
         kind: "conversation",
+        toolMode: "native",
         sessionId: "pi-parent",
         conversationId: "agy-parent-1",
         cwd: "/work",

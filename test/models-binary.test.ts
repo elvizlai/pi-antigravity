@@ -28,7 +28,6 @@ import {
   formatAgyFooterStatus,
   formatAgyToolModeStatus,
   loadAgySettings,
-  parseAgyToolModeArg,
   parseAgyToolModeFlag,
   saveAgySettings,
 } from "../src/provider/settings.ts";
@@ -238,7 +237,6 @@ test("extension settings persist atomically to antigravity.json without touching
       formatAgyFooterStatus("pi", "plan", "25m:88% · 7d:96%"),
       "acp:pi plan · 25m:88% · 7d:96%",
     );
-    assert.deepEqual(parseAgyToolModeArg("agy"), { kind: "set", mode: "native" });
     assert.equal(parseAgyToolModeFlag("agy"), "native");
   } finally {
     fs.rmSync(agentDir, { recursive: true, force: true });

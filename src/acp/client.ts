@@ -581,7 +581,14 @@ export class AgyAcpClient {
 
   async closeSession(sessionId: string, options?: AcpRpcCallOptions): Promise<void> {
     if (!this.isAlive) return;
-    await this.#request("session/close", { sessionId }, options);
+    await this.#request(
+      "session/close",
+      { sessionId },
+      {
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs ?? 2_000,
+      },
+    );
   }
 
   async prompt(
