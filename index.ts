@@ -375,7 +375,7 @@ export function createAntigravityExtension(
       cachedModels.length > 0
         ? mergeModelLists(cachedModels, getFallbackModels())
         : getFallbackModels();
-    let modelsFetchedAt = savedSettings.modelsFetchedAt;
+    let modelsFetchedAt = cachedModels.length ? savedSettings.modelsFetchedAt : undefined;
 
     pi.registerProvider(PROVIDER_ID, {
       name: "Antigravity (ACP)",
@@ -393,6 +393,7 @@ export function createAntigravityExtension(
         const probed = context.force
           ? await probeModels({ signal: context.signal })
           : await probeModels({ signal: context.signal, timeoutMs: 5_000 }).catch(() => []);
+        if (context.signal.aborted) return toProviderModelConfigs(currentModels);
         if (probed.length > 0) {
           currentModels = mergeModelLists(probed, getFallbackModels());
           modelsFetchedAt = Date.now();
@@ -707,8 +708,17 @@ export function createAntigravityExtension(
           notify(ctx, `Failed to refresh Antigravity models: ${err.message}`, "error");
           return;
         }
-        const ids = currentModels.map((m) => m.id).join(", ");
-        notify(ctx, `Antigravity models (${currentModels.length}): ${ids}`);
+        const ids = currentModels.map((m) => m.id);
+        const selected = ctx.model;
+        const missing = selected?.provider === PROVIDER_ID && !ids.includes(selected.id);
+        notify(
+          ctx,
+          `Antigravity models (${ids.length}): ${ids.join(", ")}` +
+            (missing
+              ? `\n${selected.id} is no longer listed. Choose another model with /model.`
+              : ""),
+          missing ? "warning" : "info",
+        );
       },
     });
 

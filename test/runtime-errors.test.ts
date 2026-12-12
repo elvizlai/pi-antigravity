@@ -851,7 +851,8 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
           if (failConfigCode !== undefined) {
             const code = failConfigCode;
             failConfigCode = undefined;
-            throw Object.assign(new Error(`RPC error (code ${code})`), { code });
+            const message = configId === "model" ? `Unknown model ID: ${value}` : "RPC error";
+            throw Object.assign(new Error(`${message} (code ${code})`), { code });
           }
           return {
             configOptions: makeConfigOptions(configId === "thought_level" ? value : "high"),
@@ -936,7 +937,7 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
     failConfigCode = -32602;
     const setBefore = setConfigCount;
     const t4 = await streamSimple(
-      testModel(),
+      { ...testModel(), id: "gemini-4-argon" },
       makeTranscript([
         { role: "user", content: "first", timestamp: 1 },
         t3,
@@ -945,6 +946,7 @@ test("runtime recovers -32002 on setConfigOption and fails fast on -32602", asyn
       { reasoning: "low" },
     ).result();
     assert.equal(t4.stopReason, "error");
+    assert.match(t4.errorMessage ?? "", /gemini-4-argon.*-32602.*\/agy-models.*\/model/);
     assert.equal(setConfigCount, setBefore + 1);
     assert.equal(newCount, 2);
   } finally {

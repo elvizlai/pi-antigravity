@@ -475,13 +475,21 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
 
   try {
     const h = createMockPiExtension();
+    // A timestamp without usable cached models must not suppress discovery.
+    const settings = path.join(agentDir, "antigravity.json");
+    fs.writeFileSync(settings, JSON.stringify({ modelsFetchedAt: Date.now() }));
     const probeCalls: Array<{ timeoutMs?: number }> = [];
-    let mode: "throw" | "empty" = "throw";
+    let mode: "throw" | "empty" | "cancel" = "throw";
+    const controller = new AbortController();
 
     const ext = createAntigravityExtension({
       probeModels: async (opts) => {
         probeCalls.push({ timeoutMs: opts?.timeoutMs });
         if (mode === "throw") throw new Error("agy models failed");
+        if (mode === "cancel") {
+          controller.abort();
+          return [testModel()];
+        }
         return [];
       },
     });
@@ -489,7 +497,6 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
 
     const refreshModels = h.getProviderConfig()?.refreshModels;
     assert.ok(refreshModels);
-    const controller = new AbortController();
 
     const bgResult = await refreshModels({
       allowNetwork: true,
@@ -513,6 +520,15 @@ test("refreshModels uses 5s silent fallback for background refresh and full time
       /returned no models/,
     );
     assert.deepEqual(probeCalls, [{ timeoutMs: undefined }]);
+
+    mode = "cancel";
+    const cancelled = await refreshModels({
+      allowNetwork: true,
+      force: true,
+      signal: controller.signal,
+    });
+    assert.deepEqual(cancelled, bgResult);
+    assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).cachedModels, undefined);
   } finally {
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

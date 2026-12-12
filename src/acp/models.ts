@@ -88,14 +88,6 @@ const DEFAULT_FALLBACK_SPECS: readonly AgyModelSpec[] = [
     thinkingLevelMap: STANDARD_EFFORT_MAP,
   },
   {
-    id: "gemini-4-argon",
-    name: "Gemini 4 Argon",
-    contextWindow: 1_048_576,
-    maxTokens: 65_536,
-    reasoning: true,
-    thinkingLevelMap: STANDARD_EFFORT_MAP,
-  },
-  {
     id: "gemini-4-hydrogen",
     name: "Gemini 4 Hydrogen",
     contextWindow: 1_048_576,
@@ -131,14 +123,6 @@ const DEFAULT_FALLBACK_SPECS: readonly AgyModelSpec[] = [
     rank: 1,
   },
   {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
-    contextWindow: 1_048_576,
-    maxTokens: 65_536,
-    reasoning: true,
-    thinkingLevelMap: STANDARD_EFFORT_MAP,
-  },
-  {
     id: "claude-opus-5-5",
     name: "Claude Opus 5.5",
     contextWindow: 1_000_000,
@@ -151,6 +135,26 @@ const DEFAULT_FALLBACK_SPECS: readonly AgyModelSpec[] = [
     name: "Claude Sonnet 5.5",
     contextWindow: 1_000_000,
     maxTokens: 64_000,
+    reasoning: true,
+    thinkingLevelMap: STANDARD_EFFORT_MAP,
+  },
+];
+
+// Keep metadata for accounts that still advertise these models, not for cold starts.
+const DISCOVERY_ONLY_SPECS: readonly AgyModelSpec[] = [
+  {
+    id: "gemini-4-argon",
+    name: "Gemini 4 Argon",
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
+    reasoning: true,
+    thinkingLevelMap: STANDARD_EFFORT_MAP,
+  },
+  {
+    id: "gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
     reasoning: true,
     thinkingLevelMap: STANDARD_EFFORT_MAP,
   },
@@ -196,7 +200,7 @@ function specToPiModel(spec: AgyModelSpec): Model<string> {
   };
 }
 
-/** Return built-in fallback models derived from live `agy 1.5.28` ACP capabilities. */
+/** Cold-start defaults when neither cached nor live model discovery is available. */
 export function getFallbackModels(): Model<string>[] {
   return DEFAULT_FALLBACK_SPECS.map(specToPiModel);
 }
@@ -224,7 +228,9 @@ export function modelsFromCachedEntries(
   return [...byId.values()];
 }
 
-const KNOWN_SPECS = new Map(DEFAULT_FALLBACK_SPECS.map((spec) => [spec.id, spec]));
+const KNOWN_SPECS = new Map(
+  [...DEFAULT_FALLBACK_SPECS, ...DISCOVERY_ONLY_SPECS].map((spec) => [spec.id, spec]),
+);
 const SUFFIX_RE = /-(minimal|low|medium|high|xhigh|max)$/;
 
 function stripEffortSuffix(rawId: string): { base: string; suffix?: AgyEffort } {

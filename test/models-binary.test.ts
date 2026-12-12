@@ -138,7 +138,9 @@ test("model parsing, fallback merge, effort stripping, and config planning", () 
   assert.equal(fallbackById.get("gemini-4-neon")?.contextWindow, 1_048_576);
   assert.equal(fallbackById.get("claude-opus-5-5")?.contextWindow, 1_000_000);
   assert.equal(fallbackById.get("claude-sonnet-5-5")?.contextWindow, 1_000_000);
-  assert.equal(fallbackById.get("gpt-oss-120b-medium")?.contextWindow, 131_072);
+  for (const id of ["gemini-4-argon", "gemini-3.8-flash", "gpt-oss-120b-medium"]) {
+    assert.equal(fallbackById.has(id), false);
+  }
   for (const orchId of [
     "gemini-pro-orchestrator-neon",
     "gemini-pro-orchestrator",
@@ -254,22 +256,17 @@ test("thinkingLevelMap unlocks xhigh for neon/hydrogen and preserves live discov
     assert.equal(clampThinkingLevel(model, "xhigh"), "xhigh");
   }
 
-  for (const id of [
-    "gemini-4-carbon",
-    "gemini-4-argon",
-    "gemini-3.8-flash",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-  ]) {
+  for (const id of ["gemini-4-carbon", "claude-opus-5-5", "claude-sonnet-5-5"]) {
     const model = byId.get(id);
     assert.ok(model);
     assert.deepEqual(getSupportedThinkingLevels(model), ["low", "medium", "high"]);
     assert.equal(clampThinkingLevel(model, "xhigh"), "high");
   }
 
-  const gptOss = byId.get("gpt-oss-120b-medium");
-  assert.ok(gptOss);
-  assert.deepEqual(getSupportedThinkingLevels(gptOss), ["off"]);
+  const cached = modelsFromCachedEntries([{ id: "gemini-4-argon" }, { id: "gemini-3.8-flash" }]);
+  for (const model of cached) {
+    assert.deepEqual(getSupportedThinkingLevels(model), ["low", "medium", "high"]);
+  }
 
   assert.equal(buildThinkingLevelMap([]), undefined);
   assert.deepEqual(buildThinkingLevelMap(["low", "xhigh", "max"]), {
@@ -321,6 +318,7 @@ test("thinkingLevelMap unlocks xhigh for neon/hydrogen and preserves live discov
     "high",
     "xhigh",
   ]);
+  assert.equal(mergedById.get("gpt-oss-120b-medium")?.contextWindow, 131_072);
   assert.deepEqual(getSupportedThinkingLevels(mergedById.get("gpt-oss-120b-medium")!), ["off"]);
 
   const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-thinking-cache-"));

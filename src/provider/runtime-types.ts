@@ -7,6 +7,7 @@ import {
   type AcpRpcCallOptions,
   type AcpSessionResult,
   type AgyAcpClientOptions,
+  isAcpInvalidParamsError,
 } from "../acp/client.ts";
 import {
   type AgyAcpConfigOption,
@@ -284,6 +285,16 @@ export function mapSessionSetupError(
   }
   if (err instanceof AcpRequestStallError) {
     return new AgyFirstResponseTimeoutError(effectiveTimeoutMs);
+  }
+  if (
+    err instanceof Error &&
+    isAcpInvalidParamsError(err) &&
+    /^Unknown model ID:/i.test(err.message)
+  ) {
+    return new Error(
+      `${err.message} Run /agy-models to refresh the list, then select a model with /model.`,
+      { cause: err },
+    );
   }
   if (err instanceof Error && isAgyQuotaError(err.message)) {
     return new AgyQuotaError(err.message);
