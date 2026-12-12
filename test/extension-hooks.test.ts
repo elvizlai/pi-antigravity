@@ -398,7 +398,8 @@ test("background warmup cancels on shutdown and session_shutdown awaits in-fligh
   process.on("unhandledRejection", onUnhandled);
 
   try {
-    const h = createMockPiExtension({ flags: { "agy-tools": "agy" } });
+    const h = createMockPiExtension({ flags: { "agy-tools": "pi" } });
+    let bridge: AgyPiBridge | undefined;
     let warmupCount = 0;
     let resolveDispose!: () => void;
     let disposeFinished = false;
@@ -409,9 +410,11 @@ test("background warmup cancels on shutdown and session_shutdown awaits in-fligh
       fetchUsage: async () => ({ groups: [] }),
       createRuntime: (deps) => {
         runtimeCreated = true;
+        bridge = deps.bridge;
         return {
           warmupClient: async () => {
             warmupCount += 1;
+            await deps.ensureBridge?.();
           },
           dispose: async () => {
             if (blockDispose) {
@@ -431,37 +434,44 @@ test("background warmup cancels on shutdown and session_shutdown awaits in-fligh
     ext(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
 
     await Promise.all([h.emit("session_start", {}), h.emit("session_shutdown", {})]);
-    await new Promise((r) => setTimeout(r, 15));
     assert.equal(warmupCount, 0);
     assert.equal(runtimeCreated, false);
 
     h.setInvalidated(false);
     await h.emit("session_start", {});
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(warmupCount, 1);
     assert.equal(runtimeCreated, true);
+    assert.equal(bridge?.running, true);
+    const other = { ...h.mockCtx, model: { provider: "other", id: "other-model" } };
+    await h.emit("model_select", {}, other);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(bridge?.running, false);
 
+    await h.emit("model_select", {});
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(bridge?.running, true);
+    disposeFinished = false;
     blockDispose = true;
-    await h.emit(
-      "model_select",
-      {},
-      { ...h.mockCtx, hasUI: true, model: { provider: "other", id: "other-model" } },
-    );
+    await h.emit("model_select", {}, other);
+    assert.equal(bridge?.running, true);
 
+    const beforeShutdown = h.workingMessages.length;
     let shutdownResolved = false;
     const shutdownPromise = h.emit("session_shutdown", {}).then(() => {
       shutdownResolved = true;
     });
     h.setInvalidated(true);
-    await new Promise((r) => setTimeout(r, 10));
+    await Promise.resolve();
     assert.equal(shutdownResolved, false);
     assert.equal(disposeFinished, false);
 
     resolveDispose();
     await shutdownPromise;
     assert.equal(shutdownResolved, true);
+    assert.equal(bridge?.running, false);
     assert.equal(disposeFinished, true);
-    assert.equal(h.workingMessages.length, 0);
+    assert.equal(h.workingMessages.length, beforeShutdown);
     assert.equal(unhandled.length, 0);
   } finally {
     process.off("unhandledRejection", onUnhandled);

@@ -1222,6 +1222,7 @@ test("leased isolated worker reuses sequentially across ephemeral and aux turns,
   let seq = 0;
   let blockNextPrompt = false;
   let releaseBlockedPrompt: (() => void) | undefined;
+  let onOpen: (() => void) | undefined;
 
   const runtime = new AgyRuntime({
     cwd: "/work",
@@ -1241,6 +1242,7 @@ test("leased isolated worker reuses sequentially across ephemeral and aux turns,
           seq += 1;
           const sid = `iso-${rec.id}-${seq}`;
           rec.sessions.push(sid);
+          onOpen?.();
           return { sessionId: sid };
         },
         async resumeSession() {
@@ -1257,7 +1259,9 @@ test("leased isolated worker reuses sequentially across ephemeral and aux turns,
             blockNextPrompt = false;
             await new Promise<void>((resolve) => {
               releaseBlockedPrompt = resolve;
+              opts?.signal?.addEventListener("abort", () => resolve(), { once: true });
             });
+            if (opts?.signal?.aborted) return { stopReason: "cancelled" };
           }
           opts?.onUpdate?.({
             sessionUpdate: "agent_message_chunk",
@@ -1339,6 +1343,29 @@ test("leased isolated worker reuses sequentially across ephemeral and aux turns,
       { sessionId: "eph-seq-3" },
     ).result();
     assert.equal(createdClients.length, 3);
+
+    blockNextPrompt = true;
+    const pending = await runtime.startEphemeralTurn({
+      modelId: "gemini-4-hydrogen",
+      prompt: [{ type: "text", text: "still running at shutdown" }],
+    });
+    // Dispose between session/new and session/prompt while another worker is busy.
+    let closing: Promise<void> | undefined;
+    onOpen = () => {
+      closing = runtime.dispose();
+    };
+    await assert.rejects(
+      runtime.startOrContinueAuxiliaryTurn({
+        modelId: "gemini-4-hydrogen",
+        tools: [],
+        messages: [],
+        prompt: [{ type: "text", text: "must not start" }],
+      }),
+      { name: "AbortError" },
+    );
+    await closing;
+    const wave = await pending.controller.drainWave(() => {});
+    assert.equal(wave.wave === "settled" && wave.result.status, "aborted");
   } finally {
     await runtime.dispose();
     assert.equal(

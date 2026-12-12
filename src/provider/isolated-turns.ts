@@ -55,16 +55,23 @@ export class IsolatedTurnManager {
   readonly #ensureToollessAgent: () => Promise<string>;
   #idleIsolatedWorker: IdleIsolatedWorker | undefined;
   #auxTurns = new Set<AuxiliaryTurn>();
-  #disposeEpoch = 0;
+  #ephemeralStops = new Set<() => Promise<void>>();
+  #lifetime = new AbortController();
+
+  #setupSignal(signal?: AbortSignal): AbortSignal {
+    const lifetime = this.#lifetime.signal;
+    return signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+  }
 
   constructor(options: { deps: AgyRuntimeDeps; ensureToollessAgent: () => Promise<string> }) {
     this.#deps = options.deps;
     this.#ensureToollessAgent = options.ensureToollessAgent;
   }
 
-  /** Dispose parked isolated worker and abort any active auxiliary turns. */
+  /** Release both parked and leased workers, including toolless requests. */
   async dispose(): Promise<void> {
-    this.#disposeEpoch += 1;
+    this.#lifetime.abort();
+    this.#lifetime = new AbortController();
     const idleDispose = this.#disposeIdleIsolatedWorker();
     const auxCleanups = [...this.#auxTurns].map((aux) => {
       try {
@@ -75,7 +82,9 @@ export class IsolatedTurnManager {
       return aux.cleanup().catch(() => {});
     });
     this.#auxTurns.clear();
-    await Promise.all([idleDispose, ...auxCleanups]);
+    const ephemeralCleanups = [...this.#ephemeralStops].map((stop) => stop());
+    this.#ephemeralStops.clear();
+    await Promise.all([idleDispose, ...auxCleanups, ...ephemeralCleanups]);
   }
 
   async #disposeIdleIsolatedWorker(graceMs = 2_500): Promise<void> {
@@ -95,14 +104,12 @@ export class IsolatedTurnManager {
     client: AgyAcpClientLike;
     envFingerprint: string;
     auxServerCount: number;
-    disposeEpoch: number;
   }> {
     const effectiveEnv = resolveAgyChildEnv({
       hostHindsightActive: this.#deps.isHostHindsightActive?.(),
       env: params.env,
     });
     const envFingerprint = stableEnvFingerprint(effectiveEnv);
-    const disposeEpoch = this.#disposeEpoch;
 
     const idle = this.#idleIsolatedWorker;
     if (
@@ -116,7 +123,6 @@ export class IsolatedTurnManager {
         client: idle.client,
         envFingerprint,
         auxServerCount: idle.auxServerCount,
-        disposeEpoch,
       };
     }
 
@@ -145,7 +151,7 @@ export class IsolatedTurnManager {
       : new AgyAcpClient(clientOptions);
     try {
       await client.initialize({ signal: params.signal, timeoutMs: params.timeoutMs });
-      return { client, envFingerprint, auxServerCount: 0, disposeEpoch };
+      return { client, envFingerprint, auxServerCount: 0 };
     } catch (err) {
       await client.dispose(50).catch(() => {});
       throw err;
@@ -156,7 +162,6 @@ export class IsolatedTurnManager {
     client: AgyAcpClientLike;
     envFingerprint: string;
     auxServerCount: number;
-    disposeEpoch: number;
     isAux: boolean;
     reusable: boolean;
     disposeGraceMs?: number;
@@ -166,7 +171,6 @@ export class IsolatedTurnManager {
     const canPark =
       params.reusable &&
       params.client.isAlive &&
-      params.disposeEpoch === this.#disposeEpoch &&
       ttlMs > 0 &&
       !this.#idleIsolatedWorker &&
       nextAuxCount < MAX_ISOLATED_AUX_SERVERS;
@@ -205,7 +209,6 @@ export class IsolatedTurnManager {
     remainingWatchdogMs: number;
     envFingerprint: string;
     auxServerCount: number;
-    disposeEpoch: number;
   }> {
     const deadlineMs =
       params.effectiveTimeoutMs > 0 ? Date.now() + params.effectiveTimeoutMs : undefined;
@@ -218,7 +221,6 @@ export class IsolatedTurnManager {
           client: AgyAcpClientLike;
           envFingerprint: string;
           auxServerCount: number;
-          disposeEpoch: number;
         }
       | undefined;
     try {
@@ -237,6 +239,7 @@ export class IsolatedTurnManager {
         signal: params.signal,
         timeoutMs: remainingMs(),
       });
+      params.signal?.throwIfAborted();
       await syncSessionConfigTo(
         leased.client,
         created.sessionId,
@@ -253,7 +256,6 @@ export class IsolatedTurnManager {
         ),
         envFingerprint: leased.envFingerprint,
         auxServerCount: leased.auxServerCount,
-        disposeEpoch: leased.disposeEpoch,
       };
     } catch (err) {
       if (leased) {
@@ -265,7 +267,8 @@ export class IsolatedTurnManager {
 
   /** Run a stateless, toolless one-off request on a leased isolated ACP worker. */
   async startEphemeralTurn(params: StartEphemeralTurnParams): Promise<TurnSessionHandle> {
-    if (params.signal?.aborted) {
+    const signal = this.#setupSignal(params.signal);
+    if (signal.aborted) {
       throw makeAbortError("Antigravity turn aborted.");
     }
 
@@ -278,14 +281,14 @@ export class IsolatedTurnManager {
       TOOLLESS_SYSTEM_PROMPT,
       params.systemPromptAppend,
     );
-    const { client, sessionId, remainingWatchdogMs, envFingerprint, auxServerCount, disposeEpoch } =
+    const { client, sessionId, remainingWatchdogMs, envFingerprint, auxServerCount } =
       await this.#openIsolatedSession({
         modelId: params.modelId,
         effort: params.effort,
         mcpServers: [],
         systemPromptAppend,
         env: params.env,
-        signal: params.signal,
+        signal,
         effectiveTimeoutMs,
         isAux: false,
       });
@@ -297,15 +300,23 @@ export class IsolatedTurnManager {
         client,
         envFingerprint,
         auxServerCount,
-        disposeEpoch,
         isAux: false,
-        reusable,
+        reusable: reusable && !signal.aborted,
         disposeGraceMs,
       });
       return releasePromise;
     };
 
+    if (signal.aborted) {
+      await releaseOnce(false, 50);
+      throw makeAbortError("Antigravity turn aborted.");
+    }
     const guard = createTurnGuard(params.signal);
+    const stop = () => {
+      guard.requestAbort();
+      return releaseOnce(false, 50);
+    };
+    this.#ephemeralStops.add(stop);
     guard.armWatchdog(remainingWatchdogMs, () => {
       try {
         client.cancelSession(sessionId);
@@ -325,7 +336,8 @@ export class IsolatedTurnManager {
         completedCleanly = true;
       },
       onFinally: async () => {
-        await client.closeSession?.(sessionId).catch(() => {});
+        if (!releasePromise) await client.closeSession?.(sessionId).catch(() => {});
+        this.#ephemeralStops.delete(stop);
         await releaseOnce(
           completedCleanly && !guard.isTimedOut() && !guard.promptAbort.signal.aborted,
           2_500,
@@ -371,7 +383,8 @@ export class IsolatedTurnManager {
       };
     }
 
-    if (params.signal?.aborted) {
+    const signal = this.#setupSignal(params.signal);
+    if (signal.aborted) {
       throw makeAbortError("Antigravity turn aborted.");
     }
 
@@ -398,9 +411,9 @@ export class IsolatedTurnManager {
     let remainingWatchdogMs: number;
     let envFingerprint: string;
     let auxServerCount: number;
-    let disposeEpoch: number;
     try {
       await auxBridge.start();
+      signal.throwIfAborted();
       if (!auxBridge.url) {
         throw new Error("antigravity: auxiliary MCP bridge failed to expose a URL.");
       }
@@ -411,16 +424,19 @@ export class IsolatedTurnManager {
         mcpServers: [buildBridgeMcpServer(auxServerName, auxBridge.url, auxToken)],
         systemPromptAppend,
         env: params.env,
-        signal: params.signal,
+        signal,
         effectiveTimeoutMs,
         isAux: true,
       });
+      if (signal.aborted) {
+        await opened.client.dispose(50).catch(() => {});
+        throw makeAbortError("Antigravity turn aborted.");
+      }
       activeClient = opened.client;
       sessionId = opened.sessionId;
       remainingWatchdogMs = opened.remainingWatchdogMs;
       envFingerprint = opened.envFingerprint;
       auxServerCount = opened.auxServerCount;
-      disposeEpoch = opened.disposeEpoch;
     } catch (err) {
       await auxBridge.close().catch(() => {});
       throw err;
@@ -452,9 +468,9 @@ export class IsolatedTurnManager {
           client: activeClient,
           envFingerprint,
           auxServerCount,
-          disposeEpoch,
           isAux: true,
-          reusable: completedCleanly && !isTimedOut() && !promptAbort.signal.aborted,
+          reusable:
+            completedCleanly && !signal.aborted && !isTimedOut() && !promptAbort.signal.aborted,
           disposeGraceMs,
         });
         await auxBridge.close().catch(() => {});

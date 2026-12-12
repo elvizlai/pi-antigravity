@@ -219,7 +219,8 @@ export function createAntigravityExtension(
 
     const ensureBridgeStarted = async (warn?: (message: string) => void): Promise<boolean> => {
       if (isShutdown()) return false;
-      if (bridge.running) return true;
+      // start() creates the server before listen() has assigned its port.
+      if (bridge.running && !bridgeStartPromise) return true;
       bridgeStartPromise ??= bridge
         .start()
         .then(() => {
@@ -747,12 +748,9 @@ export function createAntigravityExtension(
         // Yield a microtask so other extensions' synchronous session_start hooks
         // (e.g. Hindsight) finish registering tools before warmupClient reads them.
         await Promise.resolve();
-        if (signal.aborted || mode !== toolMode) return;
-        if (mode === "pi") {
-          const ready = await ensureBridgeStarted();
-          if (!ready || signal.aborted) return;
-        }
-        if (signal.aborted || mode !== toolMode) return;
+        if (signal.aborted || mode !== toolMode || activeCtx?.model?.provider !== PROVIDER_ID)
+          return;
+        // Let the runtime own bridge startup so switching away can cancel warmup.
         await getRuntime().warmupClient({ signal });
       })().catch(() => {});
     };
@@ -805,10 +803,16 @@ export function createAntigravityExtension(
       if (ctx.model?.provider === PROVIDER_ID) {
         refreshUsageSummary(ctx);
         triggerBackgroundWarmup(ctx);
-      } else if (runtime) {
+      } else {
         const prev = runtime;
         runtime = undefined;
         void trackDispose(prev);
+        // Keep MCP available for the retiring clients' DELETE requests. A quick
+        // switch back may already be using the same bridge when they finish.
+        void Promise.all([...pendingDisposals, bridgeStartPromise]).then(() => {
+          if (!runtime && activeCtx && activeCtx.model?.provider !== PROVIDER_ID)
+            return bridge.close();
+        });
       }
     });
 
