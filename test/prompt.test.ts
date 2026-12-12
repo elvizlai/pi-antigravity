@@ -94,13 +94,13 @@ function agyCustomEntry(
   };
 }
 
-test("extractSystemPromptAppend strips all built-in Pi sections while preserving custom extensions", () => {
+test("Pi harness preserves system prompts and tool guidelines without duplicating the tool catalog", () => {
   const messages = asTranscript([
     {
       role: "system",
       content: "Base custom note.",
       sections: {
-        preamble: "You are a coding assistant running inside pi, a coding agent harness.",
+        preamble: "Custom system instruction.",
         tools: "Available tools:\n- bash\n- read",
         rules: "<rules>\n- Use bash\n</rules>",
         docs: "<docs>\nPi documentation\n</docs>",
@@ -118,10 +118,9 @@ test("extractSystemPromptAppend strips all built-in Pi sections while preserving
   const append = extractSystemPromptAppend(messages);
   assert.equal(
     append,
-    "Base custom note.\n\n# Custom Rule\nFollow strict types.\n\nRecall enabled.",
+    "Base custom note.\n\nCustom system instruction.\n\n<rules>\n- Use bash\n</rules>\n\n# Custom Rule\nFollow strict types.\n\nRecall enabled.",
   );
   for (const excluded of [
-    "running inside pi",
     "Available tools",
     "Pi documentation",
     "available_skills",
@@ -1093,7 +1092,8 @@ test("extractSystemPromptAppend and extractTrailingSystemPromptUpdate handle Pi 
       role: "system",
       content: "",
       sections: {
-        preamble: "Pi preamble",
+        preamble:
+          "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
         codemode: "<codemode>\nAvailable tools\n</codemode>",
         mcp_servers: "<mcp_servers>\n- docs\n</mcp_servers>",
         hindsight: "Recall active.",
@@ -1143,6 +1143,7 @@ test("extractSystemPromptAppend and extractTrailingSystemPromptUpdate handle Pi 
       content: "",
       sections: {
         mcp_servers: null,
+        rules: "<rules>Prefer the new docs tool.</rules>",
         codemode: "<codemode>\nUpdated namespaces: docs\n</codemode>",
       },
       timestamp: 4,
@@ -1156,6 +1157,7 @@ test("extractSystemPromptAppend and extractTrailingSystemPromptUpdate handle Pi 
   assert.match(piModeUpdate, /Removed system prompt section "mcp_servers"\./);
   assert.match(piModeUpdate, /Updated system prompt section "codemode":/);
   assert.match(piModeUpdate, /Updated namespaces: docs/);
+  assert.match(piModeUpdate, /Prefer the new docs tool/);
   assert.equal(
     extractTrailingSystemPromptUpdate(turn2CodemodeUpdate, { omitPiToolSections: true }),
     undefined,

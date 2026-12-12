@@ -922,19 +922,14 @@ export class AgyRuntime {
     allEntries?: readonly SessionEntryLike[];
     forkSource?: AgyForkSource;
     env?: Record<string, string>;
-    signal?: AbortSignal;
-    timeoutMs?: number;
+    signal: AbortSignal;
+    deadlineMs: number;
   }): Promise<{
     client: AgyAcpClientLike;
     sessionId: string;
     bridgeServerName?: string;
   }> {
-    const deadlineMs =
-      typeof params.timeoutMs === "number" && params.timeoutMs > 0
-        ? Date.now() + params.timeoutMs
-        : undefined;
-    const remainingMs = () =>
-      deadlineMs !== undefined ? Math.max(1, deadlineMs - Date.now()) : undefined;
+    const remainingMs = () => Math.max(1, params.deadlineMs - Date.now());
 
     if (this.toolMode === "pi") {
       if (params.tools !== undefined) {
@@ -1041,8 +1036,14 @@ export class AgyRuntime {
     remainingWatchdogMs: number;
   }> {
     const executionMode = params.executionMode ?? this.#deps.getExecutionMode?.() ?? "default";
-    const setupStartedAt = Date.now();
+    const deadlineMs = Date.now() + effectiveTimeoutMs;
+    // Bound the entire foreground setup, including any outstanding background warmup.
+    // Never pass this deadline to the running prompt or Pi's tools.
+    const deadline = AbortSignal.timeout(Math.ceil(effectiveTimeoutMs));
+    const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
     try {
+      await this.#awaitActiveWarmup(signal);
+      signal.throwIfAborted();
       const configured = await this.#prepareConfiguredSession({
         modelId: params.modelId,
         effort: params.effort,
@@ -1050,23 +1051,22 @@ export class AgyRuntime {
         systemPromptAppend: params.systemPromptAppend,
         tools: params.tools,
         sessionId: params.sessionId,
-        branchEntries: params.branchEntries,
-        allEntries: params.allEntries,
+        branchEntries: params.getBranchEntries(),
+        allEntries: params.getAllEntries?.(),
         forkSource: params.forkSource,
         env: params.env,
-        signal: params.signal,
-        timeoutMs: effectiveTimeoutMs,
+        signal,
+        deadlineMs,
       });
+      signal.throwIfAborted();
       return {
         ...configured,
-        remainingWatchdogMs: Math.max(
-          1,
-          effectiveTimeoutMs - Math.max(0, Date.now() - setupStartedAt),
-        ),
+        remainingWatchdogMs: Math.max(1, deadlineMs - Date.now()),
       };
     } catch (err) {
-      if (err instanceof AcpRequestStallError && this.#turns === 0) {
-        this.#conversationId = undefined;
+      if (deadline.aborted || err instanceof AcpRequestStallError) {
+        if (this.#turns === 0) this.#conversationId = undefined;
+        if (!params.signal?.aborted) throw new AgyFirstResponseTimeoutError(effectiveTimeoutMs);
       }
       if (err instanceof Error && isAgyQuotaError(err.message)) {
         this.#lastQuotaError = err.message;
@@ -1355,25 +1355,14 @@ export class AgyRuntime {
       throw makeAbortError("Antigravity turn aborted.");
     }
 
-    await this.#awaitActiveWarmup(params.signal);
-
-    const effectiveParams: StartTurnParams =
-      params.getBranchEntries || params.getAllEntries
-        ? {
-            ...params,
-            branchEntries: params.getBranchEntries?.() ?? params.branchEntries,
-            allEntries: params.getAllEntries?.() ?? params.allEntries,
-          }
-        : params;
-
     const effectiveTimeoutMs = computeEffectiveTimeoutMs(
-      effectiveParams.timeoutMs,
+      params.timeoutMs,
       this.#deps.firstResponseTimeoutMs,
     );
 
     // 2. Fresh ACP prompt turn.
     const { client, sessionId, bridgeServerName, remainingWatchdogMs } =
-      await this.#openTurnSession(effectiveParams, effectiveTimeoutMs);
+      await this.#openTurnSession(params, effectiveTimeoutMs);
 
     const guard = createTurnGuard(params.signal);
     const { controller, acpTools, quotaTracker, noteFirstResponse, isFirstResponseSeen } = guard;

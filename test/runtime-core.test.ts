@@ -1433,11 +1433,15 @@ test("Turn 2+ forwards mid-conversation codemode section updates only in acp:pi 
   }
 });
 
-test("warmupClient runs listSessions once per client, disposes on -32000 auth required, and respects caller cancellation", async () => {
+test("warmup runs listSessions once, recycles on auth failure and honors the foreground deadline", async () => {
   let listCalls = 0;
   let disposeCount = 0;
   let mode: "ok" | "auth_err" | "hang" = "ok";
   let hangAborted = false;
+  let markHanging!: () => void;
+  const hanging = new Promise<void>((resolve) => {
+    markHanging = resolve;
+  });
 
   const runtime = new AgyRuntime({
     cwd: "/work",
@@ -1454,10 +1458,13 @@ test("warmupClient runs listSessions once per client, disposes on -32000 auth re
             });
           }
           if (mode === "hang") {
+            markHanging();
             return await new Promise((_resolve, reject) => {
+              const fallback = setTimeout(() => reject(new Error("warmup not cancelled")), 1000);
               opts?.signal?.addEventListener(
                 "abort",
                 () => {
+                  clearTimeout(fallback);
                   hangAborted = true;
                   reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
                 },
@@ -1487,10 +1494,19 @@ test("warmupClient runs listSessions once per client, disposes on -32000 auth re
     assert.ok(disposeCount > disposeBeforeAuth);
 
     mode = "hang";
-    const controller = new AbortController();
-    const warmupPromise = runtime.warmupClient({ signal: controller.signal });
-    await new Promise((r) => setTimeout(r, 15));
-    controller.abort();
+    const warmupPromise = runtime.warmupClient();
+    await hanging;
+    await assert.rejects(
+      runtime.startOrContinueTurn({
+        sessionId: "waiting",
+        modelId: testModel().id,
+        timeoutMs: 30,
+        prompt: [],
+        messages: [],
+        getBranchEntries: () => [],
+      }),
+      { name: "AgyFirstResponseTimeoutError" },
+    );
     await warmupPromise;
     assert.equal(hangAborted, true);
     assert.equal(runtime.isConnected, false);
@@ -1537,7 +1553,7 @@ test("streamSimple onConsumed clears activeTurn immediately on normal completion
       prompt: [{ type: "text", text: "first" }],
       messages: [{ role: "user", content: "first", timestamp: 1 }] as never,
       sessionId: "pi-consumed",
-      branchEntries: [],
+      getBranchEntries: () => [],
     });
     await turnHandle.controller.drainWave(() => {});
     turnHandle.onConsumed?.();

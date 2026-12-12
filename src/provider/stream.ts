@@ -305,8 +305,6 @@ export function createAntigravityStreamSimple(
                 tools: hasTranscriptToolDelta ? contextTools : undefined,
                 messages: context.messages,
                 sessionId: mainSessionId,
-                branchEntries: deps.getBranchEntries(),
-                allEntries: deps.getAllEntries?.(),
                 getBranchEntries: deps.getBranchEntries,
                 getAllEntries: deps.getAllEntries,
                 forkSource: deps.getPendingForkSource?.(),

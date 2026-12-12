@@ -48,16 +48,20 @@ const SEEDED_HISTORY_HEADER =
   "The following <conversation_history> is the prior context of this Pi session. Use it as background context and respond to the user message that follows it.\n\n<conversation_history>\n";
 const SEEDED_HISTORY_FOOTER = "\n</conversation_history>";
 
-const OMITTED_SYSTEM_SECTIONS = new Set([
-  "preamble",
-  "tools",
-  "rules",
-  "docs",
-  "skills",
-  "model",
-  "cwd",
-]);
-const PI_TOOL_SYSTEM_SECTIONS = new Set(["codemode", "mcp_servers"]);
+const OMITTED_SYSTEM_SECTIONS = new Set(["tools", "docs", "skills", "model", "cwd"]);
+// Pi puts --system-prompt in preamble and extension promptGuidelines in rules.
+// Keep both with the Pi harness, including changes made between turns.
+const PI_HARNESS_SECTIONS = new Set(["preamble", "rules", "codemode", "mcp_servers"]);
+const DEFAULT_PI_PREAMBLE =
+  "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
+
+function omitSection(key: string, value: string | null, omitPi?: boolean): boolean {
+  return (
+    OMITTED_SYSTEM_SECTIONS.has(key) ||
+    (omitPi === true && PI_HARNESS_SECTIONS.has(key)) ||
+    (key === "preamble" && value === DEFAULT_PI_PREAMBLE)
+  );
+}
 
 /**
  * Remove unpaired UTF-16 surrogates so JSON serialization never fails on
@@ -82,10 +86,8 @@ function omittedMediaPrompt(media: readonly BridgedToolMediaItem[]): string {
 }
 
 /**
- * Extract custom (non-harness) instructions from Pi's normalized transcript
- * system message via `@earendil-works/pi-ai` (`getCurrentSystemMessage` + `contentText`).
- * Omits all built-in Pi sections (`preamble`, `tools`, `rules`, `docs`, `skills`, `model`, `cwd`)
- * so standard Pi harness framing is never forwarded to Antigravity.
+ * Forward Pi instructions and project context, without duplicating the tool
+ * catalog, skill list, or environment metadata provided through ACP.
  */
 export function extractSystemPromptAppend(
   messages: TranscriptContext["messages"],
@@ -106,8 +108,8 @@ export function extractSystemPromptAppend(
   pushUnique(contentText(sys.content));
   if (sys.sections) {
     for (const [key, value] of Object.entries(sys.sections)) {
-      if (OMITTED_SYSTEM_SECTIONS.has(key) || typeof value !== "string") continue;
-      if (options?.omitPiToolSections && PI_TOOL_SYSTEM_SECTIONS.has(key)) continue;
+      if (typeof value !== "string" || omitSection(key, value, options?.omitPiToolSections))
+        continue;
       pushUnique(value);
     }
   }
@@ -117,9 +119,7 @@ export function extractSystemPromptAppend(
 
 /**
  * Extract trailing mid-conversation system updates emitted after the most recent
- * assistant or tool turn (such as Pi `codemode` / `mcp_servers` section
- * updates), omitting built-in Pi harness sections and optionally omitting
- * Pi-only tool sections in `acp:agy` mode.
+ * assistant or tool turn, using the same section policy as the initial prompt.
  */
 export function extractTrailingSystemPromptUpdate(
   messages: TranscriptContext["messages"],
@@ -150,8 +150,7 @@ export function extractTrailingSystemPromptUpdate(
     let sectionCount = 0;
     if (sys.sections) {
       for (const [key, value] of Object.entries(sys.sections)) {
-        if (OMITTED_SYSTEM_SECTIONS.has(key)) continue;
-        if (options?.omitPiToolSections && PI_TOOL_SYSTEM_SECTIONS.has(key)) continue;
+        if (omitSection(key, value, options?.omitPiToolSections)) continue;
         if (value === null) {
           filteredSections[key] = null;
           sectionCount += 1;

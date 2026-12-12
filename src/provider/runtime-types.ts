@@ -161,9 +161,7 @@ export interface StartTurnParams {
   tools?: readonly BridgeToolDef[];
   messages: TranscriptContext["messages"];
   sessionId: string;
-  branchEntries: readonly SessionEntryLike[];
-  allEntries?: readonly SessionEntryLike[];
-  getBranchEntries?: () => readonly SessionEntryLike[];
+  getBranchEntries: () => readonly SessionEntryLike[];
   getAllEntries?: () => readonly SessionEntryLike[];
   forkSource?: AgyForkSource;
   env?: Record<string, string>;
