@@ -239,6 +239,9 @@ export function createAntigravityStreamSimple(
         const systemPromptAppend = extractSystemPromptAppend(context.messages, {
           omitPiToolSections: !isAuxiliaryWithTools && (isEphemeral || runtime.toolMode !== "pi"),
         });
+        // TODO(acp:pi): reconcile edits to previously sent messages when agy supports
+        // replacing structured history. In 1.5.30 session/load replays history to us;
+        // a text seed cannot preserve roles, prior media or complete tool results.
         const initialPayload: AgyStreamPayload = {
           modelId: model.id,
           effort: options?.reasoning,
