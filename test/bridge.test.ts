@@ -734,6 +734,24 @@ test("AgyPiBridge supports custom rejection strings and fires onCallCancelled on
   }
 });
 
+test("abort during a tool wave stops delivery before the next queued call", async () => {
+  const controller = new AgyTurnController();
+  const ac = new AbortController();
+  for (const callId of ["first", "second"]) {
+    controller.pushActivity({ type: "bridge_call", callId, name: "bash", args: {} });
+  }
+  const seen: string[] = [];
+  const wave = await controller.drainWave(
+    (activity) => {
+      if (activity.type === "bridge_call") seen.push(activity.callId);
+      ac.abort();
+    },
+    { signal: ac.signal },
+  );
+  assert.equal(wave.wave, "aborted");
+  assert.deepEqual(seen, ["first"]);
+});
+
 test("AgyTurnController.dropBridgeCall removes queued bridge_call before drain and ignores drained or missing calls", async () => {
   const controller = new AgyTurnController();
   controller.pushActivity({

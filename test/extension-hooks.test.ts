@@ -922,6 +922,93 @@ test("bridged built-in reads block oversized media and only attach verified Pi r
   }
 });
 
+for (const timeout of [false, true]) {
+  test(`Esc during thinking: agent_end ${timeout ? "retires a stuck prompt" : "persists the cancelled turn before reuse"}`, async () => {
+    const sessionId = "pi-interrupt";
+    const h = createMockPiExtension({ sessionId, hasUI: false, flags: { "agy-tools": "pi" } });
+    const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-interrupt-"));
+    let sessions = 0;
+    let disposed = false;
+    let firstSignal: AbortSignal | undefined;
+    let acknowledge!: () => void;
+    const createClient = () =>
+      createMockAcpClient({
+        onDispose: () => {
+          disposed = true;
+        },
+        async newSession() {
+          return { sessionId: `acp-${++sessions}` };
+        },
+        async prompt(_id, blocks, opts) {
+          if (!firstSignal) {
+            firstSignal = opts?.signal;
+            opts?.onUpdate?.({
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: "partial" },
+            });
+            await new Promise<void>((resolve) => {
+              acknowledge = resolve;
+            });
+            return { stopReason: "cancelled" };
+          }
+          if (!timeout) assert.deepEqual(blocks, [{ type: "text", text: "next" }]);
+          return { stopReason: "end_turn" };
+        },
+      });
+    createAntigravityExtension({
+      createRuntime: (deps) =>
+        new AgyRuntime({
+          ...deps,
+          agentsDir,
+          checkBinary: stubCheckBinary,
+          cancelGraceMs: timeout ? 20 : 500,
+          createClient,
+        }),
+    })(h.mockPi as unknown as Parameters<typeof antigravityExtension>[0]);
+
+    try {
+      await h.emit("session_start", { reason: "startup" });
+      const stream = h.getStreamSimple()!;
+      const ac = new AbortController();
+      const first = { role: "user", content: "first", timestamp: 1 };
+      const run = stream(testModel(), makeTranscript([first]), { sessionId, signal: ac.signal });
+      for await (const event of run) {
+        if (event.type === "thinking_delta") ac.abort();
+      }
+      const partial = await run.result();
+      assert.equal(partial.stopReason, "aborted");
+      assert.equal(firstSignal?.aborted, true);
+      h.branchEntries.push(
+        { type: "message", message: first },
+        { type: "message", message: partial },
+      );
+      // Pi has already received the abort. ACP finishes later, possibly after disposal.
+      if (!timeout) setImmediate(acknowledge);
+      await h.emit("agent_end", {});
+      const marker = () => (h.branchEntries.at(-1) as { data?: AgyConversationState }).data;
+      assert.equal(disposed, timeout);
+      assert.equal(marker()?.conversationId, timeout ? undefined : "acp-1");
+
+      const next = { role: "user", content: "next", timestamp: 2 };
+      const reply = await stream(testModel(), makeTranscript([first, partial, next]), {
+        sessionId,
+      }).result();
+      assert.equal(reply.stopReason, "stop");
+      if (timeout) {
+        acknowledge();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      await h.emit("agent_end", {});
+      assert.equal(marker()?.conversationId, timeout ? "acp-2" : "acp-1");
+      assert.equal(marker()?.turns, timeout ? 1 : 2);
+    } finally {
+      acknowledge?.();
+      await h.emit("session_shutdown", {});
+      fs.rmSync(agentsDir, { recursive: true, force: true });
+    }
+  });
+}
+
 test("createAntigravityExtension dynamically gates native wrapper replay on active tools", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-subagent-gate-"));
   const h = createMockPiExtension({

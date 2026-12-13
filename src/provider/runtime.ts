@@ -80,6 +80,8 @@ import { createTurnGuard, runWatchedPromptTurn } from "./turn-runner.ts";
 
 export * from "./runtime-types.ts";
 
+const TURN_INTERRUPTED = "antigravity: turn interrupted before tool call ran.";
+
 interface ActiveTurn {
   modelId: string;
   effort?: string;
@@ -285,6 +287,7 @@ export class AgyRuntime {
     const active = this.#activeTurn;
     if (!active || active.controller.isSettled) return false;
     if (active.interruptingReason !== undefined) return active.interruptingReason;
+    if (active.isAbortRequested()) return TURN_INTERRUPTED;
     active.noteFirstResponse();
     active.noteBridgeCall();
     const label = extractBridgeCallLabel(call.args);
@@ -928,8 +931,7 @@ export class AgyRuntime {
       signal?: AbortSignal;
     },
   ): Promise<void> {
-    const interruptReason =
-      active.interruptingReason ?? "antigravity: turn interrupted before tool call ran.";
+    const interruptReason = active.interruptingReason ?? TURN_INTERRUPTED;
     active.interruptingReason = interruptReason;
 
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1219,7 +1221,7 @@ export class AgyRuntime {
     let lastWorkingStatus: string | undefined;
 
     const setWorkingStatus = (next: string | undefined) => {
-      if (next === lastWorkingStatus) return;
+      if (next === lastWorkingStatus || this.#activeTurn !== activeTurn) return;
       lastWorkingStatus = next;
       this.#deps.onWorkingStatus?.(next);
     };
@@ -1368,22 +1370,18 @@ export class AgyRuntime {
       };
     }
 
-    const cleanupActive = (dropTurn = false) => {
-      guard.disarm();
-      setWorkingStatus(undefined);
-      if (this.#activeTurn === activeTurn && (dropTurn || controller.isConsumed)) {
-        this.#activeTurn = undefined;
-      }
-    };
-
-    const dropIfConsumed = () => {
-      if (this.#activeTurn === activeTurn && controller.isConsumed) {
+    // Esc can end Pi's stream before session/prompt acknowledges cancellation.
+    // Keep the turn reachable by agent_end until both sides have finished.
+    const releaseIfDone = () => {
+      if (this.#activeTurn === activeTurn && controller.isConsumed && controller.isSettled) {
         this.#activeTurn = undefined;
       }
     };
 
     guard.armWatchdog(remainingWatchdogMs, () => {
-      cleanupActive(true);
+      guard.disarm();
+      setWorkingStatus(undefined);
+      if (this.#activeTurn === activeTurn) this.#activeTurn = undefined;
       try {
         client.cancelSession(sessionId);
       } catch {
@@ -1398,7 +1396,9 @@ export class AgyRuntime {
 
     let turnRecorded = false;
     const recordTurnState = (requireFirstResponse: boolean, lastMessageId?: string) => {
-      if (turnRecorded) return;
+      // A retired worker's late reply must not overwrite the next turn's checkpoint.
+      if (turnRecorded || this.#activeTurn !== activeTurn) return;
+      if (this.#client !== client || !client.isAlive) return;
       if (requireFirstResponse && !isFirstResponseSeen()) return;
       turnRecorded = true;
       this.#turns += 1;
@@ -1521,7 +1521,7 @@ export class AgyRuntime {
       },
       onBeforeExit: () => {
         clearOwnedInTurnContinuation();
-        cleanupActive(false);
+        setWorkingStatus(undefined);
       },
       onPartialProgress: () => {
         recordTurnState(true);
@@ -1574,7 +1574,7 @@ export class AgyRuntime {
         }
         return undefined;
       },
-      onSettled: dropIfConsumed,
+      onSettled: releaseIfDone,
       onFinally: () => {
         notifyAckWaiters();
         notifySiblingWaiters();
@@ -1584,7 +1584,7 @@ export class AgyRuntime {
     return {
       controller,
       signalTurnAbort: guard.requestAbort,
-      onConsumed: dropIfConsumed,
+      onConsumed: releaseIfDone,
     };
   }
 

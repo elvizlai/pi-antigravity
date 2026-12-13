@@ -141,36 +141,27 @@ export class AgyTurnController {
         : {}),
     });
 
+    let sawToolCall = false;
     while (true) {
       if (signal?.aborted) {
         this.#consumed = true;
         return { wave: "aborted" };
       }
 
-      if (this.#queue.length > 0) {
-        let sawToolCall = false;
-        while (this.#queue.length > 0) {
-          const next = this.#queue[0];
-          if (sawToolCall && breaksToolWave(next)) {
-            return toolWave();
-          }
-          this.#queue.shift();
-          if (next.kind === "error") {
-            this.#consumed = true;
-            throw next.error;
-          }
-          if (next.kind === "settled") {
-            this.#consumed = true;
-            return { wave: "settled", result: this.#enrichSettled(next.result) };
-          }
-          await onActivity(next.activity);
-          if (isToolWaveActivity(next.activity)) {
-            sawToolCall = true;
-          }
+      const next = this.#queue[0];
+      if (sawToolCall && (!next || breaksToolWave(next))) return toolWave();
+      if (next) {
+        this.#queue.shift();
+        if (next.kind === "error") {
+          this.#consumed = true;
+          throw next.error;
         }
-        if (sawToolCall) {
-          return toolWave();
+        if (next.kind === "settled") {
+          this.#consumed = true;
+          return { wave: "settled", result: this.#enrichSettled(next.result) };
         }
+        await onActivity(next.activity);
+        if (isToolWaveActivity(next.activity)) sawToolCall = true;
         continue;
       }
 
