@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2688" height="1512" viewBox="0 0 1344 756"
+     role="img" aria-labelledby="title" aria-describedby="description" lang="en">
+  <title id="title">pi-antigravity architecture</title>
+  <desc id="description">
+    Pi sends model requests through the provider to a persistent agy worker over ACP.
+    The provider tracks the Pi branch and chooses whether to resume, fork or start a session.
+    In acp:pi, agy calls Pi tools through a loopback MCP bridge. In acp:agy, agy executes
+    native tools and Pi displays their results. Separate workers handle isolated requests.
+  </desc>
+  <defs>
+    <style>
+      text, .heading { font-family: Inter, 'Segoe UI', Arial, sans-serif; }
+      text { font-size: 17px; fill: #314158; }
+      .title { font-size: 33px; font-weight: 700; letter-spacing: -1.1px; fill: #101c34; }
+      .column { font-size: 22px; font-weight: 700; letter-spacing: -.5px; fill: #15233c; }
+      .heading { font-size: 20px; font-weight: 650; letter-spacing: -.35px; fill: #16243c; }
+      .code { font-family: Menlo, Consolas, monospace; font-size: 17px; }
+      .module { font-family: Menlo, Consolas, monospace; font-weight: 700; font-size: 17px; fill: #5542b2; }
+      .section { font-size: 15px; font-weight: 700; letter-spacing: 1.5px; fill: #44546a; }
+      .label { font-size: 15px; font-weight: 600; text-anchor: middle; }
+      .shared { fill: #5746bb; }
+      .pi { fill: #0e57b7; }
+      .agy { fill: #026849; }
+      .muted { fill: #50607a; }
+      .panel { fill: #f7f9fc; stroke: #c6d2e0; stroke-width: 1.5; }
+      .runtime { fill: #f5f3ff; stroke: #b7aaf5; stroke-width: 1.5; }
+      .bridge { fill: #eff6ff; stroke: #8dbbf5; stroke-width: 1.5; }
+      .native { fill: #ebfaf4; stroke: #85ceb4; stroke-width: 1.5; }
+      .icon { fill: none; stroke: #334560; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <!-- Each connector shows the direction of the message, or both directions for a round trip. -->
+    <path id="exchange" d="M2 0H74 M9 -6L2 0L9 6 M67 -6L74 0L67 6"/>
+    <g id="replay">
+      <path d="M2 0H74" stroke-dasharray="6 5"/>
+      <path d="M9 -6L2 0L9 6"/>
+    </g>
+  </defs>
+
+  <rect width="1344" height="756" fill="#fff"/>
+  <text x="32" y="49" class="title">pi-antigravity<tspan fill="#a4afc0" font-weight="400"> / </tspan><tspan fill="#465671" font-weight="500">Architecture</tspan></text>
+  <text x="1312" y="46" class="code muted" text-anchor="end">Pi ≥ 1.9.0   ·   agy ≥ 1.5.28</text>
+  <path d="M32 71H1312" stroke="#d5dfea" stroke-width="1.5"/>
+
+  <!-- Column headers: Pi, the extension and its child processes. -->
+  <g class="icon" transform="translate(33 87)">
+    <rect x="1" y="1" width="23" height="16" rx="3"/>
+    <path d="M12.5 17V22M7 22H18"/>
+  </g>
+  <text x="69" y="107" class="column">Pi host</text>
+  <g class="icon" transform="translate(420 87)">
+    <path d="M1 6L13 0L25 6L13 12Z M1 12L13 18L25 12 M1 18L13 24L25 18"/>
+  </g>
+  <text x="458" y="107" class="column">Provider extension</text>
+  <g class="icon" transform="translate(1012 87)">
+    <rect x="1" y="1" width="24" height="21" rx="3"/>
+    <path d="M6 7L10 11L6 15 M14 15H20"/>
+  </g>
+  <text x="1050" y="107" class="column">Antigravity CLI</text>
+
+  <!-- Main conversation. Branch state belongs to the provider, not to the ACP client. -->
+  <g id="pi-session">
+    <rect class="panel" x="32" y="124" width="300" height="80" rx="10"/>
+    <text x="51" y="156" class="heading">Agent session &amp; TUI</text>
+    <text x="51" y="183">Model requests and retries</text>
+    <rect class="panel" x="32" y="230" width="300" height="126" rx="10"/>
+    <text x="51" y="261" class="heading">Session tree</text>
+    <text x="51" y="288" class="code">/fork  /clone  /tree</text>
+    <text x="51" y="316">Each branch tracks tool mode</text>
+    <text x="51" y="338">and the last agy message ID.</text>
+  </g>
+  <g id="provider">
+    <rect class="runtime" x="420" y="124" width="504" height="80" rx="10"/>
+    <text x="439" y="156" class="module">index.ts<tspan dx="16" class="heading">Extension entry point</tspan></text>
+    <text x="439" y="183">Registers the provider, commands and lifecycle hooks.</text>
+    <rect class="runtime" x="420" y="230" width="246" height="126" rx="10"/>
+    <text x="439" y="258" class="module">src/provider/</text>
+    <text x="439" y="287" class="heading">Per-request sync</text>
+    <text x="439" y="316">Tools, instructions, model,</text>
+    <text x="439" y="338">effort and plan mode</text>
+    <rect class="runtime" x="706" y="230" width="218" height="126" rx="10"/>
+    <text x="725" y="258" class="module">src/acp/</text>
+    <text x="725" y="287" class="heading">ACP client</text>
+    <text x="725" y="316">JSON-RPC transport,</text>
+    <text x="725" y="338">CLI probes and events</text>
+  </g>
+  <g id="main-worker">
+    <rect class="panel" x="1012" y="124" width="300" height="232" rx="10"/>
+    <text x="1031" y="156" class="heading">Main ACP worker</text>
+    <text x="1031" y="183">Warmup: <tspan class="code">session/list</tspan></text>
+    <path d="M1031 204H1293" stroke="#c6d2e0"/>
+    <text x="1031" y="237" class="heading">On a model request</text>
+    <g class="icon" transform="translate(1032 256)">
+      <path d="M2 9A8 8 0 1 1 4 15M2 3V9H8"/>
+      <path d="M5 39V49M5 46C5 41 15 45 15 39"/>
+      <circle cx="5" cy="36" r="2.6"/><circle cx="15" cy="36" r="2.6"/><circle cx="5" cy="52" r="2.6"/>
+      <path d="M3 77H17M10 70V84"/>
+    </g>
+    <text x="1063" y="272">Reuse or resume</text>
+    <text x="1063" y="306">Fork at a message ID</text>
+    <text x="1063" y="339">Start fresh or seed from Pi</text>
+  </g>
+  <g fill="none" stroke="#715dd0" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#exchange" x="338" y="174"/>
+    <use href="#exchange" x="338" y="301"/>
+    <path d="M543 207V225 M537 219L543 225L549 219"/>
+    <path d="M672 301H700 M678 296L672 301L678 306 M694 296L700 301L694 306"/>
+    <use href="#exchange" x="930" y="301"/>
+  </g>
+  <text x="376" y="162" class="label shared">hooks</text>
+  <text x="376" y="289" class="label shared">state</text>
+  <text x="968" y="289" class="label shared">stdio</text>
+
+  <!-- The main session uses ONE of these two tool paths. -->
+  <text x="32" y="391" class="section">TOOL ROUTING</text>
+  <path d="M185 385H855" stroke="#d5dfea" stroke-width="1.5"/>
+  <text x="1312" y="391" class="muted" text-anchor="end">The first message locks the tool mode for the session.</text>
+  <g id="pi-tools">
+    <rect class="bridge" x="32" y="408" width="300" height="86" rx="10"/>
+    <text x="51" y="443" class="heading pi">Pi runs bridged tools</text>
+    <text x="51" y="472">Pi hooks and permissions apply.</text>
+    <rect class="bridge" x="420" y="408" width="504" height="86" rx="10"/>
+    <text x="439" y="443" class="module pi">src/bridge/<tspan dx="16" class="heading pi">Loopback MCP server</tspan></text>
+    <text x="439" y="472">Per-request tool catalog  ·  <tspan class="code">x-pi-bridge-token</tspan></text>
+    <rect class="bridge" x="1012" y="408" width="300" height="86" rx="10"/>
+    <text x="1031" y="443" class="heading pi">acp:pi <tspan font-weight="500">· Default</tspan></text>
+    <text x="1031" y="472">Built-in tools off: <tspan class="code">tools: []</tspan></text>
+    <g fill="none" stroke="#2269c7" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+      <use href="#exchange" x="338" y="461"/>
+      <use href="#exchange" x="930" y="461"/>
+    </g>
+    <text x="376" y="449" class="label pi">tool call</text>
+    <text x="968" y="449" class="label pi">HTTP</text>
+  </g>
+  <g id="native-tools">
+    <rect class="native" x="32" y="508" width="300" height="86" rx="10"/>
+    <text x="51" y="543" class="heading agy">Pi displays results</text>
+    <text x="51" y="572">No second tool execution</text>
+    <rect class="native" x="420" y="508" width="504" height="86" rx="10"/>
+    <text x="439" y="543" class="heading agy">Native tool replay</text>
+    <text x="439" y="572">The <tspan class="code">antigravity</tspan> wrapper renders recorded events.</text>
+    <rect class="native" x="1012" y="508" width="300" height="86" rx="10"/>
+    <text x="1031" y="543" class="heading agy">acp:agy <tspan font-weight="500">· Native</tspan></text>
+    <text x="1031" y="572">agy runs tools and workflows.</text>
+    <g fill="none" stroke="#088361" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+      <use href="#replay" x="338" y="561"/>
+      <use href="#replay" x="930" y="561"/>
+    </g>
+    <text x="376" y="549" class="label agy">cards</text>
+    <text x="968" y="549" class="label agy">events</text>
+  </g>
+
+  <!-- Isolated calls can run alongside the main conversation. -->
+  <text x="32" y="629" class="section">ISOLATED REQUESTS</text>
+  <path d="M233 623H1312" stroke="#d5dfea" stroke-width="1.5"/>
+  <g id="isolated-turns">
+    <rect class="panel" x="32" y="646" width="300" height="86" rx="10"/>
+    <text x="51" y="681" class="heading">Auxiliary tasks</text>
+    <text x="51" y="710">Compaction and subagents</text>
+    <rect class="panel" x="420" y="646" width="504" height="86" rx="10"/>
+    <text x="439" y="681" class="heading">IsolatedTurnManager</text>
+    <text x="439" y="710">Runs each task without tools or with its own MCP bridge.</text>
+    <rect class="panel" x="1012" y="646" width="300" height="86" rx="10"/>
+    <text x="1031" y="681" class="heading">Separate ACP workers</text>
+    <text x="1031" y="710">One fresh session per task</text>
+    <g fill="none" stroke="#64748b" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+      <use href="#exchange" x="338" y="699"/>
+      <use href="#exchange" x="930" y="699"/>
+    </g>
+    <text x="376" y="687" class="label muted">request</text>
+    <text x="968" y="687" class="label muted">stdio</text>
+  </g>
+</svg>

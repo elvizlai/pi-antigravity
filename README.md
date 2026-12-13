@@ -1,17 +1,21 @@
 # elvizlai/pi-antigravity
 
-Clean 4-layer ACP [Pi](https://github.com/earendil-works/pi) provider extension powered directly by `agy acp` (`agy >= 1.5.28`).
-
-Communicates over Antigravity CLI's public stdio JSON-RPC Agent Client Protocol (`agy acp --dangerously-skip-permissions`).
+A [Pi](https://github.com/earendil-works/pi) provider powered by Antigravity CLI (`agy >= 1.5.28`). Both tool modes send model requests to `agy acp --dangerously-skip-permissions` over the public Agent Client Protocol (ACP).
 
 ## Architecture
 
-![Architecture](./docs/architecture.png)
+![Pi and agy exchange prompts and events over ACP. In acp:pi, Pi runs bridged tools. In acp:agy, agy runs native tools and Pi displays the results.](./docs/architecture.png)
 
-- `src/acp/` — Shared type/abort helpers (`shared.ts`), process-group cleanup & detached one-shot CLI runner (`process-tree.ts`), binary verification (`agy >= 1.5.28`), ACP JSON-RPC 2.0 client transport (per-RPC abort/stall timeouts & 3-stage `stdin EOF -> SIGTERM -> SIGKILL` disposal), protocol event normalization, model discovery & config planning, `agy usage` quota fetching/formatting, and quota/stop-reason classification.
-- `src/bridge/` — Localhost HTTP MCP server bridging Pi active tools & Pi-private skills (`pi__activate_skill`), `--agent` lifecycle helpers, and automatic `HINDSIGHT_DISABLE_HOOKS=1` propagation when Pi's Hindsight extension is active (preventing duplicate prompt injection and double session write-back).
-- `src/provider/` — Extension settings (`~/.pi/agent/antigravity.json`), session-branch persistence, transcript prompt/system extraction (`getCurrentSystemMessage`), multimodal `read` inspection & inline continuation (`media.ts`, `splitToolResultMedia` / `buildToolMediaContinuationPrompt`), wave turn controller + replay store, runtime & first-response stall watchdog, Pi `streamSimple` adapter, and TUI card rendering.
-- `index.ts` — Thin Pi extension entrypoint registering provider `"antigravity"` (with `refreshModels` & `streamSimple`), flags, display-only `antigravity` wrapper tool, commands, and session hooks.
+The provider uses two separate channels: ACP for inference and MCP for bridged tool calls. The four layers are:
+
+- `index.ts` registers the `antigravity` provider, commands, flags, session hooks and display-only wrapper tool.
+- `src/provider/` implements Pi's `streamSimple`, tracks settings and branch state, and coordinates streaming, tool results, media attachments and TUI replay.
+- `src/acp/` manages `agy` processes, carries JSON-RPC requests and events over stdio, and queries the CLI for models and quota. Worker shutdown escalates from closing stdin to `SIGTERM` and then `SIGKILL` if needed.
+- `src/bridge/` exposes Pi tools and private skills over loopback HTTP MCP. It also manages temporary `--agent` definitions and sets `HINDSIGHT_DISABLE_HOOKS=1` by default when Pi already runs Hindsight.
+
+**Main conversation.** Background warmup initializes the worker and calls `session/list` without opening a conversation. At request time the provider uses the current Pi branch to reuse or resume a session, fork at a recorded message ID, or start a new session with retained Pi history when needed.
+
+**Isolated requests.** Pi's compaction summaries and auxiliary tasks run on separate workers. Each task starts a fresh ACP session, even when reusing an idle worker. Tasks that need tools get a dedicated MCP bridge.
 
 ## Requirements
 
@@ -35,7 +39,7 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 
 | Aspect               | `pi` (`acp:pi`, default)                                                                                                                                                                                                                               | `agy` (`acp:agy`)                                                                                                                                       |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Tools**            | `agy` built-in tools disabled (`"tools": []`); Pi active tools (`read`, `bash`, `edit`, `write`, `codemode`, `subagent`, MCP tools) + Pi-private skills (`pi__activate_skill`) are bridged via `--agent pi-tools-<pid>` and a loopback HTTP MCP server | `agy` executes its own built-in tools, skills, and workflows directly (`/swarm`, `/boost`, `/teamwork`, `/grill-me`, `/learn`, `/plan`, `run_workflow`) |
+| **Tools**            | `--agent pi-tools-<pid>-<uuid>` disables `agy` built-in tools (`"tools": []`). A loopback HTTP MCP server exposes Pi's active tools (`read`, `bash`, `edit`, `write`, `codemode`, `subagent`, MCP tools) and Pi-private skills (`pi__activate_skill`). | `agy` executes its own built-in tools, skills, and workflows directly (`/swarm`, `/boost`, `/teamwork`, `/grill-me`, `/learn`, `/plan`, `run_workflow`) |
 | **Execution & TUI**  | Tools execute inside Pi with Pi permissions, hooks, `<read-files>` tracking, and native Pi TUI cards                                                                                                                                                   | Tools and multi-agent pipelines execute inside `agy`; Pi displays a summary card                                                                        |
 | **Multimodal files** | `pi__read` images, PDFs, audio, and video (`<= 20 MB` per file / `30 MB` total per prompt) are forwarded inline on a same-session `session/prompt` continuation                                                                                        | `agy`'s native `read_file` handles images, PDFs, audio, and video directly                                                                              |
 
@@ -46,7 +50,7 @@ Extension settings are stored independently in `~/.pi/agent/antigravity.json` (n
 - **External MCP in `acp:pi`:** Pi's hooks cover only calls through the bridge. Independently configured agy MCP servers can still run in agy 1.5.30, even with Pi's `--no-mcp --no-tools` and empty agent tool and server lists. Disable them in [agy's MCP settings](https://antigravity.google/docs/mcp/) if every call must go through Pi. This mode isn't a sandbox.
 - **Long tool results:** agy may shorten live MCP output even when Pi displays it in full. Filter large logs at the source. Rebuilding an ACP conversation (e.g. after `/compact`) uses Pi's retained transcript, not agy's preview. Tool text and arguments are kept in full if the history and live prompt fit in 185,000 UTF-8 bytes. Otherwise the extension shortens tool entries and may omit older turns. Re-read images if needed; history only records their presence.
 - **History edits in `acp:pi`:** Removing or rewriting earlier messages in a Pi `context` hook does not change what an existing agy conversation remembers. Do not rely on such edits for redaction. Filter sensitive content **before** it is sent. Use `/new` for a clean conversation, or `/agy-reset` while idle to start the next turn without replaying Pi history. Neither deletes previously sent data.
-- In `acp:pi`, the bridge uses the tools Pi declares for each model request. When a tool such as `tool_search` changes that list, the bridge returns the completed tool results and resumes the ACP session with the updated tools, without waiting for another user message.
+- In `acp:pi`, the provider checks Pi's tools, system instructions, model, thinking level and plan mode on every model request, including after tool calls. If a tool such as `tool_search` changes the catalog, the bridge returns the completed results and the provider resumes the ACP session with the new tools, without waiting for another user message.
 - In `acp:pi`, Pi's custom system prompt and tool guidelines are appended to agy's instructions. Pi's `--no-context-files` stops Pi from forwarding project files, but does **not** disable [agy's independent workspace rule discovery](https://antigravity.google/docs/customization-discovery/) (including `AGENTS.md` and `GEMINI.md`).
 - `agy >= 1.5.28` natively discovers both user-global `~/.agents/skills` and workspace `.agents/skills` in `acp:agy` and `acp:pi` modes, while Pi-private skills (`~/.pi/agent` and `.pi`) are bridged via `pi__activate_skill` in `acp:pi`.
 
@@ -74,3 +78,5 @@ npm install
 npm run check
 npm test
 ```
+
+To update the diagram, edit [`docs/architecture.svg`](./docs/architecture.svg) and export it at its native size (2688 × 1512) to `docs/architecture.png`.
