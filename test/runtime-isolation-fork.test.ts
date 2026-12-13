@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type antigravityExtension from "../index.ts";
 import { createAntigravityExtension } from "../index.ts";
 import { ACP_INVALID_PARAMS_CODE, type AcpHttpMcpServer } from "../src/acp/client.ts";
@@ -1211,6 +1212,32 @@ test("agy 1.5.28 per-turn session/fork supports /fork, /tree rewinds, retry reus
   }
 });
 
+test("isolated setup cancels a slow binary probe before spawning a worker", async (t) => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-probe-"));
+  let spawned = false;
+  const runtime = new AgyRuntime({
+    cwd: agentsDir,
+    agentsDir,
+    checkBinary: async (_path, signal) => {
+      await delay(200, undefined, { signal });
+      return stubCheckBinary();
+    },
+    createClient: () => {
+      spawned = true;
+      return createMockAcpClient();
+    },
+  });
+  t.after(async () => {
+    await runtime.dispose();
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+  });
+  await assert.rejects(
+    runtime.startEphemeralTurn({ modelId: testModel().id, prompt: [], timeoutMs: 20 }),
+    { name: "AgyFirstResponseTimeoutError" },
+  );
+  assert.equal(spawned, false);
+});
+
 test("leased isolated worker reuses sequentially across ephemeral and aux turns, overflows concurrently, expires by TTL, and cleans up on dispose", async () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-leased-pool-"));
   const createdClients: Array<{
@@ -1365,7 +1392,7 @@ test("leased isolated worker reuses sequentially across ephemeral and aux turns,
     );
     await closing;
     const wave = await pending.controller.drainWave(() => {});
-    assert.equal(wave.wave === "settled" && wave.result.status, "aborted");
+    assert.equal(wave.wave === "settled" && wave.result.stopReason, "aborted");
   } finally {
     await runtime.dispose();
     assert.equal(

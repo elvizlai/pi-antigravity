@@ -34,22 +34,15 @@ export class AgyReplayStore {
 }
 
 export interface AgyTurnResult {
-  status: "completed" | "aborted" | "error";
   stopReason: string;
   usage?: AgyUsage;
   contextTokens?: number;
-  error?: Error;
 }
 
 export type AgyTurnWaveResult =
   | { wave: "tool_wave"; contextTokens?: number }
   | { wave: "settled"; result: AgyTurnResult }
   | { wave: "aborted" };
-
-type QueuedTurnItem =
-  | { kind: "activity"; activity: AgyTurnActivity }
-  | { kind: "settled"; result: AgyTurnResult }
-  | { kind: "error"; error: Error };
 
 function isToolWaveActivity(activity: AgyTurnActivity): boolean {
   return (
@@ -59,26 +52,19 @@ function isToolWaveActivity(activity: AgyTurnActivity): boolean {
   );
 }
 
-function breaksToolWave(item: QueuedTurnItem): boolean {
-  if (item.kind === "settled" || item.kind === "error") return true;
-  return item.activity.type === "thinking_delta" || item.activity.type === "text_delta";
-}
-
 /**
  * Single-turn async coordinator bridging push-based ACP updates + bridged MCP
  * requests to wave-based Pi `AssistantMessageEventStream` consumers.
  */
 export class AgyTurnController {
-  #queue: QueuedTurnItem[] = [];
+  #queue: AgyTurnActivity[] = [];
   #notify?: () => void;
-  #settled = false;
   #consumed = false;
-  #error?: Error;
-  #settledResult?: AgyTurnResult;
+  #outcome?: AgyTurnResult | Error;
   #latestContextTokens: number | undefined;
 
   get isSettled(): boolean {
-    return this.#settled;
+    return this.#outcome !== undefined;
   }
 
   get isConsumed(): boolean {
@@ -86,40 +72,29 @@ export class AgyTurnController {
   }
 
   pushActivity(activity: AgyTurnActivity): void {
-    if (this.#settled) return;
+    if (this.isSettled) return;
     if (activity.type === "context_usage" && activity.usedTokens > 0) {
       this.#latestContextTokens = activity.usedTokens;
     }
-    this.#queue.push({ kind: "activity", activity });
+    this.#queue.push(activity);
     this.#wake();
   }
 
   /** Remove a still-queued `bridge_call` before it is drained to Pi. */
   dropBridgeCall(callId: string): boolean {
     const index = this.#queue.findIndex(
-      (item) =>
-        item.kind === "activity" &&
-        item.activity.type === "bridge_call" &&
-        item.activity.callId === callId,
+      (item) => item.type === "bridge_call" && item.callId === callId,
     );
     if (index === -1) return false;
     this.#queue.splice(index, 1);
     return true;
   }
 
-  finish(result: AgyTurnResult): void {
-    if (this.#settled) return;
-    this.#settled = true;
-    this.#settledResult = result;
-    this.#queue.push({ kind: "settled", result });
-    this.#wake();
-  }
-
-  fail(error: Error): void {
-    if (this.#settled) return;
-    this.#settled = true;
-    this.#error = error;
-    this.#queue.push({ kind: "error", error });
+  // Nothing can be enqueued after settlement. Drain the existing activities
+  // first, including any tool waves, then deliver this one terminal outcome.
+  finish(outcome: AgyTurnResult | Error): void {
+    if (this.isSettled) return;
+    this.#outcome = outcome;
     this.#wake();
   }
 
@@ -149,29 +124,20 @@ export class AgyTurnController {
       }
 
       const next = this.#queue[0];
-      if (sawToolCall && (!next || breaksToolWave(next))) return toolWave();
+      if (sawToolCall && (!next || next.type === "thinking_delta" || next.type === "text_delta")) {
+        return toolWave();
+      }
       if (next) {
         this.#queue.shift();
-        if (next.kind === "error") {
-          this.#consumed = true;
-          throw next.error;
-        }
-        if (next.kind === "settled") {
-          this.#consumed = true;
-          return { wave: "settled", result: this.#enrichSettled(next.result) };
-        }
-        await onActivity(next.activity);
-        if (isToolWaveActivity(next.activity)) sawToolCall = true;
+        await onActivity(next);
+        if (isToolWaveActivity(next)) sawToolCall = true;
         continue;
       }
 
-      if (this.#error) {
+      if (this.#outcome) {
         this.#consumed = true;
-        throw this.#error;
-      }
-      if (this.#settledResult) {
-        this.#consumed = true;
-        return { wave: "settled", result: this.#enrichSettled(this.#settledResult) };
+        if (this.#outcome instanceof Error) throw this.#outcome;
+        return { wave: "settled", result: this.#enrichSettled(this.#outcome) };
       }
 
       await this.#waitForEvent(signal);
@@ -190,7 +156,7 @@ export class AgyTurnController {
   }
 
   #waitForEvent(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted || this.#queue.length > 0 || this.#settled) {
+    if (signal?.aborted || this.#queue.length > 0 || this.isSettled) {
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {

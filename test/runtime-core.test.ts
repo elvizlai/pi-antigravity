@@ -1542,62 +1542,33 @@ test("disposing during foreground binary verification cannot start a new worker"
   assert.equal(created, 0);
 });
 
-test("streamSimple onConsumed clears activeTurn immediately on normal completion without spurious cancelSession", async () => {
-  let cancelCalls = 0;
-  let promptCalls = 0;
-
+test("disposing after a completed Pi stream does not abort the finished prompt", async () => {
+  let promptSignal: AbortSignal | undefined;
   const runtime = new AgyRuntime({
     cwd: "/work",
     toolMode: "native",
     checkBinary: stubCheckBinary,
     createClient: () =>
       createMockAcpClient({
-        sessionId: "consumed-sess-1",
-        cancelSession() {
-          cancelCalls += 1;
-        },
         async prompt(_sid, _blocks, opts) {
-          promptCalls += 1;
-          opts?.onUpdate?.({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: `reply-${promptCalls}` },
-          });
+          promptSignal = opts?.signal;
           return { stopReason: "end_turn" };
         },
       }),
   });
-
-  const streamSimple = createAntigravityStreamSimple({
+  const stream = createAntigravityStreamSimple({
     getRuntime: () => runtime,
     getSessionId: () => "pi-consumed",
     getBranchEntries: () => [],
     replayStore: new AgyReplayStore(),
   });
-
-  try {
-    const turnHandle = await runtime.startOrContinueTurn({
-      modelId: "gemini-4-hydrogen",
-      prompt: [{ type: "text", text: "first" }],
-      messages: [{ role: "user", content: "first", timestamp: 1 }] as never,
-      sessionId: "pi-consumed",
-      getBranchEntries: () => [],
-    });
-    await turnHandle.controller.drainWave(() => {});
-    turnHandle.onConsumed?.();
-
-    const msg2 = await streamSimple(
-      testModel(),
-      makeTranscript([
-        { role: "user", content: "first", timestamp: 1 },
-        { role: "user", content: "second", timestamp: 2 },
-      ]),
-      { sessionId: "pi-consumed" },
-    ).result();
-    assert.equal(msg2.stopReason, "stop");
-    assert.equal(cancelCalls, 0);
-  } finally {
-    await runtime.dispose();
-  }
+  const msg = await stream(
+    testModel(),
+    makeTranscript([{ role: "user", content: "hi", timestamp: 1 }]),
+  ).result();
+  assert.equal(msg.stopReason, "stop");
+  await runtime.dispose();
+  assert.equal(promptSignal?.aborted, false);
 });
 
 test("main MCP serverName rotation recycles client after maxMainMcpRotations and updates piToolsSystemPrompt", async () => {

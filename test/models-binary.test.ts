@@ -11,12 +11,10 @@ import {
   checkAgyAuthStatus,
   checkAgyBinary,
   parseAgyVersion,
-  resetAgyBinaryCache,
 } from "../src/acp/binary.ts";
 import {
   buildThinkingLevelMap,
   getFallbackModels,
-  mergeModelLists,
   modelCacheIsFresh,
   modelsFromCachedEntries,
   parseAgyModelsOutput,
@@ -33,7 +31,6 @@ import {
 } from "../src/provider/settings.ts";
 
 test("parseAgyVersion and checkAgyBinary enforce >= 1.5.28 and cache per binary fingerprint", async () => {
-  resetAgyBinaryCache();
   assert.equal(parseAgyVersion("agy version v1.5.28"), "1.5.28");
   assert.equal(parseAgyVersion("not-a-version"), undefined);
 
@@ -65,16 +62,12 @@ test("parseAgyVersion and checkAgyBinary enforce >= 1.5.28 and cache per binary 
     });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
-    resetAgyBinaryCache();
   }
 });
 
 test("version checks isolate cancellation and never reuse a pending probe after upgrade", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-upgrade-"));
-  t.after(() => {
-    resetAgyBinaryCache();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const binaryPath = path.join(dir, "agy");
   fs.writeFileSync(binaryPath, "old");
   const abort = new AbortController();
@@ -95,7 +88,7 @@ test("version checks isolate cancellation and never reuse a pending probe after 
   assert.equal((await old).version, "1.5.28");
   assert.equal(calls, 1);
 
-  resetAgyBinaryCache();
+  fs.writeFileSync(binaryPath, "intermediate");
   let started!: () => void;
   const ready = new Promise<void>((resolve) => {
     started = resolve;
@@ -117,7 +110,7 @@ test("version checks isolate cancellation and never reuse a pending probe after 
   assert.equal(calls, 2);
 });
 
-test("model parsing, fallback merge, effort stripping, and config planning", () => {
+test("model parsing, fallback metadata, and config planning", () => {
   const parsed = parseAgyModelsOutput(
     "⠋ Fetching available models...\r\ngemini-4-hydrogen  Gemini 4 Hydrogen\nclaude-opus-5-5  Claude Opus 5.5\ngemini-pro-orchestrator-next  Orchestrator (Next)\n",
   );
@@ -131,9 +124,6 @@ test("model parsing, fallback merge, effort stripping, and config planning", () 
     "off",
   ]);
 
-  const merged = mergeModelLists(parsed, getFallbackModels());
-  assert.ok(merged.some((m) => m.id === "gemini-4-hydrogen"));
-  assert.ok(merged.some((m) => m.id === "claude-opus-5-5"));
   const fallbackById = new Map(getFallbackModels().map((m) => [m.id, m]));
   assert.equal(fallbackById.get("gemini-4-neon")?.contextWindow, 1_048_576);
   assert.equal(fallbackById.get("claude-opus-5-5")?.contextWindow, 1_000_000);
@@ -284,6 +274,7 @@ test("thinkingLevelMap unlocks xhigh for neon/hydrogen and preserves live discov
     "gemini-4-neon-medium    Gemini 4 Neon (Medium)",
     "gemini-4-neon-high      Gemini 4 Neon (High)",
     "gemini-4-neon-xhigh     Gemini 4 Neon (XHigh)",
+    "gemini-4-carbon         Gemini 4 Carbon",
     "gemini-4-carbon-low     Gemini 4 Carbon (Low)",
     "gemini-4-carbon-medium  Gemini 4 Carbon (Medium)",
     "gemini-4-carbon-high    Gemini 4 Carbon (High)",
@@ -295,31 +286,18 @@ test("thinkingLevelMap unlocks xhigh for neon/hydrogen and preserves live discov
     "gpt-oss-120b-medium     GPT-OSS 120B (Medium)",
   ].join("\n");
 
-  const parsed = parseAgyModelsOutput(liveStdout);
-  const merged = mergeModelLists(parsed, fallback);
-  const mergedById = new Map(merged.map((m) => [m.id, m]));
-
-  assert.deepEqual(getSupportedThinkingLevels(mergedById.get("gemini-4-neon")!), [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-  ]);
-  assert.deepEqual(getSupportedThinkingLevels(mergedById.get("gemini-4-carbon")!), [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-  ]);
-  assert.equal(mergedById.get("gemini-5-nova")?.name, "Gemini 5 Nova");
-  assert.deepEqual(getSupportedThinkingLevels(mergedById.get("gemini-5-nova")!), [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-  ]);
-  assert.equal(mergedById.get("gpt-oss-120b-medium")?.contextWindow, 131_072);
-  assert.deepEqual(getSupportedThinkingLevels(mergedById.get("gpt-oss-120b-medium")!), ["off"]);
+  const live = new Map(parseAgyModelsOutput(liveStdout).map((m) => [m.id, m]));
+  assert.equal(live.size, 4);
+  for (const id of ["gemini-4-neon", "gemini-4-carbon", "gemini-5-nova"]) {
+    assert.deepEqual(
+      getSupportedThinkingLevels(live.get(id)!),
+      ["low", "medium", "high", "xhigh"],
+      id,
+    );
+  }
+  assert.equal(live.get("gemini-5-nova")?.name, "Gemini 5 Nova");
+  assert.equal(live.get("gpt-oss-120b-medium")?.contextWindow, 131_072);
+  assert.deepEqual(getSupportedThinkingLevels(live.get("gpt-oss-120b-medium")!), ["off"]);
 
   const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-thinking-cache-"));
   try {
@@ -329,7 +307,7 @@ test("thinkingLevelMap unlocks xhigh for neon/hydrogen and preserves live discov
           {
             id: "gemini-5-nova",
             name: "Gemini 5 Nova",
-            thinkingLevelMap: mergedById.get("gemini-5-nova")?.thinkingLevelMap,
+            thinkingLevelMap: live.get("gemini-5-nova")?.thinkingLevelMap,
           },
           {
             id: "gemini-4-neon",

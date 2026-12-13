@@ -4,22 +4,17 @@ import {
   type AcpContentBlock,
   type AcpHttpMcpServer,
   AcpProcessExitError,
-  AcpRequestStallError,
   type AcpSessionResult,
   AgyAcpClient,
   type AgyAcpClientOptions,
+  DEFAULT_CANCEL_GRACE_MS,
   isAcpAuthRequiredError,
   isAcpInvalidParamsError,
   isAcpSessionNotFoundError,
 } from "../acp/client.ts";
-import { isBridgedMcpTool } from "../acp/events.ts";
+import { type AgyToolView, isBridgedMcpTool } from "../acp/events.ts";
 import type { AgyAcpConfigOption, AgyExecutionMode } from "../acp/models.ts";
-import {
-  classifyAgyApiError,
-  isAgyQuotaError,
-  isStaleAgyModelCatalogError,
-  isTransientAgyNotFoundError,
-} from "../acp/quota.ts";
+import { isStaleAgyModelCatalogError, isTransientAgyNotFoundError } from "../acp/quota.ts";
 import { makeAbortError } from "../acp/shared.ts";
 import {
   createToollessAgent,
@@ -48,12 +43,13 @@ import { AgyWorkingStatusTracker } from "./render.ts";
 import {
   type AgyAcpClientLike,
   AgyFirstResponseTimeoutError,
+  AgyQuotaError,
   type AgyRuntimeDeps,
   buildBridgeMcpServer,
   composeSystemPromptAppend,
   computeEffectiveTimeoutMs,
+  createSetupDeadline,
   DEFAULT_BRIDGED_TOOL_ACK_TIMEOUT_MS,
-  DEFAULT_CANCEL_GRACE_MS,
   DEFAULT_FIRST_RESPONSE_TIMEOUT_MS,
   DEFAULT_SIBLING_TOOL_SETTLE_MS,
   extractBridgeCallLabel,
@@ -101,7 +97,6 @@ interface ActiveTurn {
   requestAbort: () => void;
   done: Promise<void>;
   getActiveAcpToolIds: () => Set<string>;
-  hasActiveAcpTools: () => boolean;
   waitForBridgedToolsAck: (timeoutMs: number, signal?: AbortSignal) => Promise<boolean>;
   waitForSiblingToolSettle: (settleMs: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -213,7 +208,7 @@ export class AgyRuntime {
       await this.#interruptActiveTurn(active);
     }
     if (this.#openedOnClient && this.#client?.isAlive) {
-      await this.#client.closeSession?.(this.#openedOnClient).catch(() => {});
+      await this.#client.closeSession(this.#openedOnClient).catch(() => {});
     }
     this.#clearConversation();
   }
@@ -254,7 +249,7 @@ export class AgyRuntime {
     const timeoutMs = this.#deps.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
     const timer = timeoutMs > 0 ? setTimeout(cancel, timeoutMs) : undefined;
     timer?.unref();
-    const done = this.#warmClient(params?.env, signal, timeoutMs);
+    const done = this.#warmClient(params?.env, signal);
     this.#activeWarmup = { done, cancel };
     try {
       await done;
@@ -264,17 +259,13 @@ export class AgyRuntime {
     }
   }
 
-  async #warmClient(
-    env: Record<string, string> | undefined,
-    signal: AbortSignal,
-    timeoutMs: number,
-  ) {
+  async #warmClient(env: Record<string, string> | undefined, signal: AbortSignal) {
     const { agentName, mcpServers } = await this.#ensurePiToolsAgent(signal);
     if (signal.aborted || this.#activeTurn) return;
-    const client = await this.#ensureClient({ agentName, mcpServers, env, signal, timeoutMs });
-    if (signal.aborted || this.#activeTurn || this.#clientWarmed || !client.listSessions) return;
+    const client = await this.#ensureClient({ agentName, mcpServers, env, signal });
+    if (signal.aborted || this.#activeTurn || this.#clientWarmed) return;
     try {
-      await client.listSessions({ signal, timeoutMs });
+      await client.listSessions({ signal });
       if (this.#client === client) this.#clientWarmed = true;
     } catch (err) {
       if (isAcpAuthRequiredError(err) || isFatalSessionSetupError(err, signal, client)) {
@@ -419,7 +410,6 @@ export class AgyRuntime {
     mcpServers?: readonly AcpHttpMcpServer[];
     env?: Record<string, string>;
     signal: AbortSignal;
-    timeoutMs: number;
   }): Promise<AgyAcpClientLike> {
     if (this.#pendingDispose) {
       await this.#pendingDispose.catch(() => {});
@@ -476,7 +466,7 @@ export class AgyRuntime {
     this.#clientFingerprint = fingerprint;
     this.#clientWarmed = false;
     try {
-      await client.initialize({ signal: params.signal, timeoutMs: params.timeoutMs });
+      await client.initialize({ signal: params.signal });
       params.signal.throwIfAborted();
       return client;
     } catch (err) {
@@ -516,7 +506,6 @@ export class AgyRuntime {
       catalogRevision: number;
       userSystemPromptAppend?: string;
       signal: AbortSignal;
-      timeoutMs: number;
     },
   ): Promise<AcpSessionResult & { reusedExisting?: boolean }> {
     const closeOpenedOnClient = async () => {
@@ -524,7 +513,7 @@ export class AgyRuntime {
       this.#openedOnClient = undefined;
       this.#configOptions = undefined;
       if (opened && this.#client === client) {
-        await client.closeSession?.(opened).catch(() => {});
+        await client.closeSession(opened, { signal: params.signal }).catch(() => {});
         params.signal.throwIfAborted();
       }
     };
@@ -537,7 +526,6 @@ export class AgyRuntime {
         append,
       ),
       signal: params.signal,
-      timeoutMs: params.timeoutMs,
     });
 
     const bind = (session: AcpSessionResult, append: string | undefined) => {
@@ -589,7 +577,6 @@ export class AgyRuntime {
     };
 
     const tryFork = async (source: AgyForkSource, forkKey: string) => {
-      if (!client.forkSession) return;
       try {
         const append = resumeAppend();
         const forked = await client.forkSession({
@@ -800,9 +787,7 @@ export class AgyRuntime {
     params: StartTurnParams,
     executionMode: AgyExecutionMode,
     signal: AbortSignal,
-    deadlineMs: number,
   ) {
-    const remainingMs = () => Math.max(1, deadlineMs - Date.now());
     const branchEntries = params.getBranchEntries();
     const allEntries = params.getAllEntries?.();
     if (this.toolMode === "pi") {
@@ -819,7 +804,6 @@ export class AgyRuntime {
       mcpServers,
       env: params.env,
       signal,
-      timeoutMs: remainingMs(),
     });
     const open = () =>
       this.#openOrResumeSession(client, {
@@ -832,7 +816,6 @@ export class AgyRuntime {
         catalogRevision,
         userSystemPromptAppend: params.systemPromptAppend,
         signal,
-        timeoutMs: remainingMs(),
       });
     const configure = async (session: AcpSessionResult) => {
       const options = await syncSessionConfigTo(
@@ -840,7 +823,7 @@ export class AgyRuntime {
         session.sessionId,
         { modelId: params.modelId, effort: params.effort, executionMode },
         session.configOptions,
-        { signal, timeoutMs: remainingMs() },
+        { signal },
       );
       signal.throwIfAborted();
       this.#configOptions = options;
@@ -876,15 +859,8 @@ export class AgyRuntime {
     bridgeServerName?: string;
     remainingWatchdogMs: number;
   }> {
-    const deadlineMs = Date.now() + effectiveTimeoutMs;
-    // Bound the entire foreground setup, including any outstanding background warmup.
-    // Never pass this deadline to the running prompt or Pi's tools.
-    const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(), Math.ceil(effectiveTimeoutMs));
-    timer.unref();
-    const signal = AbortSignal.any(
-      params.signal ? [params.signal, timeout.signal, lifetime] : [timeout.signal, lifetime],
-    );
+    const deadline = createSetupDeadline(effectiveTimeoutMs, lifetime, params.signal);
+    const { signal } = deadline;
     try {
       signal.throwIfAborted();
       const warmup = this.#activeWarmup;
@@ -894,29 +870,21 @@ export class AgyRuntime {
         signal.removeEventListener("abort", warmup.cancel);
         signal.throwIfAborted();
       }
-      const configured = await this.#prepareConfiguredSession(
-        params,
-        executionMode,
-        signal,
-        deadlineMs,
-      );
+      const configured = await this.#prepareConfiguredSession(params, executionMode, signal);
       signal.throwIfAborted();
-      return {
-        ...configured,
-        remainingWatchdogMs: Math.max(1, deadlineMs - Date.now()),
-      };
+      return { ...configured, remainingWatchdogMs: deadline.remainingMs() };
     } catch (err) {
       lifetime.throwIfAborted();
-      if (timeout.signal.aborted || err instanceof AcpRequestStallError) {
-        if (this.#turns === 0) this.#conversationId = undefined;
-        if (!params.signal?.aborted) throw new AgyFirstResponseTimeoutError(effectiveTimeoutMs);
+      const error = mapSessionSetupError(err, effectiveTimeoutMs, signal);
+      if (error instanceof AgyFirstResponseTimeoutError && this.#turns === 0) {
+        this.#conversationId = undefined;
       }
-      if (err instanceof Error && isAgyQuotaError(err.message)) {
+      if (error instanceof AgyQuotaError && err instanceof Error) {
         this.#lastQuotaError = err.message;
       }
-      throw mapSessionSetupError(err, effectiveTimeoutMs, params.signal);
+      throw error;
     } finally {
-      clearTimeout(timer);
+      deadline.clear();
     }
   }
 
@@ -1115,7 +1083,6 @@ export class AgyRuntime {
             executionMode !== active.executionMode ||
             this.#piContextChanged(bridge.catalogRevision, params.systemPromptAppend);
         }
-        const activeToolsBeforeAck = active.getActiveAcpToolIds();
         resolveBridgeResultsFor(this.#deps.bridge, params.messages, {
           allowImages,
           labels: active.bridgeCallLabels,
@@ -1135,6 +1102,9 @@ export class AgyRuntime {
           };
         }
 
+        // Only media or changed requests need sibling tracking. Snapshot before
+        // yielding to ACP, not on every ordinary tool result.
+        const activeToolsBeforeAck = active.getActiveAcpToolIds();
         await bridge?.flushResponses();
         let acked = true;
         if (!active.controller.isSettled) {
@@ -1143,14 +1113,8 @@ export class AgyRuntime {
           acked = await active.waitForBridgedToolsAck(ackTimeoutMs, params.signal);
         }
 
-        if (
-          !active.controller.isSettled &&
-          (bridge?.pendingCount ?? 0) === 0 &&
-          !active.hasActiveAcpTools()
-        ) {
-          const settleMs = this.#deps.siblingToolSettleMs ?? DEFAULT_SIBLING_TOOL_SETTLE_MS;
-          await active.waitForSiblingToolSettle(settleMs, params.signal);
-        }
+        const settleMs = this.#deps.siblingToolSettleMs ?? DEFAULT_SIBLING_TOOL_SETTLE_MS;
+        await active.waitForSiblingToolSettle(settleMs, params.signal);
 
         const activeToolsAfterSettle = active.getActiveAcpToolIds();
         const hasNewSiblingTool = [...activeToolsAfterSettle].some(
@@ -1238,14 +1202,9 @@ export class AgyRuntime {
         wake();
       }
     };
-    const isActiveTool = (tool: { status: string; finishedEmitted: boolean }) =>
+    const isActiveTool = (tool: AgyToolView) =>
       (tool.status === "in_progress" || tool.status === "pending") && !tool.finishedEmitted;
-    const isInProgressBridgedTool = (tool: {
-      status: string;
-      finishedEmitted: boolean;
-      title?: string;
-      name?: string;
-    }) =>
+    const isInProgressBridgedTool = (tool: AgyToolView) =>
       tool.status === "in_progress" &&
       !tool.finishedEmitted &&
       isBridgedMcpTool(tool, bridgeServerName);
@@ -1258,19 +1217,9 @@ export class AgyRuntime {
       }
       return ids;
     };
-    const hasActiveAcpTools = (): boolean => {
+    const hasTool = (matches: (tool: AgyToolView) => boolean): boolean => {
       for (const tool of acpTools.values()) {
-        if (isActiveTool(tool)) {
-          return true;
-        }
-      }
-      return false;
-    };
-    const hasInProgressBridgedTools = (): boolean => {
-      for (const tool of acpTools.values()) {
-        if (isInProgressBridgedTool(tool)) {
-          return true;
-        }
+        if (matches(tool)) return true;
       }
       return false;
     };
@@ -1278,7 +1227,7 @@ export class AgyRuntime {
       if (controller.isSettled) {
         return Promise.resolve(false);
       }
-      if (!hasInProgressBridgedTools()) {
+      if (!hasTool(isInProgressBridgedTool)) {
         return Promise.resolve(true);
       }
       if (signal?.aborted || timeoutMs <= 0) {
@@ -1298,7 +1247,7 @@ export class AgyRuntime {
             finish(false);
             return;
           }
-          if (!hasInProgressBridgedTools()) {
+          if (!hasTool(isInProgressBridgedTool)) {
             finish(true);
           }
         };
@@ -1311,7 +1260,7 @@ export class AgyRuntime {
     const waitForSiblingToolSettle = (settleMs: number, signal?: AbortSignal): Promise<void> => {
       if (
         controller.isSettled ||
-        hasActiveAcpTools() ||
+        hasTool(isActiveTool) ||
         (this.#deps.bridge?.pendingCount ?? 0) > 0 ||
         signal?.aborted ||
         settleMs <= 0
@@ -1321,15 +1270,12 @@ export class AgyRuntime {
       return new Promise<void>((resolve) => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const finish = () => {
-          siblingWaiters.delete(onSignal);
+          siblingWaiters.delete(finish);
           if (timer) clearTimeout(timer);
           signal?.removeEventListener("abort", finish);
           resolve();
         };
-        const onSignal = () => {
-          finish();
-        };
-        siblingWaiters.add(onSignal);
+        siblingWaiters.add(finish);
         timer = setTimeout(finish, settleMs);
         timer.unref?.();
         signal?.addEventListener("abort", finish, { once: true });
@@ -1357,7 +1303,6 @@ export class AgyRuntime {
       requestAbort: guard.requestAbort,
       done: Promise.resolve(),
       getActiveAcpToolIds,
-      hasActiveAcpTools,
       waitForBridgedToolsAck,
       waitForSiblingToolSettle,
     };
@@ -1377,22 +1322,6 @@ export class AgyRuntime {
         this.#activeTurn = undefined;
       }
     };
-
-    guard.armWatchdog(remainingWatchdogMs, () => {
-      guard.disarm();
-      setWorkingStatus(undefined);
-      if (this.#activeTurn === activeTurn) this.#activeTurn = undefined;
-      try {
-        client.cancelSession(sessionId);
-      } catch {
-        // Best-effort cancel before hard client disposal.
-      }
-      if (this.#turns === 0) {
-        this.#conversationId = undefined;
-      }
-      void this.#disposeClient(50);
-      controller.fail(new AgyFirstResponseTimeoutError(effectiveTimeoutMs));
-    });
 
     let turnRecorded = false;
     const recordTurnState = (requireFirstResponse: boolean, lastMessageId?: string) => {
@@ -1500,6 +1429,14 @@ export class AgyRuntime {
       sessionId,
       outboundPrompt,
       guard,
+      effectiveTimeoutMs,
+      remainingWatchdogMs,
+      onTimeout: () => {
+        setWorkingStatus(undefined);
+        if (this.#activeTurn === activeTurn) this.#activeTurn = undefined;
+        if (this.#turns === 0) this.#conversationId = undefined;
+        if (this.#client === client) void this.#disposeClient(50);
+      },
       onDelta: notifySiblingWaiters,
       onToolActivity: (activity) => {
         quotaTracker.noteToolActivity();
@@ -1510,7 +1447,7 @@ export class AgyRuntime {
           }
         }
         notifyAckWaiters();
-        if (hasActiveAcpTools()) {
+        if (siblingWaiters.size && hasTool(isActiveTool)) {
           notifySiblingWaiters();
         }
       },
@@ -1538,13 +1475,10 @@ export class AgyRuntime {
         if ((this.#turns > 0 || afterToolActivity) && isTransientAgyNotFoundError(message)) {
           return new Error(`Upstream provider returned an error: ${message}`);
         }
-        return new Error(classifyAgyApiError(message).message);
+        return undefined;
       },
       onQuotaError: (message) => {
         this.#lastQuotaError = message;
-      },
-      onCancelled: () => {
-        recordTurnState(true);
       },
       onCompleted: (lastMessageId) => {
         // Materialize background native tool steps before settling so Pi renders their non-error state.
@@ -1574,8 +1508,8 @@ export class AgyRuntime {
         }
         return undefined;
       },
-      onSettled: releaseIfDone,
       onFinally: () => {
+        releaseIfDone();
         notifyAckWaiters();
         notifySiblingWaiters();
       },

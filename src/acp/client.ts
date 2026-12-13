@@ -68,6 +68,12 @@ export interface AcpRpcCallOptions {
   timeoutMs?: number;
 }
 
+interface AcpSessionOptions extends AcpRpcCallOptions {
+  cwd: string;
+  mcpServers?: readonly AcpHttpMcpServer[];
+  systemPromptAppend?: string;
+}
+
 export class AcpProcessExitError extends Error {}
 
 export class AcpRequestStallError extends Error {
@@ -111,7 +117,7 @@ interface PendingRpc {
 }
 
 const MAX_STDERR_BYTES = 8_192;
-const DEFAULT_CANCEL_GRACE_MS = 5_000;
+export const DEFAULT_CANCEL_GRACE_MS = 5_000;
 
 export const ACP_AUTH_REQUIRED_CODE = -32000;
 
@@ -475,13 +481,7 @@ export class AgyAcpClient {
     return Object.keys(meta).length > 0 ? meta : undefined;
   }
 
-  async newSession(options: {
-    cwd: string;
-    mcpServers?: readonly AcpHttpMcpServer[];
-    systemPromptAppend?: string;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  }): Promise<AcpSessionResult> {
+  async newSession(options: AcpSessionOptions): Promise<AcpSessionResult> {
     const meta = this.#buildSessionMeta({ systemPromptAppend: options.systemPromptAppend });
     return this.#request<AcpSessionResult>(
       "session/new",
@@ -494,14 +494,9 @@ export class AgyAcpClient {
     );
   }
 
-  async resumeSession(options: {
-    sessionId: string;
-    cwd: string;
-    mcpServers?: readonly AcpHttpMcpServer[];
-    systemPromptAppend?: string;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  }): Promise<AcpSessionResult> {
+  async resumeSession(
+    options: AcpSessionOptions & { sessionId: string },
+  ): Promise<AcpSessionResult> {
     const meta = this.#buildSessionMeta({ systemPromptAppend: options.systemPromptAppend });
     const result = await this.#request<AcpSessionResult>(
       "session/resume",
@@ -526,15 +521,9 @@ export class AgyAcpClient {
     return result;
   }
 
-  async forkSession(options: {
-    sessionId: string;
-    cwd: string;
-    mcpServers?: readonly AcpHttpMcpServer[];
-    messageId?: string;
-    systemPromptAppend?: string;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  }): Promise<AcpSessionResult> {
+  async forkSession(
+    options: AcpSessionOptions & { sessionId: string; messageId?: string },
+  ): Promise<AcpSessionResult> {
     const meta = this.#buildSessionMeta({
       messageId: options.messageId,
       systemPromptAppend: options.systemPromptAppend,

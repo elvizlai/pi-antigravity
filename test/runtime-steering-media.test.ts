@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type { AcpContentBlock } from "../src/acp/client.ts";
 import type { AgyPiBridge, BridgeToolDef } from "../src/bridge/server.ts";
 import { AgyRuntime } from "../src/provider/runtime.ts";
 import { AGY_STATE_ENTRY_TYPE, type AgyConversationState } from "../src/provider/state.ts";
@@ -24,11 +25,9 @@ type BridgeToolResponse = {
   result: { isError?: boolean; content: Array<{ type: string; text?: string }> };
 };
 
-type SimpleToolDef = BridgeToolDef;
-
-const READ_TOOL: SimpleToolDef = { name: "read", description: "read file", parameters: {} };
-const BASH_TOOL: SimpleToolDef = { name: "bash", description: "run bash", parameters: {} };
-const EDIT_TOOL: SimpleToolDef = { name: "edit", description: "edit file", parameters: {} };
+const READ_TOOL: BridgeToolDef = { name: "read", description: "read file", parameters: {} };
+const BASH_TOOL: BridgeToolDef = { name: "bash", description: "run bash", parameters: {} };
+const EDIT_TOOL: BridgeToolDef = { name: "edit", description: "edit file", parameters: {} };
 
 function toolRes(toolCallId: string, toolName: string, text: string, timestamp: number) {
   return {
@@ -103,7 +102,7 @@ async function withPiBridgeRuntime(
     name: string;
     token: string;
     sessionId: string;
-    tools: SimpleToolDef[];
+    tools: BridgeToolDef[];
     createClient: (bridge: AgyPiBridge) => MockAcpClient;
     runtimeOptions?: Partial<RuntimeOptions>;
     getBranchEntries?: () => never;
@@ -767,236 +766,100 @@ test("parallel bridged calls (pi__read image + pi__bash text) wait for sibling c
   );
 });
 
-test("serial parallel bridged pi__read image calls preserve strict image order in single continuation prompt", async () => {
-  const seenPrompts: Array<{
-    blocks: ReadonlyArray<{ type: string; text?: string; data?: string; mimeType?: string }>;
-  }> = [];
-  const mcpResponses: Array<Array<{ type: string; text?: string }>> = [];
-  let prompt1Aborts = 0;
-  let releasePrompt1: (() => void) | undefined;
+test("staggered sibling calls preserve image order across adjacent reads and an intervening text result", async () => {
+  const steps = [
+    { name: "read", args: { path: "one.png" }, image: "aW1nMQ==" },
+    { name: "read", args: { path: "two.png" }, image: "aW1nMg==" },
+    { name: "bash", args: { command: "echo hi" } },
+    { name: "read", args: { path: "three.png" }, image: "aW1nMw==" },
+  ];
+  const prompts: (readonly AcpContentBlock[])[] = [];
+  const responses: BridgeToolResponse[] = [];
+  const token = "tok-ser";
 
   await withPiBridgeRuntime(
     {
       name: "img-serial",
-      token: "tok-ser",
+      token,
       sessionId: "pi-ser-1",
-      tools: [READ_TOOL],
-      runtimeOptions: { bridgedToolAckTimeoutMs: 500, siblingToolSettleMs: 50 },
+      tools: [READ_TOOL, BASH_TOOL],
       createClient: (bridge) =>
         createMockAcpClient({
-          sessionId: "ser-sess-1",
           async prompt(_sid, blocks, opts) {
-            seenPrompts.push({ blocks });
-            if (seenPrompts.length === 1) {
-              let aborted = false;
-              opts?.signal?.addEventListener(
-                "abort",
-                () => {
-                  aborted = true;
-                  prompt1Aborts += 1;
-                  releasePrompt1?.();
-                },
-                { once: true },
+            prompts.push(blocks);
+            if (prompts.length > 1) return { stopReason: "end_turn" };
+
+            // Each sibling is announced before its HTTP request reaches the bridge.
+            const signal = opts!.signal!;
+            for (const [i, step] of steps.entries()) {
+              if (i > 0) await new Promise((r) => setTimeout(r, 5));
+              signal.throwIfAborted();
+              const toolCallId = `tc-${i}`;
+              const name = `pi__${step.name}`;
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call",
+                toolCallId,
+                name,
+                title: name,
+                status: "in_progress",
+              });
+              if (i > 0) await new Promise((r) => setTimeout(r, 40));
+              signal.throwIfAborted();
+              responses.push(
+                await callBridgeTool<BridgeToolResponse>(bridge, name, step.args, {
+                  token,
+                  id: i + 1,
+                }),
               );
-
-              const slots = ["slot_1.png", "slot_2.png", "slot_3.png"];
-              for (let i = 0; i < slots.length; i += 1) {
-                if (aborted) break;
-                const tcId = `tc-ser-${i + 1}`;
-                opts?.onUpdate?.({
-                  sessionUpdate: "tool_call",
-                  toolCallId: tcId,
-                  name: "pi__read",
-                  title: "pi__read",
-                  status: "in_progress",
-                });
-                if (i > 0) {
-                  await new Promise((r) => setTimeout(r, 40));
-                  if (aborted) break;
-                }
-                const json = await callBridgeTool<BridgeToolResponse>(
-                  bridge,
-                  "pi__read",
-                  { path: slots[i] },
-                  { token: "tok-ser", id: i + 1 },
-                );
-                mcpResponses.push(json.result.content);
-                opts?.onUpdate?.({
-                  sessionUpdate: "tool_call_update",
-                  toolCallId: tcId,
-                  status: "completed",
-                });
-                if (i + 1 < slots.length) {
-                  await new Promise((r) => setTimeout(r, 5));
-                }
-              }
-
-              if (!aborted) {
-                await new Promise<void>((resolve) => {
-                  releasePrompt1 = resolve;
-                });
-              }
-              return { stopReason: "cancelled" };
+              opts?.onUpdate?.({
+                sessionUpdate: "tool_call_update",
+                toolCallId,
+                status: "completed",
+              });
             }
-
-            opts?.onUpdate?.({
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "serial-3-images-done" },
-            });
-            return { stopReason: "end_turn" };
+            if (!signal.aborted) {
+              await new Promise<void>((resolve) =>
+                signal.addEventListener("abort", () => resolve(), { once: true }),
+              );
+            }
+            return { stopReason: "cancelled" };
           },
         }),
     },
     async ({ streamSimple }) => {
-      const payloads = ["aW1nMQ==", "aW1nMg==", "aW1nMw=="];
-      let messages: unknown[] = [
-        { role: "user", content: "read 3 images in parallel", timestamp: 1 },
+      const messages: unknown[] = [
+        { role: "user", content: "read images and run bash", timestamp: 1 },
       ];
-      for (let i = 0; i < payloads.length; i += 1) {
-        const msg = await streamSimple(testModel(), makeTranscript(messages)).result();
+      const next = () => streamSimple(testModel(), makeTranscript(messages)).result();
+      for (const [i, step] of steps.entries()) {
+        const msg = await next();
         assert.equal(msg.stopReason, "toolUse");
-        const call = msg.content.find((b) => b.type === "toolCall" && b.name === "read");
+        const call = msg.content.find((b) => b.type === "toolCall");
         assert.ok(call && call.type === "toolCall");
-        messages = [...messages, msg, imgRes(call.id, payloads[i]!, "image/png", i + 2)];
-      }
-
-      const finalMsg = await streamSimple(testModel(), makeTranscript(messages)).result();
-      assert.equal(finalMsg.stopReason, "stop");
-      assert.deepEqual(finalMsg.content, [{ type: "text", text: "serial-3-images-done" }]);
-
-      assert.equal(prompt1Aborts, 1);
-      assert.equal(seenPrompts.length, 2);
-      assert.equal(mcpResponses.length, 3);
-      for (const content of mcpResponses) {
-        assert.equal(
-          content.some((b) => b.type === "image"),
-          false,
+        assert.equal(call.name, step.name);
+        messages.push(
+          msg,
+          step.image
+            ? imgRes(call.id, step.image, "image/png", i + 2)
+            : toolRes(call.id, "bash", "hi", i + 2),
         );
       }
 
-      const manifest = seenPrompts[1]?.blocks[0]?.text ?? "";
+      assert.equal((await next()).stopReason, "stop");
+      assert.equal(responses.length, steps.length);
+      for (const { result } of responses)
+        assert.ok(!result.content.some((b) => b.type === "image"));
+      assert.equal(prompts.length, 2);
+      const [manifest, ...images] = prompts[1];
+      assert.ok(manifest.type === "text");
       assert.match(
-        manifest,
-        /1\. read \("slot_1\.png"\) — image\/png\n2\. read \("slot_2\.png"\) — image\/png\n3\. read \("slot_3\.png"\) — image\/png/,
+        manifest.text,
+        /1\. read \("one\.png"\) — image\/png\n2\. read \("two\.png"\) — image\/png\n3\. read \("three\.png"\) — image\/png/,
       );
-      assert.deepEqual(seenPrompts[1]?.blocks.slice(1), [
+      assert.deepEqual(images, [
         { type: "image", data: "aW1nMQ==", mimeType: "image/png" },
         { type: "image", data: "aW1nMg==", mimeType: "image/png" },
         { type: "image", data: "aW1nMw==", mimeType: "image/png" },
-      ]);
-    },
-  );
-});
-
-test("mixed serial parallel bridged calls (pi__read image -> pi__bash -> pi__read image) wait without premature cancel", async () => {
-  const seenPrompts: Array<{
-    blocks: ReadonlyArray<{ type: string; text?: string; data?: string; mimeType?: string }>;
-  }> = [];
-  let prompt1Aborts = 0;
-  let releasePrompt1: (() => void) | undefined;
-
-  await withPiBridgeRuntime(
-    {
-      name: "img-mixed-ser",
-      token: "tok-mix",
-      sessionId: "pi-mix-1",
-      tools: [READ_TOOL, BASH_TOOL],
-      runtimeOptions: { bridgedToolAckTimeoutMs: 500, siblingToolSettleMs: 50 },
-      createClient: (bridge) =>
-        createMockAcpClient({
-          sessionId: "mix-sess-1",
-          async prompt(_sid, blocks, opts) {
-            seenPrompts.push({ blocks });
-            if (seenPrompts.length === 1) {
-              let aborted = false;
-              opts?.signal?.addEventListener(
-                "abort",
-                () => {
-                  aborted = true;
-                  prompt1Aborts += 1;
-                  releasePrompt1?.();
-                },
-                { once: true },
-              );
-
-              const steps = [
-                { id: "tc-mix-1", name: "pi__read", args: { path: "first.png" } },
-                { id: "tc-mix-2", name: "pi__bash", args: { command: "echo hi" } },
-                { id: "tc-mix-3", name: "pi__read", args: { path: "second.png" } },
-              ];
-              for (let i = 0; i < steps.length; i += 1) {
-                if (aborted) break;
-                const step = steps[i]!;
-                opts?.onUpdate?.({
-                  sessionUpdate: "tool_call",
-                  toolCallId: step.id,
-                  name: step.name,
-                  title: step.name,
-                  status: "in_progress",
-                });
-                if (i > 0) {
-                  await new Promise((r) => setTimeout(r, 40));
-                  if (aborted) break;
-                }
-                await callBridgeTool(bridge, step.name, step.args, { token: "tok-mix", id: i + 1 });
-                opts?.onUpdate?.({
-                  sessionUpdate: "tool_call_update",
-                  toolCallId: step.id,
-                  status: "completed",
-                });
-                if (i + 1 < steps.length) {
-                  await new Promise((r) => setTimeout(r, 5));
-                }
-              }
-
-              if (!aborted) {
-                await new Promise<void>((resolve) => {
-                  releasePrompt1 = resolve;
-                });
-              }
-              return { stopReason: "cancelled" };
-            }
-
-            opts?.onUpdate?.({
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "mixed-serial-done" },
-            });
-            return { stopReason: "end_turn" };
-          },
-        }),
-    },
-    async ({ streamSimple }) => {
-      let messages: unknown[] = [{ role: "user", content: "read, bash, read", timestamp: 1 }];
-
-      const msg1 = await streamSimple(testModel(), makeTranscript(messages)).result();
-      const read1Call = msg1.content.find((b) => b.type === "toolCall" && b.name === "read");
-      assert.ok(read1Call && read1Call.type === "toolCall");
-      messages = [...messages, msg1, imgRes(read1Call.id, "Zmlyc3Q=", "image/png", 2)];
-
-      const msg2 = await streamSimple(testModel(), makeTranscript(messages)).result();
-      const bashCall = msg2.content.find((b) => b.type === "toolCall" && b.name === "bash");
-      assert.ok(bashCall && bashCall.type === "toolCall");
-      messages = [...messages, msg2, toolRes(bashCall.id, "bash", "hi", 3)];
-
-      const msg3 = await streamSimple(testModel(), makeTranscript(messages)).result();
-      const read2Call = msg3.content.find((b) => b.type === "toolCall" && b.name === "read");
-      assert.ok(read2Call && read2Call.type === "toolCall");
-      messages = [...messages, msg3, imgRes(read2Call.id, "c2Vjb25k", "image/png", 4)];
-
-      const msg4 = await streamSimple(testModel(), makeTranscript(messages)).result();
-      assert.equal(msg4.stopReason, "stop");
-      assert.deepEqual(msg4.content, [{ type: "text", text: "mixed-serial-done" }]);
-      assert.equal(prompt1Aborts, 1);
-      assert.equal(seenPrompts.length, 2);
-
-      const manifest = seenPrompts[1]?.blocks[0]?.text ?? "";
-      assert.match(
-        manifest,
-        /1\. read \("first\.png"\) — image\/png\n2\. read \("second\.png"\) — image\/png/,
-      );
-      assert.deepEqual(seenPrompts[1]?.blocks.slice(1), [
-        { type: "image", data: "Zmlyc3Q=", mimeType: "image/png" },
-        { type: "image", data: "c2Vjb25k", mimeType: "image/png" },
       ]);
     },
   );

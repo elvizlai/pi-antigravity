@@ -2,10 +2,9 @@ import type { JsonObject, TranscriptContext } from "@earendil-works/pi-ai";
 import {
   type AcpContentBlock,
   type AcpHttpMcpServer,
-  type AcpInitializeResult,
   AcpRequestStallError,
   type AcpRpcCallOptions,
-  type AcpSessionResult,
+  type AgyAcpClient,
   type AgyAcpClientOptions,
   isAcpInvalidParamsError,
 } from "../acp/client.ts";
@@ -16,7 +15,7 @@ import {
   resolveAcpExecutionMode,
   resolveAcpThoughtLevel,
 } from "../acp/models.ts";
-import { type AgyQuotaNotice, isAgyQuotaError } from "../acp/quota.ts";
+import { isAgyQuotaError } from "../acp/quota.ts";
 import { isAbortError, makeAbortError } from "../acp/shared.ts";
 import type { AgyPiBridge, BridgeToolDef } from "../bridge/server.ts";
 import {
@@ -34,7 +33,6 @@ export const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 120_000;
 export const DEFAULT_ISOLATED_IDLE_TTL_MS = 90_000;
 export const MAX_ISOLATED_AUX_SERVERS = 16;
 export const MAX_MAIN_MCP_ROTATIONS = 16;
-export const DEFAULT_CANCEL_GRACE_MS = 5_000;
 export const DEFAULT_BRIDGED_TOOL_ACK_TIMEOUT_MS = 500;
 export const DEFAULT_SIBLING_TOOL_SETTLE_MS = 50;
 
@@ -43,16 +41,11 @@ export const DEFAULT_SIBLING_TOOL_SETTLE_MS = 50;
  * `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`, so Pi stops immediately with 0 retries).
  */
 export class AgyQuotaError extends Error {
-  readonly resetsIn?: string;
-  readonly notice?: AgyQuotaNotice;
-
-  constructor(message: string, options?: { resetsIn?: string; notice?: AgyQuotaNotice }) {
+  constructor(message: string) {
     const body = message.trim() || "Antigravity account quota has been reached.";
     const formatted = /quota exceeded/i.test(body) ? body : `Antigravity quota exceeded: ${body}`;
     super(formatted);
     this.name = "AgyQuotaError";
-    this.resetsIn = options?.resetsIn ?? options?.notice?.resetsIn;
-    this.notice = options?.notice;
   }
 }
 
@@ -63,65 +56,29 @@ export class AgyQuotaError extends Error {
  * native `autoRetry` (`maxRetries: 3`).
  */
 export class AgyFirstResponseTimeoutError extends Error {
-  readonly timeoutMs: number;
-
   constructor(timeoutMs: number) {
     const seconds = Math.max(1, Math.round(timeoutMs / 1000));
     super(
       `antigravity: no initial ACP response from agy within ${seconds}s — cancelled stalled turn`,
     );
     this.name = "AgyFirstResponseTimeoutError";
-    this.timeoutMs = timeoutMs;
   }
 }
 
-export interface AgyAcpClientLike {
-  readonly isAlive: boolean;
-  initialize(options?: AcpRpcCallOptions): Promise<AcpInitializeResult>;
-  listSessions?(options?: AcpRpcCallOptions): Promise<unknown>;
-  newSession(options: {
-    cwd: string;
-    mcpServers?: readonly AcpHttpMcpServer[];
-    systemPromptAppend?: string;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  }): Promise<AcpSessionResult>;
-  resumeSession(options: {
-    sessionId: string;
-    cwd: string;
-    mcpServers?: readonly AcpHttpMcpServer[];
-    systemPromptAppend?: string;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  }): Promise<AcpSessionResult>;
-  forkSession?(options: {
-    sessionId: string;
-    cwd: string;
-    mcpServers?: readonly AcpHttpMcpServer[];
-    messageId?: string;
-    systemPromptAppend?: string;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-  }): Promise<AcpSessionResult>;
-  setConfigOption(
-    sessionId: string,
-    configId: string,
-    value: string,
-    options?: AcpRpcCallOptions,
-  ): Promise<{ configOptions?: AgyAcpConfigOption[] }>;
-  cancelSession(sessionId: string): void;
-  closeSession?(sessionId: string, options?: AcpRpcCallOptions): Promise<void>;
-  prompt(
-    sessionId: string,
-    blocks: readonly AcpContentBlock[],
-    options?: {
-      signal?: AbortSignal;
-      cancelGraceMs?: number;
-      onUpdate?: (update: Record<string, unknown>) => void;
-    },
-  ): Promise<{ stopReason: string; usage?: unknown }>;
-  dispose(graceMs?: number): Promise<void>;
-}
+export type AgyAcpClientLike = Pick<
+  AgyAcpClient,
+  | "isAlive"
+  | "initialize"
+  | "listSessions"
+  | "newSession"
+  | "resumeSession"
+  | "forkSession"
+  | "setConfigOption"
+  | "cancelSession"
+  | "closeSession"
+  | "prompt"
+  | "dispose"
+>;
 
 export interface AgyRuntimeDeps {
   cwd: string;
@@ -151,25 +108,6 @@ export interface AgyRuntimeDeps {
   onWorkingStatus?: (message: string | undefined) => void;
 }
 
-export interface StartTurnParams {
-  modelId: string;
-  effort?: string;
-  executionMode?: AgyExecutionMode;
-  prompt: AcpContentBlock[];
-  promptReplaced?: boolean;
-  allowImages?: boolean;
-  systemPromptAppend?: string;
-  tools?: readonly BridgeToolDef[];
-  messages: TranscriptContext["messages"];
-  sessionId: string;
-  getBranchEntries: () => readonly SessionEntryLike[];
-  getAllEntries?: () => readonly SessionEntryLike[];
-  forkSource?: AgyForkSource;
-  env?: Record<string, string>;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}
-
 export interface StartEphemeralTurnParams {
   modelId: string;
   effort?: string;
@@ -180,16 +118,21 @@ export interface StartEphemeralTurnParams {
   signal?: AbortSignal;
 }
 
-export interface StartAuxiliaryTurnParams {
-  modelId: string;
-  effort?: string;
-  prompt: AcpContentBlock[];
-  systemPromptAppend?: string;
+export interface StartAuxiliaryTurnParams extends StartEphemeralTurnParams {
   tools: readonly BridgeToolDef[];
   messages: TranscriptContext["messages"];
-  env?: Record<string, string>;
-  timeoutMs?: number;
-  signal?: AbortSignal;
+}
+
+export interface StartTurnParams extends StartEphemeralTurnParams {
+  executionMode?: AgyExecutionMode;
+  promptReplaced?: boolean;
+  allowImages?: boolean;
+  tools?: readonly BridgeToolDef[];
+  messages: TranscriptContext["messages"];
+  sessionId: string;
+  getBranchEntries: () => readonly SessionEntryLike[];
+  getAllEntries?: () => readonly SessionEntryLike[];
+  forkSource?: AgyForkSource;
 }
 
 export interface TurnSessionHandle {
@@ -275,12 +218,36 @@ export function computeEffectiveTimeoutMs(
     : baseTimeoutMs;
 }
 
+/** One budget for binary verification, handshake and configuration. Only the
+ * remaining time, never this abort signal, carries over to the first event. */
+export function createSetupDeadline(
+  timeoutMs: number,
+  lifetime: AbortSignal,
+  external?: AbortSignal,
+) {
+  const deadline = Date.now() + timeoutMs;
+  const timeout = new AbortController();
+  const timer = setTimeout(
+    () => timeout.abort(new AgyFirstResponseTimeoutError(timeoutMs)),
+    Math.ceil(timeoutMs),
+  );
+  timer.unref();
+  return {
+    signal: AbortSignal.any(
+      external ? [lifetime, timeout.signal, external] : [lifetime, timeout.signal],
+    ),
+    remainingMs: () => Math.max(1, deadline - Date.now()),
+    clear: () => clearTimeout(timer),
+  };
+}
+
 export function mapSessionSetupError(
   err: unknown,
   effectiveTimeoutMs: number,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Error {
-  if (signal?.aborted || isAbortError(err)) {
+  if (signal.reason instanceof AgyFirstResponseTimeoutError) return signal.reason;
+  if (signal.aborted || isAbortError(err)) {
     return makeAbortError("Antigravity turn aborted.");
   }
   if (err instanceof AcpRequestStallError) {

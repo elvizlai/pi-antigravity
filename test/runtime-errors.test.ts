@@ -10,12 +10,7 @@ import {
   AcpProcessExitError,
 } from "../src/acp/client.ts";
 import { RETRY_AFTER_TOOL_CONTINUATION_PROMPT } from "../src/provider/prompt.ts";
-import {
-  AgyFirstResponseTimeoutError,
-  AgyQuotaError,
-  AgyRuntime,
-  DEFAULT_FIRST_RESPONSE_TIMEOUT_MS,
-} from "../src/provider/runtime.ts";
+import { AgyRuntime } from "../src/provider/runtime.ts";
 import { AGY_STATE_ENTRY_TYPE, type AgyConversationState } from "../src/provider/state.ts";
 import { createAntigravityStreamSimple } from "../src/provider/stream.ts";
 import { AgyReplayStore } from "../src/provider/turn.ts";
@@ -167,9 +162,9 @@ test("Pi retries transient RPC errors but only promotes early Pi-mode worker exi
   }
 });
 
-test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env work", async () => {
+test("split quota banners reach provider hooks but only appear in the non-retryable Pi error", async () => {
   let spawnCount = 0;
-  const chunks = ["⚠ Individual ", "quota reached. Resets in 3h.\n"];
+  const chunks = ["Individual quo", "ta reached. Resets in 3h.\n"];
   const observedStreamEvents: unknown[] = [];
   let payloadSawPrompt = false;
 
@@ -224,12 +219,12 @@ test("AgyQuotaError maps to non-retryable Pi error (0 retries) and hooks/env wor
   );
   assert.deepEqual(msg.content, []);
   assert.equal(msg.stopReason, "error");
-  assert.match(msg.errorMessage ?? "", /quota exceeded/i);
+  assert.match(
+    msg.errorMessage ?? "",
+    /quota exceeded: Individual quota reached\. Resets in 3h\./i,
+  );
   assert.equal(isRetryableAssistantError(msg), false);
 
-  assert.equal(DEFAULT_FIRST_RESPONSE_TIMEOUT_MS, 120_000);
-  assert.equal(new AgyFirstResponseTimeoutError(120_000).timeoutMs, 120_000);
-  assert.match(new AgyQuotaError("Individual quota reached").message, /quota exceeded/i);
   await runtime.dispose();
 });
 

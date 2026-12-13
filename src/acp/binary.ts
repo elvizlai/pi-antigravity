@@ -84,10 +84,6 @@ export interface AgyBinaryInfo {
 
 const versionChecks = new Map<string, { fingerprint: string; result: Promise<AgyBinaryInfo> }>();
 
-export function resetAgyBinaryCache(): void {
-  versionChecks.clear();
-}
-
 async function defaultVersionRunner(binary: string): Promise<string> {
   const res = await execAgyCommand(binary, ["--version"], {
     timeoutMs: AGY_PROBE_TIMEOUT_MS,

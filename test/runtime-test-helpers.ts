@@ -45,6 +45,9 @@ export function createMockAcpClient(
     async resumeSession(opts) {
       return { sessionId: opts.sessionId };
     },
+    async forkSession() {
+      throw new Error("Fork unavailable");
+    },
     async setConfigOption() {
       return {};
     },

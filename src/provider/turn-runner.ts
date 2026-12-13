@@ -7,10 +7,11 @@ import {
   normalizeAcpPromptUsage,
 } from "../acp/events.ts";
 import type { AgyAcpConfigOption } from "../acp/models.ts";
-import { AgyQuotaTurnTracker, classifyAgyApiError, isAgyQuotaError } from "../acp/quota.ts";
+import { AgyQuotaTurnTracker, formatAgyApiError, isAgyQuotaError } from "../acp/quota.ts";
 import { isAbortError } from "../acp/shared.ts";
 import {
   type AgyAcpClientLike,
+  AgyFirstResponseTimeoutError,
   AgyQuotaError,
   classifyAcpStopReasonFailure,
 } from "./runtime-types.ts";
@@ -28,7 +29,6 @@ export interface TurnGuard {
   promptAbort: AbortController;
   noteFirstResponse: () => void;
   isFirstResponseSeen: () => boolean;
-  isTimedOut: () => boolean;
   armWatchdog: (remainingWatchdogMs: number, onTimeout: () => void) => void;
   disarm: () => void;
   requestAbort: () => void;
@@ -45,39 +45,23 @@ export function createTurnGuard(
   const promptAbort = new AbortController();
 
   let sawFirstResponse = false;
-  let timedOut = false;
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const clearTimeoutTimer = () => {
-    if (timeoutTimer) {
-      clearTimeout(timeoutTimer);
-      timeoutTimer = undefined;
-    }
-  };
 
   const noteFirstResponse = () => {
     if (sawFirstResponse) return;
     sawFirstResponse = true;
-    clearTimeoutTimer();
+    clearTimeout(timeoutTimer);
   };
 
   const requestAbort = () => {
-    clearTimeoutTimer();
+    if (promptAbort.signal.aborted) return;
+    clearTimeout(timeoutTimer);
     promptAbort.abort();
     onAbort?.();
   };
 
-  const onExternalAbort = () => {
-    requestAbort();
-  };
-
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      requestAbort();
-    } else {
-      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-    }
-  }
+  if (externalSignal?.aborted) requestAbort();
+  else externalSignal?.addEventListener("abort", requestAbort, { once: true });
 
   return {
     controller,
@@ -86,19 +70,14 @@ export function createTurnGuard(
     promptAbort,
     noteFirstResponse,
     isFirstResponseSeen: () => sawFirstResponse,
-    isTimedOut: () => timedOut,
     armWatchdog: (remainingWatchdogMs, onTimeout) => {
-      timeoutTimer = setTimeout(() => {
-        if (sawFirstResponse || controller.isSettled || promptAbort.signal.aborted) return;
-        timedOut = true;
-        clearTimeoutTimer();
-        onTimeout();
-      }, remainingWatchdogMs);
-      timeoutTimer.unref?.();
+      if (sawFirstResponse || promptAbort.signal.aborted) return;
+      timeoutTimer = setTimeout(onTimeout, remainingWatchdogMs);
+      timeoutTimer.unref();
     },
     disarm: () => {
-      externalSignal?.removeEventListener("abort", onExternalAbort);
-      clearTimeoutTimer();
+      externalSignal?.removeEventListener("abort", requestAbort);
+      clearTimeout(timeoutTimer);
     },
     requestAbort,
   };
@@ -110,28 +89,49 @@ export async function runWatchedPromptTurn(opts: {
   sessionId: string;
   outboundPrompt: AcpContentBlock[];
   guard: TurnGuard;
+  effectiveTimeoutMs: number;
+  remainingWatchdogMs: number;
+  onTimeout: () => void;
   onDelta?: () => void;
   onToolActivity?: (activity: AgyToolActivity) => void;
   onConfigOptionsUpdate?: (configOptions: AgyAcpConfigOption[]) => void;
   onBeforeExit?: () => void;
   onPartialProgress?: () => void;
-  formatApiError?: (message: string, afterToolActivity: boolean) => Error;
+  formatApiError?: (message: string, afterToolActivity: boolean) => Error | undefined;
   onQuotaError?: (message: string) => void;
-  onCancelled?: () => void;
   onCompleted?: (lastMessageId?: string) => void;
   onUnhandledError?: (error: Error) => Error | void;
-  onSettled?: () => void;
   onFinally?: () => Promise<void> | void;
 }): Promise<void> {
   const { client, sessionId, outboundPrompt, guard } = opts;
-  const { controller, acpTools, quotaTracker, promptAbort, noteFirstResponse, isTimedOut } = guard;
+  const { controller, acpTools, quotaTracker, promptAbort, noteFirstResponse } = guard;
   let lastMessageId: string | undefined;
+
+  guard.armWatchdog(opts.remainingWatchdogMs, () => {
+    guard.disarm();
+    controller.finish(new AgyFirstResponseTimeoutError(opts.effectiveTimeoutMs));
+    try {
+      client.cancelSession(sessionId);
+    } catch {
+      // Best-effort cancel before retiring the worker.
+    }
+    opts.onTimeout();
+  });
+
+  const cancel = () => {
+    opts.onPartialProgress?.();
+    controller.finish({ stopReason: "aborted" });
+  };
+  const failQuota = (message: string) => {
+    opts.onQuotaError?.(message);
+    controller.finish(new AgyQuotaError(message));
+  };
 
   try {
     const promptResult = await client.prompt(sessionId, outboundPrompt, {
       signal: promptAbort.signal,
       onUpdate: (update) => {
-        if (isTimedOut() || controller.isSettled) return;
+        if (controller.isSettled) return;
         const configOptions = extractAcpConfigOptionUpdate(update);
         if (configOptions) {
           opts.onConfigOptionsUpdate?.(configOptions);
@@ -144,7 +144,7 @@ export async function runWatchedPromptTurn(opts: {
           // Pre-turn `usage_update` (usedTokens === 0) must not disarm the watchdog or quota guard.
           if (activity.usedTokens > 0) {
             noteFirstResponse();
-            quotaTracker.noteUsageUpdate();
+            quotaTracker.ruleOutBanner();
           }
           controller.pushActivity(activity);
           return;
@@ -154,7 +154,7 @@ export async function runWatchedPromptTurn(opts: {
 
         if (activity.type === "thinking_delta" || activity.type === "text_delta") {
           if (activity.messageId) lastMessageId = activity.messageId;
-          if (activity.type === "thinking_delta") quotaTracker.noteThought();
+          if (activity.type === "thinking_delta") quotaTracker.ruleOutBanner();
           else quotaTracker.noteText(activity.text);
           opts.onDelta?.();
           controller.pushActivity(activity);
@@ -165,85 +165,39 @@ export async function runWatchedPromptTurn(opts: {
       },
     });
 
-    guard.disarm();
-    if (isTimedOut() || controller.isSettled) return;
+    if (controller.isSettled) return;
     opts.onBeforeExit?.();
+    if (promptAbort.signal.aborted || promptResult.stopReason === "cancelled") return cancel();
 
-    const normalizedUsage = normalizeAcpPromptUsage(promptResult.usage);
-    const errorBanner = quotaTracker.detectTurnErrorBanner({
-      totalTokens: normalizedUsage?.totalTokens,
-      outputTokens: normalizedUsage?.outputTokens,
-    });
-    if (errorBanner?.kind === "quota") {
-      if (quotaTracker.hasToolActivity) {
-        opts.onPartialProgress?.();
-      }
-      opts.onQuotaError?.(errorBanner.message);
-      controller.fail(new AgyQuotaError(errorBanner.message, { resetsIn: errorBanner.resetsIn }));
-      opts.onSettled?.();
-      return;
-    }
-    if (errorBanner?.kind === "api_error") {
-      const afterToolActivity = quotaTracker.hasToolActivity;
-      if (afterToolActivity) {
-        opts.onPartialProgress?.();
-      }
-      const error =
-        opts.formatApiError?.(errorBanner.message, afterToolActivity) ??
-        new Error(classifyAgyApiError(errorBanner.message).message);
-      controller.fail(error);
-      opts.onSettled?.();
-      return;
-    }
-
-    if (promptResult.stopReason === "cancelled") {
-      opts.onCancelled?.();
-      controller.finish({ status: "aborted", stopReason: "aborted" });
-      opts.onSettled?.();
+    const usage = normalizeAcpPromptUsage(promptResult.usage);
+    const banner = quotaTracker.detectTurnErrorBanner(usage);
+    if (banner) {
+      const afterTool = quotaTracker.hasToolActivity;
+      if (afterTool) opts.onPartialProgress?.();
+      if (banner.kind === "quota") return failQuota(banner.message);
+      controller.finish(
+        opts.formatApiError?.(banner.message, afterTool) ??
+          new Error(formatAgyApiError(banner.message)),
+      );
       return;
     }
 
     const stopError = classifyAcpStopReasonFailure(promptResult.stopReason);
-    if (stopError) {
-      controller.fail(new Error(stopError));
-      opts.onSettled?.();
-      return;
-    }
+    if (stopError) return controller.finish(new Error(stopError));
 
     opts.onCompleted?.(lastMessageId);
-    controller.finish({
-      status: "completed",
-      stopReason: promptResult.stopReason,
-      usage: normalizedUsage,
-    });
-    opts.onSettled?.();
+    controller.finish({ stopReason: promptResult.stopReason, usage });
   } catch (err) {
-    guard.disarm();
-    if (isTimedOut() || controller.isSettled) return;
+    if (controller.isSettled) return;
     opts.onBeforeExit?.();
+    if (promptAbort.signal.aborted || isAbortError(err)) return cancel();
 
-    if (promptAbort.signal.aborted || isAbortError(err)) {
-      opts.onCancelled?.();
-      controller.finish({ status: "aborted", stopReason: "aborted" });
-      opts.onSettled?.();
-      return;
-    }
-
-    if (quotaTracker.hasToolActivity) {
-      opts.onPartialProgress?.();
-    }
+    if (quotaTracker.hasToolActivity) opts.onPartialProgress?.();
     const error = err instanceof Error ? err : new Error(String(err));
-    if (isAgyQuotaError(error.message)) {
-      opts.onQuotaError?.(error.message);
-      controller.fail(new AgyQuotaError(error.message));
-      opts.onSettled?.();
-      return;
-    }
-
-    const finalError = opts.onUnhandledError?.(error) ?? error;
-    controller.fail(finalError);
-    opts.onSettled?.();
+    if (isAgyQuotaError(error.message)) return failQuota(error.message);
+    controller.finish(opts.onUnhandledError?.(error) ?? error);
   } finally {
+    guard.disarm();
     await opts.onFinally?.();
   }
 }

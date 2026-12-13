@@ -19,7 +19,7 @@ import {
 import type { AcpContentBlock } from "../acp/client.ts";
 import type { AgyUsage } from "../acp/events.ts";
 import type { AgyExecutionMode } from "../acp/models.ts";
-import { classifyAgyApiError, mayBeAgyErrorBanner, parseAgyErrorBanner } from "../acp/quota.ts";
+import { formatAgyApiError, mayBeAgyErrorBanner, parseAgyErrorBanner } from "../acp/quota.ts";
 import { isAbortError } from "../acp/shared.ts";
 import { type BridgeToolDef, WRAPPER_TOOL_NAME } from "../bridge/server.ts";
 import {
@@ -207,7 +207,7 @@ export function createAntigravityStreamSimple(
           if (
             banner &&
             (failure.message.includes(banner.message) ||
-              failure.message === classifyAgyApiError(banner.message).message)
+              failure.message === formatAgyApiError(banner.message))
           ) {
             return;
           }
@@ -322,45 +322,34 @@ export function createAntigravityStreamSimple(
           promptReplaced = !isDeepStrictEqual(payload.prompt, original);
         }
 
+        const request = {
+          modelId: payload.modelId,
+          effort: payload.effort,
+          prompt: payload.prompt,
+          systemPromptAppend: payload.systemPromptAppend,
+          env: options?.env,
+          timeoutMs: options?.timeoutMs,
+          signal: options?.signal,
+        };
         const turn = isAuxiliaryWithTools
           ? await runtime.startOrContinueAuxiliaryTurn({
-              modelId: payload.modelId,
-              effort: payload.effort,
-              prompt: payload.prompt,
-              systemPromptAppend: payload.systemPromptAppend,
+              ...request,
               tools: contextTools,
               messages: context.messages,
-              env: options?.env,
-              timeoutMs: options?.timeoutMs,
-              signal: options?.signal,
             })
           : isEphemeral
-            ? await runtime.startEphemeralTurn({
-                modelId: payload.modelId,
-                effort: payload.effort,
-                prompt: payload.prompt,
-                systemPromptAppend: payload.systemPromptAppend,
-                env: options?.env,
-                timeoutMs: options?.timeoutMs,
-                signal: options?.signal,
-              })
+            ? await runtime.startEphemeralTurn(request)
             : await runtime.startOrContinueTurn({
-                modelId: payload.modelId,
-                effort: payload.effort,
+                ...request,
                 executionMode: payload.executionMode,
-                prompt: payload.prompt,
                 promptReplaced,
                 allowImages,
-                systemPromptAppend: payload.systemPromptAppend,
                 tools: hasSystem ? contextTools : undefined,
                 messages: context.messages,
                 sessionId: mainSessionId,
                 getBranchEntries: deps.getBranchEntries,
                 getAllEntries: deps.getAllEntries,
                 forkSource: deps.getPendingForkSource?.(),
-                env: options?.env,
-                timeoutMs: options?.timeoutMs,
-                signal: options?.signal,
               });
         activeTurnHandle = turn;
 
@@ -451,15 +440,6 @@ export function createAntigravityStreamSimple(
         flushBanner();
         closeActiveBlock();
 
-        if (waveResult.wave === "aborted") {
-          activeTurnHandle?.onConsumed?.();
-          partial.stopReason = "aborted";
-          partial.errorMessage = "Request was aborted.";
-          stream.push({ type: "error", reason: "aborted", error: partial });
-          stream.end(partial);
-          return;
-        }
-
         if (waveResult.wave === "tool_wave") {
           if (waveResult.contextTokens && waveResult.contextTokens > 0) {
             partial.usage = { ...zeroUsage(), totalTokens: waveResult.contextTokens };
@@ -470,16 +450,17 @@ export function createAntigravityStreamSimple(
           return;
         }
 
-        const settled = waveResult.result;
-        if (settled.status === "aborted") {
+        if (waveResult.wave === "aborted" || waveResult.result.stopReason === "aborted") {
           activeTurnHandle?.onConsumed?.();
           partial.stopReason = "aborted";
-          partial.errorMessage = "Antigravity turn aborted.";
+          partial.errorMessage =
+            waveResult.wave === "aborted" ? "Request was aborted." : "Antigravity turn aborted.";
           stream.push({ type: "error", reason: "aborted", error: partial });
           stream.end(partial);
           return;
         }
 
+        const settled = waveResult.result;
         partial.usage = toPiUsage(settled.usage, model, settled.contextTokens, (usage) => {
           if (!isEphemeral && !isAuxiliaryWithTools && mainSessionId === deps.getSessionId()) {
             deps.appendUsage?.(payload.modelId, usage);

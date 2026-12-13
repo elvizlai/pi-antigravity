@@ -12,7 +12,6 @@ import { Type } from "typebox";
 import { type AgyAuthStatus, checkAgyAuthStatus, checkAgyBinary } from "./src/acp/binary.ts";
 import {
   getFallbackModels,
-  mergeModelLists,
   modelCacheIsFresh,
   modelsFromCachedEntries,
   probeAgyModels,
@@ -374,10 +373,7 @@ export function createAntigravityExtension(
     const cachedModels = savedSettings.cachedModels
       ? modelsFromCachedEntries(savedSettings.cachedModels)
       : [];
-    let currentModels =
-      cachedModels.length > 0
-        ? mergeModelLists(cachedModels, getFallbackModels())
-        : getFallbackModels();
+    let currentModels = cachedModels.length ? cachedModels : getFallbackModels();
     let modelsFetchedAt = cachedModels.length ? savedSettings.modelsFetchedAt : undefined;
 
     pi.registerProvider(PROVIDER_ID, {
@@ -398,7 +394,7 @@ export function createAntigravityExtension(
           : await probeModels({ signal: context.signal, timeoutMs: 5_000 }).catch(() => []);
         if (context.signal.aborted) return toProviderModelConfigs(currentModels);
         if (probed.length > 0) {
-          currentModels = mergeModelLists(probed, getFallbackModels());
+          currentModels = probed;
           modelsFetchedAt = Date.now();
           saveAgySettings({
             cachedModels: currentModels.map((m) => ({
