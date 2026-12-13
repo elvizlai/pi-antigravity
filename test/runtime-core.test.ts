@@ -1515,6 +1515,33 @@ test("warmup runs listSessions once, recycles on auth failure and honors the for
   }
 });
 
+test("disposing during foreground binary verification cannot start a new worker", async () => {
+  let created = 0;
+  const runtime = new AgyRuntime({
+    cwd: "/work",
+    toolMode: "native",
+    checkBinary: async () => {
+      await runtime.dispose();
+      return stubCheckBinary();
+    },
+    createClient: () => {
+      created++;
+      return createMockAcpClient();
+    },
+  });
+  await assert.rejects(
+    runtime.startOrContinueTurn({
+      sessionId: "retired",
+      modelId: testModel().id,
+      prompt: [],
+      messages: [],
+      getBranchEntries: () => [],
+    }),
+    { name: "AbortError" },
+  );
+  assert.equal(created, 0);
+});
+
 test("streamSimple onConsumed clears activeTurn immediately on normal completion without spurious cancelSession", async () => {
   let cancelCalls = 0;
   let promptCalls = 0;

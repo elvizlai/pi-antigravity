@@ -5,7 +5,7 @@ import {
   type AcpHttpMcpServer,
   AcpProcessExitError,
   AcpRequestStallError,
-  type AcpRpcCallOptions,
+  type AcpSessionResult,
   AgyAcpClient,
   type AgyAcpClientOptions,
   isAcpAuthRequiredError,
@@ -27,7 +27,7 @@ import {
   piToolsSystemPrompt,
   resolveAgyChildEnv,
 } from "../bridge/agent-files.ts";
-import type { BridgeCall, BridgeCallCancelReason, BridgeToolDef } from "../bridge/server.ts";
+import type { BridgeCall, BridgeCallCancelReason } from "../bridge/server.ts";
 import { IsolatedTurnManager } from "./isolated-turns.ts";
 import {
   BACKGROUND_ACP_TOOL_MESSAGE,
@@ -119,10 +119,9 @@ export class AgyRuntime {
   #clientFingerprint: string | undefined;
   #clientWarmed = false;
   #pendingDispose: Promise<void> | undefined;
-  #activeWarmup: Promise<void> | undefined;
-  #warmupAbort: AbortController | undefined;
+  #activeWarmup?: { done: Promise<void>; cancel: () => void };
+  #setupLifetime = new AbortController();
   #toollessAgentHandle: PiToolsAgentHandle | undefined;
-  #toollessAgentWritten = false;
   #toollessAgentWritePromise: Promise<void> | undefined;
   #conversationId: string | undefined;
   #piSessionId: string | undefined;
@@ -181,17 +180,9 @@ export class AgyRuntime {
     return true;
   }
 
-  async resetConversation(): Promise<void> {
-    if (this.#activeTurn) {
-      this.#activeTurn.requestAbort();
-    }
-    this.#stagedToolMedia.clear();
-    this.#inTurnContinuation = undefined;
+  #clearConversation() {
     this.#conversationId = undefined;
-    this.#piSessionId = undefined;
     this.#openedOnClient = undefined;
-    this.#mcpLoadedCatalogRevision = undefined;
-    this.#mcpLoadedServerNames.clear();
     this.#configOptions = undefined;
     this.#sessionUserSystemPromptAppend = undefined;
     this.#turns = 0;
@@ -199,6 +190,11 @@ export class AgyRuntime {
     this.#failedForkKeys.clear();
     this.#forkedFromKey = undefined;
     this.#skipHistorySeed = false;
+  }
+
+  async resetConversation(): Promise<void> {
+    this.#clearConversation();
+    this.#piSessionId = undefined;
     this.#lastQuotaError = undefined;
     await this.dispose();
   }
@@ -217,24 +213,18 @@ export class AgyRuntime {
     if (this.#openedOnClient && this.#client?.isAlive) {
       await this.#client.closeSession?.(this.#openedOnClient).catch(() => {});
     }
-    this.#conversationId = undefined;
-    this.#openedOnClient = undefined;
-    this.#configOptions = undefined;
-    this.#sessionUserSystemPromptAppend = undefined;
-    this.#turns = 0;
-    this.#failedResumeIds.clear();
-    this.#failedForkKeys.clear();
-    this.#forkedFromKey = undefined;
-    this.#skipHistorySeed = false;
+    this.#clearConversation();
   }
 
   async dispose(): Promise<void> {
+    // Setup may still be waiting for the bridge or binary, before an active turn exists.
+    this.#setupLifetime.abort();
+    this.#setupLifetime = new AbortController();
     this.#stagedToolMedia.clear();
     this.#inTurnContinuation = undefined;
-    this.#warmupAbort?.abort();
-    this.#warmupAbort = undefined;
     if (this.#activeWarmup) {
-      await this.#activeWarmup.catch(() => {});
+      this.#activeWarmup.cancel();
+      await this.#activeWarmup.done.catch(() => {});
     }
     const active = this.#activeTurn;
     this.#activeTurn = undefined;
@@ -245,81 +235,50 @@ export class AgyRuntime {
     await Promise.all([this.#disposeClient(), this.#isolated.dispose(), this.#removeAgentFile()]);
   }
 
-  async #runWarmup(
-    externalSignal: AbortSignal | undefined,
-    fn: (signal: AbortSignal) => Promise<void>,
-  ): Promise<void> {
-    const abort = new AbortController();
-    this.#warmupAbort = abort;
-    const onAbort = () => abort.abort();
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        abort.abort();
-      } else {
-        externalSignal.addEventListener("abort", onAbort, { once: true });
-      }
-    }
-    const timeoutMs = this.#deps.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            abort.abort();
-          }, timeoutMs)
-        : undefined;
-    timer?.unref?.();
-    const task = fn(abort.signal).finally(() => {
-      if (timer) clearTimeout(timer);
-      externalSignal?.removeEventListener("abort", onAbort);
-      if (this.#warmupAbort === abort) {
-        this.#warmupAbort = undefined;
-      }
-      if (this.#activeWarmup === task) {
-        this.#activeWarmup = undefined;
-      }
-    });
-    this.#activeWarmup = task;
-    await task;
-  }
-
-  /** Pre-start and boot `agy acp` without creating an empty ACP conversation. */
+  /** Pre-start `agy acp` without creating an empty ACP conversation. */
   async warmupClient(params?: {
     env?: Record<string, string>;
     signal?: AbortSignal;
   }): Promise<void> {
-    if (this.#activeTurn?.controller.isSettled) {
-      this.#activeTurn = undefined;
-    }
-    if (this.#activeTurn) return;
-    if (this.#activeWarmup) {
-      await this.#activeWarmup.catch(() => {});
-    }
+    if (this.#activeTurn?.controller.isSettled) this.#activeTurn = undefined;
     if (params?.signal?.aborted || this.#activeTurn) return;
-    await this.#runWarmup(params?.signal, async (signal) => {
-      if (signal.aborted || this.#activeTurn) return;
-      const { agentName, mcpServers } = await this.#ensurePiToolsAgent();
-      if (signal.aborted || this.#activeTurn) return;
-      const timeoutMs = this.#deps.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
-      const client = await this.#ensureClient({
-        agentName,
-        mcpServers,
-        env: params?.env,
-        signal,
-        timeoutMs,
-      });
-      if (signal.aborted || this.#activeTurn || this.#clientWarmed || !client.listSessions) {
-        return;
+    if (this.#activeWarmup) return this.#activeWarmup.done;
+
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const signal = params?.signal
+      ? AbortSignal.any([params.signal, controller.signal])
+      : controller.signal;
+    const timeoutMs = this.#deps.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
+    const timer = timeoutMs > 0 ? setTimeout(cancel, timeoutMs) : undefined;
+    timer?.unref();
+    const done = this.#warmClient(params?.env, signal, timeoutMs);
+    this.#activeWarmup = { done, cancel };
+    try {
+      await done;
+    } finally {
+      clearTimeout(timer);
+      this.#activeWarmup = undefined;
+    }
+  }
+
+  async #warmClient(
+    env: Record<string, string> | undefined,
+    signal: AbortSignal,
+    timeoutMs: number,
+  ) {
+    const { agentName, mcpServers } = await this.#ensurePiToolsAgent(signal);
+    if (signal.aborted || this.#activeTurn) return;
+    const client = await this.#ensureClient({ agentName, mcpServers, env, signal, timeoutMs });
+    if (signal.aborted || this.#activeTurn || this.#clientWarmed || !client.listSessions) return;
+    try {
+      await client.listSessions({ signal, timeoutMs });
+      if (this.#client === client) this.#clientWarmed = true;
+    } catch (err) {
+      if (isAcpAuthRequiredError(err) || isFatalSessionSetupError(err, signal, client)) {
+        await this.#disposeClient(50);
       }
-      try {
-        await client.listSessions({ signal, timeoutMs });
-        if (this.#client === client) {
-          this.#clientWarmed = true;
-        }
-      } catch (err) {
-        if (isAcpAuthRequiredError(err) || isFatalSessionSetupError(err, signal, client)) {
-          await this.#disposeClient(50);
-        }
-      }
-    });
+    }
   }
 
   #handleBridgeCall(call: BridgeCall): boolean | string {
@@ -406,37 +365,24 @@ export class AgyRuntime {
     const pendingWrite = this.#toollessAgentWritePromise;
     const handle = this.#toollessAgentHandle;
     this.#toollessAgentHandle = undefined;
-    this.#toollessAgentWritten = false;
     this.#toollessAgentWritePromise = undefined;
     if (pendingWrite) await pendingWrite.catch(() => {});
     await handle?.remove().catch(() => {});
   }
 
   async #ensureToollessAgent(): Promise<string> {
-    let handle = this.#toollessAgentHandle;
-    if (!handle) {
-      handle = createToollessAgent({
-        agentsDir: this.#deps.agentsDir,
-      });
-      this.#toollessAgentHandle = handle;
-    }
-    if (!this.#toollessAgentWritten) {
-      this.#toollessAgentWritePromise ??= handle
-        .write()
-        .then(() => {
-          if (this.#toollessAgentHandle === handle) {
-            this.#toollessAgentWritten = true;
-          }
-        })
-        .finally(() => {
-          this.#toollessAgentWritePromise = undefined;
-        });
-      await this.#toollessAgentWritePromise;
-    }
+    this.#toollessAgentHandle ??= createToollessAgent({ agentsDir: this.#deps.agentsDir });
+    const handle = this.#toollessAgentHandle;
+    // Share the completed write as well as any in-flight write. Retry only on failure.
+    this.#toollessAgentWritePromise ??= handle.write().catch((err) => {
+      if (this.#toollessAgentHandle === handle) this.#toollessAgentWritePromise = undefined;
+      throw err;
+    });
+    await this.#toollessAgentWritePromise;
     return handle.agentName;
   }
 
-  async #ensurePiToolsAgent(): Promise<{
+  async #ensurePiToolsAgent(signal: AbortSignal): Promise<{
     agentName?: string;
     bridgeServerName?: string;
     mcpServers: AcpHttpMcpServer[];
@@ -447,6 +393,7 @@ export class AgyRuntime {
     }
 
     const ready = this.#deps.ensureBridge ? await this.#deps.ensureBridge() : bridge?.running;
+    signal.throwIfAborted();
     if (!ready || !bridge?.url) {
       throw new Error("Antigravity Pi tool bridge unavailable. Retry or restart Pi to reconnect.");
     }
@@ -468,13 +415,14 @@ export class AgyRuntime {
     agentName?: string;
     mcpServers?: readonly AcpHttpMcpServer[];
     env?: Record<string, string>;
-    signal?: AbortSignal;
-    timeoutMs?: number;
+    signal: AbortSignal;
+    timeoutMs: number;
   }): Promise<AgyAcpClientLike> {
     if (this.#pendingDispose) {
       await this.#pendingDispose.catch(() => {});
     }
 
+    params.signal.throwIfAborted();
     const effectiveEnv = resolveAgyChildEnv({
       hostHindsightActive: this.#deps.isHostHindsightActive?.(),
       env: params.env,
@@ -491,8 +439,8 @@ export class AgyRuntime {
     const maxRotations = this.#deps.maxMainMcpRotations ?? MAX_MAIN_MCP_ROTATIONS;
     const nextServerName = params.mcpServers?.[0]?.name;
     const rotationCapReached =
-      Boolean(nextServerName) &&
-      !this.#mcpLoadedServerNames.has(nextServerName as string) &&
+      nextServerName !== undefined &&
+      !this.#mcpLoadedServerNames.has(nextServerName) &&
       this.#mcpLoadedServerNames.size >= maxRotations;
 
     if (this.#client?.isAlive && this.#clientFingerprint === fingerprint && !rotationCapReached) {
@@ -500,14 +448,13 @@ export class AgyRuntime {
     }
 
     await this.#disposeClient();
+    params.signal.throwIfAborted();
 
     const verified = this.#deps.checkBinary
       ? await this.#deps.checkBinary(this.#deps.binaryPath, params.signal)
       : await checkAgyBinary({ binaryPath: this.#deps.binaryPath, signal: params.signal });
 
-    if (params.signal?.aborted) {
-      throw makeAbortError();
-    }
+    params.signal.throwIfAborted();
 
     const clientOptions: AgyAcpClientOptions = {
       binary: verified.binary,
@@ -527,9 +474,10 @@ export class AgyRuntime {
     this.#clientWarmed = false;
     try {
       await client.initialize({ signal: params.signal, timeoutMs: params.timeoutMs });
+      params.signal.throwIfAborted();
       return client;
     } catch (err) {
-      await this.#disposeClient(50);
+      if (this.#client === client) await this.#disposeClient(50);
       throw err;
     }
   }
@@ -564,32 +512,43 @@ export class AgyRuntime {
       bridgeServerName?: string;
       catalogRevision: number;
       userSystemPromptAppend?: string;
-      signal?: AbortSignal;
-      timeoutMs?: number;
+      signal: AbortSignal;
+      timeoutMs: number;
     },
-  ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[]; reusedExisting: boolean }> {
+  ): Promise<AcpSessionResult & { reusedExisting?: boolean }> {
     const closeOpenedOnClient = async () => {
       const opened = this.#openedOnClient;
       this.#openedOnClient = undefined;
       this.#configOptions = undefined;
       if (opened && this.#client === client) {
-        await client.closeSession?.(opened)?.catch(() => {});
+        await client.closeSession?.(opened).catch(() => {});
+        params.signal.throwIfAborted();
       }
     };
 
-    const recordLoadedMcp = () => {
-      if (params.mcpServers.length === 0) return;
-      this.#mcpLoadedCatalogRevision = params.catalogRevision;
-      for (const server of params.mcpServers) {
-        this.#mcpLoadedServerNames.add(server.name);
-      }
-    };
-
-    const buildAppend = (effectiveUserAppend: string | undefined): string | undefined =>
-      composeSystemPromptAppend(
+    const sessionOptions = (append: string | undefined) => ({
+      cwd: this.#deps.cwd,
+      mcpServers: params.mcpServers,
+      systemPromptAppend: composeSystemPromptAppend(
         params.bridgeServerName ? piToolsSystemPrompt(params.bridgeServerName) : undefined,
-        effectiveUserAppend,
-      );
+        append,
+      ),
+      signal: params.signal,
+      timeoutMs: params.timeoutMs,
+    });
+
+    const bind = (session: AcpSessionResult, append: string | undefined) => {
+      params.signal.throwIfAborted();
+      this.#conversationId = session.sessionId;
+      this.#piSessionId = params.piSessionId;
+      this.#openedOnClient = session.sessionId;
+      this.#configOptions = session.configOptions;
+      this.#sessionUserSystemPromptAppend = append;
+      if (params.mcpServers.length > 0) {
+        this.#mcpLoadedCatalogRevision = params.catalogRevision;
+        for (const server of params.mcpServers) this.#mcpLoadedServerNames.add(server.name);
+      }
+    };
 
     // Pi can replace the entire leading system message without a trailing delta.
     // A resume replaces the ACP append, including when Pi removes an override.
@@ -606,113 +565,58 @@ export class AgyRuntime {
       candidateId: string,
       markerTurns?: number,
       preserveForkKey = false,
-    ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[] } | undefined> => {
+    ): Promise<AcpSessionResult | undefined> => {
       try {
-        const effectiveUserAppend = resumeAppend();
-        const effectiveAppend = buildAppend(effectiveUserAppend);
+        const append = resumeAppend();
         const resumed = await client.resumeSession({
+          ...sessionOptions(append),
           sessionId: candidateId,
-          cwd: this.#deps.cwd,
-          mcpServers: params.mcpServers,
-          ...(effectiveAppend !== undefined ? { systemPromptAppend: effectiveAppend } : {}),
-          signal: params.signal,
-          timeoutMs: params.timeoutMs,
         });
-        recordLoadedMcp();
         const samePrevious = this.#conversationId === candidateId;
-        this.#conversationId = resumed.sessionId;
-        this.#piSessionId = params.piSessionId;
-        this.#openedOnClient = resumed.sessionId;
-        this.#configOptions = resumed.configOptions;
-        this.#sessionUserSystemPromptAppend = effectiveUserAppend;
-        if (!preserveForkKey) {
-          this.#forkedFromKey = undefined;
-        }
+        bind(resumed, append);
+        if (!preserveForkKey) this.#forkedFromKey = undefined;
         if (markerTurns !== undefined) {
           this.#turns = samePrevious ? Math.max(this.#turns, markerTurns) : markerTurns;
         }
-        return { sessionId: resumed.sessionId, configOptions: resumed.configOptions };
+        return resumed;
       } catch (err) {
-        if (isFatalSessionSetupError(err, params.signal, client)) {
-          throw err;
-        }
+        if (isFatalSessionSetupError(err, params.signal, client)) throw err;
         return undefined;
       }
     };
 
-    const tryFork = async (
-      source: AgyForkSource,
-      forkKey: string,
-    ): Promise<{ sessionId: string; configOptions?: AgyAcpConfigOption[] } | undefined> => {
-      if (!client.forkSession) return undefined;
+    const tryFork = async (source: AgyForkSource, forkKey: string) => {
+      if (!client.forkSession) return;
       try {
-        const effectiveUserAppend = resumeAppend();
-        const effectiveAppend = buildAppend(effectiveUserAppend);
+        const append = resumeAppend();
         const forked = await client.forkSession({
+          ...sessionOptions(append),
           sessionId: source.conversationId,
-          cwd: this.#deps.cwd,
-          mcpServers: params.mcpServers,
           messageId: source.messageId,
-          ...(effectiveAppend !== undefined ? { systemPromptAppend: effectiveAppend } : {}),
-          signal: params.signal,
-          timeoutMs: params.timeoutMs,
         });
-        recordLoadedMcp();
-        this.#conversationId = forked.sessionId;
-        this.#piSessionId = params.piSessionId;
-        this.#openedOnClient = forked.sessionId;
-        this.#configOptions = forked.configOptions;
-        this.#sessionUserSystemPromptAppend = effectiveUserAppend;
+        bind(forked, append);
         this.#turns = source.turns;
         this.#forkedFromKey = forkKey;
-        return { sessionId: forked.sessionId, configOptions: forked.configOptions };
+        return forked;
       } catch (err) {
-        if (isFatalSessionSetupError(err, params.signal, client)) {
-          throw err;
-        }
+        if (isFatalSessionSetupError(err, params.signal, client)) throw err;
         return undefined;
       }
     };
 
-    const createNewSession = async (): Promise<{
-      sessionId: string;
-      configOptions?: AgyAcpConfigOption[];
-      reusedExisting: boolean;
-    }> => {
+    const createNewSession = async () => {
       this.#conversationId = undefined;
       this.#turns = 0;
       this.#forkedFromKey = undefined;
-      const effectiveAppend = buildAppend(params.userSystemPromptAppend);
-      const created = await client.newSession({
-        cwd: this.#deps.cwd,
-        mcpServers: params.mcpServers,
-        ...(effectiveAppend !== undefined ? { systemPromptAppend: effectiveAppend } : {}),
-        signal: params.signal,
-        timeoutMs: params.timeoutMs,
-      });
-      recordLoadedMcp();
-      this.#conversationId = created.sessionId;
-      this.#piSessionId = params.piSessionId;
-      this.#openedOnClient = created.sessionId;
-      this.#configOptions = created.configOptions;
-      this.#sessionUserSystemPromptAppend = params.userSystemPromptAppend;
-      return {
-        sessionId: created.sessionId,
-        configOptions: created.configOptions,
-        reusedExisting: false,
-      };
+      const created = await client.newSession(sessionOptions(params.userSystemPromptAppend));
+      bind(created, params.userSystemPromptAppend);
+      return created;
     };
 
     if (this.#piSessionId && this.#piSessionId !== params.piSessionId) {
       this.#inTurnContinuation = undefined;
       await closeOpenedOnClient();
-      this.#conversationId = undefined;
-      this.#sessionUserSystemPromptAppend = undefined;
-      this.#turns = 0;
-      this.#skipHistorySeed = false;
-      this.#failedResumeIds.clear();
-      this.#failedForkKeys.clear();
-      this.#forkedFromKey = undefined;
+      this.#clearConversation();
     }
 
     const inTurn =
@@ -744,7 +648,7 @@ export class AgyRuntime {
             await closeOpenedOnClient();
           }
           const resumed = await tryResume(convId, Math.max(1, this.#turns));
-          if (resumed) return { ...resumed, reusedExisting: false };
+          if (resumed) return resumed;
           this.#failedResumeIds.add(convId);
         }
         this.#inTurnContinuation = undefined;
@@ -758,10 +662,7 @@ export class AgyRuntime {
       requireZeroTurns?: boolean;
       preserveForkKey?: boolean;
       allowSessionRefresh?: boolean;
-    }): Promise<
-      | { sessionId: string; configOptions?: AgyAcpConfigOption[]; reusedExisting: boolean }
-      | undefined
-    > => {
+    }): Promise<(AcpSessionResult & { reusedExisting?: boolean }) | undefined> => {
       if (
         !this.#openedOnClient ||
         this.#client !== client ||
@@ -780,8 +681,7 @@ export class AgyRuntime {
       if (options?.allowSessionRefresh === false) {
         return undefined;
       }
-      const refreshed = await tryResume(this.#openedOnClient, undefined, options?.preserveForkKey);
-      return refreshed ? { ...refreshed, reusedExisting: false } : undefined;
+      return tryResume(this.#openedOnClient, undefined, options?.preserveForkKey);
     };
 
     const resolvedBranch = resolveAgyBranchState(
@@ -796,20 +696,20 @@ export class AgyRuntime {
         ? ({ status: "fork", source: params.forkSource } as const)
         : resolvedBranch;
 
+    this.#skipHistorySeed = branchState.status === "reset";
+
     // Resuming or forking can retain the original agent's tool environment.
     // For unknown (legacy) or different modes, seed from Pi history instead.
     if (
       (branchState.status === "active" && branchState.state.toolMode !== this.toolMode) ||
       (branchState.status === "fork" && branchState.source.toolMode !== this.toolMode)
     ) {
-      this.#skipHistorySeed = false;
       await closeOpenedOnClient();
       return createNewSession();
     }
 
     switch (branchState.status) {
       case "active": {
-        this.#skipHistorySeed = false;
         const markerId = branchState.state.conversationId;
         if (this.#failedResumeIds.has(markerId)) {
           if (this.#openedOnClient && this.#client === client && !sessionStale) {
@@ -824,10 +724,8 @@ export class AgyRuntime {
           }
           if (this.#conversationId && this.#conversationId !== markerId) {
             const resumed = await tryResume(this.#conversationId);
-            if (resumed) return { ...resumed, reusedExisting: false };
+            if (resumed) return resumed;
             await closeOpenedOnClient();
-            this.#conversationId = undefined;
-            this.#turns = 0;
           }
           break;
         }
@@ -840,16 +738,13 @@ export class AgyRuntime {
           await closeOpenedOnClient();
         }
         const resumed = await tryResume(markerId, branchState.state.turns);
-        if (resumed) return { ...resumed, reusedExisting: false };
+        if (resumed) return resumed;
         await closeOpenedOnClient();
         this.#failedResumeIds.add(markerId);
-        this.#conversationId = undefined;
-        this.#turns = 0;
         break;
       }
 
       case "fork": {
-        this.#skipHistorySeed = false;
         const forkKey = `${branchState.source.conversationId}:${branchState.source.messageId}`;
         if (this.#forkedFromKey === forkKey) {
           const reused = await tryReuseOpenedSession({ preserveForkKey: true });
@@ -860,31 +755,24 @@ export class AgyRuntime {
             await closeOpenedOnClient();
           }
           const forked = await tryFork(branchState.source, forkKey);
-          if (forked) return { ...forked, reusedExisting: false };
+          if (forked) return forked;
           this.#failedForkKeys.add(forkKey);
         }
         const reused = await tryReuseOpenedSession({ requireZeroTurns: true });
         if (reused) return reused;
         await closeOpenedOnClient();
-        this.#conversationId = undefined;
-        this.#turns = 0;
-        this.#forkedFromKey = undefined;
         break;
       }
 
       case "invalidated":
       case "reset": {
-        this.#skipHistorySeed = branchState.status === "reset";
         const reused = await tryReuseOpenedSession({ requireZeroTurns: true });
         if (reused) return reused;
         await closeOpenedOnClient();
-        this.#conversationId = undefined;
-        this.#turns = 0;
         break;
       }
 
       case "none": {
-        this.#skipHistorySeed = false;
         const reused = await tryReuseOpenedSession({ allowSessionRefresh: false });
         if (reused) return reused;
         if (this.#openedOnClient && this.#openedOnClient !== this.#conversationId) {
@@ -895,10 +783,8 @@ export class AgyRuntime {
         }
         if (this.#conversationId && this.#piSessionId === params.piSessionId) {
           const resumed = await tryResume(this.#conversationId);
-          if (resumed) return { ...resumed, reusedExisting: false };
+          if (resumed) return resumed;
           await closeOpenedOnClient();
-          this.#conversationId = undefined;
-          this.#turns = 0;
         }
         break;
       }
@@ -907,42 +793,15 @@ export class AgyRuntime {
     return createNewSession();
   }
 
-  async #syncSessionConfig(
-    client: AgyAcpClientLike,
-    sessionId: string,
-    desired: { modelId: string; effort?: string; executionMode: AgyExecutionMode },
-    initialOptions?: readonly AgyAcpConfigOption[],
-    rpcOptions?: AcpRpcCallOptions,
-  ): Promise<void> {
-    this.#configOptions = await syncSessionConfigTo(
-      client,
-      sessionId,
-      desired,
-      initialOptions,
-      rpcOptions,
-    );
-  }
-
-  async #prepareConfiguredSession(params: {
-    modelId: string;
-    effort?: string;
-    executionMode: AgyExecutionMode;
-    systemPromptAppend?: string;
-    tools?: readonly BridgeToolDef[];
-    sessionId: string;
-    branchEntries: readonly SessionEntryLike[];
-    allEntries?: readonly SessionEntryLike[];
-    forkSource?: AgyForkSource;
-    env?: Record<string, string>;
-    signal: AbortSignal;
-    deadlineMs: number;
-  }): Promise<{
-    client: AgyAcpClientLike;
-    sessionId: string;
-    bridgeServerName?: string;
-  }> {
-    const remainingMs = () => Math.max(1, params.deadlineMs - Date.now());
-
+  async #prepareConfiguredSession(
+    params: StartTurnParams,
+    executionMode: AgyExecutionMode,
+    signal: AbortSignal,
+    deadlineMs: number,
+  ) {
+    const remainingMs = () => Math.max(1, deadlineMs - Date.now());
+    const branchEntries = params.getBranchEntries();
+    const allEntries = params.getAllEntries?.();
     if (this.toolMode === "pi") {
       if (params.tools !== undefined) {
         this.#deps.bridge?.setTools(params.tools);
@@ -950,91 +809,56 @@ export class AgyRuntime {
         this.#deps.bridge?.refreshTools();
       }
     }
-    const { agentName, bridgeServerName, mcpServers } = await this.#ensurePiToolsAgent();
-    const catalogRevision = mcpServers.length > 0 ? (this.#deps.bridge?.catalogRevision ?? 0) : 0;
+    const { agentName, bridgeServerName, mcpServers } = await this.#ensurePiToolsAgent(signal);
+    const catalogRevision = mcpServers.length ? (this.#deps.bridge?.catalogRevision ?? 0) : 0;
     const client = await this.#ensureClient({
       agentName,
       mcpServers,
       env: params.env,
-      signal: params.signal,
+      signal,
       timeoutMs: remainingMs(),
     });
-    const desiredConfig = {
-      modelId: params.modelId,
-      effort: params.effort,
-      executionMode: params.executionMode,
-    };
-    try {
-      const session = await this.#openOrResumeSession(client, {
+    const open = () =>
+      this.#openOrResumeSession(client, {
         piSessionId: params.sessionId,
-        branchEntries: params.branchEntries,
-        allEntries: params.allEntries,
+        branchEntries,
+        allEntries,
         forkSource: params.forkSource,
         mcpServers,
         bridgeServerName,
         catalogRevision,
         userSystemPromptAppend: params.systemPromptAppend,
-        signal: params.signal,
+        signal,
         timeoutMs: remainingMs(),
       });
-      let activeSessionId = session.sessionId;
+    const configure = async (session: AcpSessionResult) => {
+      const options = await syncSessionConfigTo(
+        client,
+        session.sessionId,
+        { modelId: params.modelId, effort: params.effort, executionMode },
+        session.configOptions,
+        { signal, timeoutMs: remainingMs() },
+      );
+      signal.throwIfAborted();
+      this.#configOptions = options;
+    };
+    try {
+      let session = await open();
       try {
-        await this.#syncSessionConfig(
-          client,
-          activeSessionId,
-          desiredConfig,
-          session.configOptions,
-          { signal: params.signal, timeoutMs: remainingMs() },
-        );
+        await configure(session);
       } catch (err) {
-        if (!isAcpSessionNotFoundError(err)) {
-          throw err;
-        }
-        this.#clearStaleOpenedSession(activeSessionId);
-        if (!session.reusedExisting || params.signal?.aborted || !client.isAlive) {
-          throw err;
-        }
-        const reopened = await this.#openOrResumeSession(client, {
-          piSessionId: params.sessionId,
-          branchEntries: params.branchEntries,
-          allEntries: params.allEntries,
-          forkSource: params.forkSource,
-          mcpServers,
-          bridgeServerName,
-          catalogRevision,
-          userSystemPromptAppend: params.systemPromptAppend,
-          signal: params.signal,
-          timeoutMs: remainingMs(),
-        });
-        await this.#syncSessionConfig(
-          client,
-          reopened.sessionId,
-          desiredConfig,
-          reopened.configOptions,
-          { signal: params.signal, timeoutMs: remainingMs() },
-        );
-        activeSessionId = reopened.sessionId;
+        if (!isAcpSessionNotFoundError(err) || signal.aborted) throw err;
+        this.#clearStaleOpenedSession(session.sessionId);
+        if (!session.reusedExisting || !client.isAlive) throw err;
+        session = await open();
+        await configure(session);
       }
-      return { client, sessionId: activeSessionId, bridgeServerName };
+      return { client, sessionId: session.sessionId, bridgeServerName };
     } catch (err) {
-      if (isFatalSessionSetupError(err, params.signal, client)) {
+      if (this.#client === client && isFatalSessionSetupError(err, signal, client)) {
         await this.#disposeClient(50);
       }
       throw err;
-    }
-  }
-
-  async #awaitActiveWarmup(signal?: AbortSignal): Promise<void> {
-    if (!this.#activeWarmup) return;
-    const onWarmupAbort = () => this.#warmupAbort?.abort();
-    signal?.addEventListener("abort", onWarmupAbort, { once: true });
-    try {
-      await this.#activeWarmup.catch(() => {});
-    } finally {
-      signal?.removeEventListener("abort", onWarmupAbort);
-    }
-    if (signal?.aborted) {
-      throw makeAbortError("Antigravity turn aborted.");
     }
   }
 
@@ -1042,6 +866,7 @@ export class AgyRuntime {
     params: StartTurnParams,
     executionMode: AgyExecutionMode,
     effectiveTimeoutMs: number,
+    lifetime: AbortSignal,
   ): Promise<{
     client: AgyAcpClientLike;
     sessionId: string;
@@ -1051,32 +876,35 @@ export class AgyRuntime {
     const deadlineMs = Date.now() + effectiveTimeoutMs;
     // Bound the entire foreground setup, including any outstanding background warmup.
     // Never pass this deadline to the running prompt or Pi's tools.
-    const deadline = AbortSignal.timeout(Math.ceil(effectiveTimeoutMs));
-    const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), Math.ceil(effectiveTimeoutMs));
+    timer.unref();
+    const signal = AbortSignal.any(
+      params.signal ? [params.signal, timeout.signal, lifetime] : [timeout.signal, lifetime],
+    );
     try {
-      await this.#awaitActiveWarmup(signal);
       signal.throwIfAborted();
-      const configured = await this.#prepareConfiguredSession({
-        modelId: params.modelId,
-        effort: params.effort,
+      const warmup = this.#activeWarmup;
+      if (warmup) {
+        signal.addEventListener("abort", warmup.cancel, { once: true });
+        await warmup.done.catch(() => {});
+        signal.removeEventListener("abort", warmup.cancel);
+        signal.throwIfAborted();
+      }
+      const configured = await this.#prepareConfiguredSession(
+        params,
         executionMode,
-        systemPromptAppend: params.systemPromptAppend,
-        tools: params.tools,
-        sessionId: params.sessionId,
-        branchEntries: params.getBranchEntries(),
-        allEntries: params.getAllEntries?.(),
-        forkSource: params.forkSource,
-        env: params.env,
         signal,
         deadlineMs,
-      });
+      );
       signal.throwIfAborted();
       return {
         ...configured,
         remainingWatchdogMs: Math.max(1, deadlineMs - Date.now()),
       };
     } catch (err) {
-      if (deadline.aborted || err instanceof AcpRequestStallError) {
+      lifetime.throwIfAborted();
+      if (timeout.signal.aborted || err instanceof AcpRequestStallError) {
         if (this.#turns === 0) this.#conversationId = undefined;
         if (!params.signal?.aborted) throw new AgyFirstResponseTimeoutError(effectiveTimeoutMs);
       }
@@ -1084,6 +912,8 @@ export class AgyRuntime {
         this.#lastQuotaError = err.message;
       }
       throw mapSessionSetupError(err, effectiveTimeoutMs, params.signal);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1196,14 +1026,7 @@ export class AgyRuntime {
     this.#stagedToolMedia.clear();
     this.#inTurnContinuation = undefined;
     const active = this.#activeTurn;
-    if (!active) {
-      const cancelled = this.#deps.bridge?.cancelPendingCalls() ?? 0;
-      if (cancelled > 0) {
-        await this.#deps.bridge?.flushResponses();
-      }
-      return;
-    }
-    if (active.controller.isSettled) {
+    if (!active || active.controller.isSettled) {
       this.#activeTurn = undefined;
       const cancelled = this.#deps.bridge?.cancelPendingCalls() ?? 0;
       if (cancelled > 0) {
@@ -1215,6 +1038,7 @@ export class AgyRuntime {
   }
 
   async startOrContinueTurn(params: StartTurnParams): Promise<TurnSessionHandle> {
+    const lifetime = this.#setupLifetime.signal;
     const active = this.#activeTurn;
     const allowImages = params.allowImages ?? true;
     let continuationMediaBatches: BridgedToolMediaBatch[] = [];
@@ -1386,7 +1210,8 @@ export class AgyRuntime {
 
     // 2. Fresh ACP prompt turn.
     const { client, sessionId, bridgeServerName, remainingWatchdogMs } =
-      await this.#openTurnSession(params, executionMode, effectiveTimeoutMs);
+      await this.#openTurnSession(params, executionMode, effectiveTimeoutMs, lifetime);
+    lifetime.throwIfAborted();
 
     const guard = createTurnGuard(params.signal);
     const { controller, acpTools, quotaTracker, noteFirstResponse, isFirstResponseSeen } = guard;
